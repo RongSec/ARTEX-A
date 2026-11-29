@@ -1,24 +1,19 @@
 package server
 
-// 三个「由 agent 主动调用」的登记/检索工具：
+// 两个「由 agent 主动调用」的登记工具：
 //
 //	record_credential  发现真实可用凭据时登记（取代从散文/流量里正则猜凭据）
 //	set_system_name    确认目标真实系统名时登记（报告封面/文件名用；未知则任务ID）
-//	searxng_search     自建 SearXNG 联网检索（无 API 配额，DDG/Bing 等多引擎）
 //
-// 三者都挂在 hostTools()，再经 tools 表的 per-agent 绑定过滤；工具调用本身
+// 两者都挂在 hostTools()，再经 tools 表的 per-agent 绑定过滤；工具调用本身
 // 会进 activity/tool_use，可审计。
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
-	"net/url"
 	"strings"
-	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -37,7 +32,7 @@ func (s *Server) toolRecordCredential() actool.CoreTool {
 			"secret":   strParam("凭据明文/密文原文；只用于计算掩码，不落明文"),
 			"where_used": strParam("可选：该凭据可用的接口路径，逗号或换行分隔"),
 			"evidence":   strParam("可选：一句话证据（登录成功/返回 200/可复用位置）"),
-		}, "kind", "service", "secret"),
+		}, "kind", "service", "secret", "evidence"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Kind      string `json:"kind"`
@@ -74,6 +69,10 @@ func (s *Server) toolRecordCredential() actool.CoreTool {
 				}
 				user = u
 			}
+			evidence := strings.TrimSpace(a.Evidence)
+			if len([]rune(evidence)) < 6 {
+				return actool.Errorf(fmt.Sprintf("evidence 必填：写清怎么验证的（登录成功/返回 200/可复用位置），不接受猜测")), nil
+			}
 			secret := strings.TrimSpace(a.Secret)
 			if secret == "" {
 				return actool.Errorf(fmt.Sprintf("secret 不能为空")), nil
@@ -103,7 +102,7 @@ func (s *Server) toolRecordCredential() actool.CoreTool {
 			}
 			detail, _ := json.Marshal(map[string]any{
 				"count": 1, "patterns": []string{"tool"}, "secret_masked": masked,
-				"where_used": where, "evidence": strings.TrimSpace(a.Evidence),
+				"where_used": where, "evidence": evidence,
 			})
 			res, err := s.m.pg.UpsertTaskIntel(ctx, *t.ProjectID, int64(ri.TaskID), []db.TaskIntel{{
 				Kind: db.IntelKindCredential, Key: key,
@@ -156,102 +155,6 @@ func (s *Server) toolSetSystemName() actool.CoreTool {
 		})
 }
 
-// ---------- searxng_search ----------
-
-type searxngResult struct {
-	Title         string `json:"title"`
-	URL           string `json:"url"`
-	Content       string `json:"content"`
-	Engine        string `json:"engine"`
-	PublishedDate string `json:"publishedDate"`
-}
-
-type searxngResponse struct {
-	Results             []searxngResult `json:"results"`
-	UnresponsiveEngines [][]string      `json:"unresponsive_engines"`
-}
-
-func (s *Server) toolSearxngSearch() actool.CoreTool {
-	return wrTool("searxng_search",
-		"联网检索（自建 SearXNG，聚合 DuckDuckGo/Bing 等，无 API 配额）。用于查 CVE/组件漏洞/PoC/绕过技巧/产品默认口令。返回标题、URL、摘要和来源引擎；结论必须再打开原文核对，不要把摘要当事实。",
-		objSchema(map[string]any{
-			"query": strParam("检索词；漏洞场景建议带组件名+版本+CVE/关键词"),
-			"limit": map[string]any{"type": "integer", "description": "返回条数 1-10，默认 6"},
-		}, "query"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
-				Query string `json:"query"`
-				Limit int    `json:"limit"`
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf(fmt.Sprintf("参数解析失败: %v", err)), nil
-			}
-			q := strings.TrimSpace(a.Query)
-			if q == "" {
-				return actool.Errorf(fmt.Sprintf("query 不能为空")), nil
-			}
-			if a.Limit <= 0 || a.Limit > 10 {
-				a.Limit = 6
-			}
-			base := strings.TrimSpace(settingString(s.m.pg, "searxng_url"))
-			if base == "" {
-				base = "http://127.0.0.1:18080"
-			}
-			base = strings.TrimRight(base, "/")
-			u := base + "/search?" + url.Values{
-				"q": {q}, "format": {"json"}, "language": {"zh-CN"}, "safesearch": {"0"},
-			}.Encode()
-			reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("构造搜索请求失败: %v", err)), nil
-			}
-			// 只连本机 SearXNG，不走环境代理（SearXNG 自己配置出口代理）。
-			client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 25 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("SearXNG 请求失败（%s）: %v", base, err)), nil
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-			if resp.StatusCode != http.StatusOK {
-				return actool.Errorf(fmt.Sprintf("SearXNG 返回 HTTP %d: %s", resp.StatusCode, clipText(string(body), 200))), nil
-			}
-			var sr searxngResponse
-			if err := json.Unmarshal(body, &sr); err != nil {
-				return actool.Errorf(fmt.Sprintf("SearXNG 返回不是 JSON: %v", err)), nil
-			}
-			if len(sr.Results) == 0 {
-				return actool.Text("没有检索结果（上游引擎可能限流，换个关键词或稍后重试）"), nil
-			}
-			var b strings.Builder
-			fmt.Fprintf(&b, "SearXNG 检索「%s」，%d 条：\n", q, min(len(sr.Results), a.Limit))
-			for i, r := range sr.Results {
-				if i >= a.Limit {
-					break
-				}
-				fmt.Fprintf(&b, "\n%d. %s\n   %s\n", i+1, clipText(r.Title, 160), r.URL)
-				if c := clipText(r.Content, 320); c != "" {
-					fmt.Fprintf(&b, "   %s\n", c)
-				}
-				meta := r.Engine
-				if r.PublishedDate != "" {
-					meta += " · " + clipText(r.PublishedDate, 32)
-				}
-				if meta != "" {
-					fmt.Fprintf(&b, "   [%s]\n", meta)
-				}
-			}
-			if len(sr.UnresponsiveEngines) > 0 {
-				fmt.Fprintf(&b, "\n（%d 个引擎本轮无响应，不影响以上结果）", len(sr.UnresponsiveEngines))
-			}
-			return actool.Text(b.String()), nil
-		})
-}
-
-// seedIntelWriteTools 把三个 host 工具注册进 tools 表（首次插入；之后页面可改）。
-// 未绑定到某 agent 时 ToolResolve 会丢弃该工具，所以这里按角色给最小集合。
 func (s *Server) seedIntelWriteTools() {
 	if s.m == nil || s.m.pg == nil {
 		return
@@ -265,5 +168,4 @@ func (s *Server) seedIntelWriteTools() {
 	}
 	seed(s.toolRecordCredential(), []string{"worker", "mainagent", "pentest", "auto"})
 	seed(s.toolSetSystemName(), []string{"worker", "planner", "mainagent", "pentest", "auto"})
-	seed(s.toolSearxngSearch(), []string{"worker", "planner", "mainagent", "pentest", "auto", "retester"})
 }

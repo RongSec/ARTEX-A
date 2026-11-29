@@ -600,8 +600,8 @@ export default function SystemSettingsPage() {
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）、<b>DeepSeek</b>（复用当前 LLM 配置）或{" "}
+              <b>SearXNG</b>（自建实例，无 API 配额）。总开关关闭时，各 Agent 的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -639,9 +639,16 @@ export default function SystemSettingsPage() {
                     <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
                     <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
                     <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
+                    <SelectItem value="searxng">SearXNG（自建 · 无 API 配额）</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
+            )}
+            {webSearch && backend === "searxng" && (
+              <p className="text-muted-foreground text-xs">
+                使用系统内置 SearXNG 地址（settings.searxng_url，默认 http://127.0.0.1:18080）。
+                每个 Agent 仍需在 Agent 配置里打开「网络搜索」；工具名仍是 web_search。
+              </p>
             )}
 
             {webSearch && backend === "deepseek" && (
