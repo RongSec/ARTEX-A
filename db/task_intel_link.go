@@ -144,6 +144,36 @@ FROM task_intel_links WHERE task_id=$1 AND related_task_id=$2`, taskID, relatedT
 	return &l, nil
 }
 
+// AdoptedRelatedTaskIDs 返回本任务【已采纳】的来源任务 id（只取 out 方向）。
+//
+// 为什么不用 ReaderRefs：那是给规划者的富视图（每条还要算 endpoints 重合度、
+// 五类计数，一条 ref 两三次额外查询）。调度器每 tick 要对每个运行中任务算一次
+// 「我勾连的旧任务有没有长新东西」，只需要 id，用富视图等于为丢掉的数据付费。
+func (d *DB) AdoptedRelatedTaskIDs(ctx context.Context, taskID int64) ([]int64, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT related_task_id FROM task_intel_links
+WHERE task_id=$1 AND decision='adopted'
+ORDER BY created_at DESC, id DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id > 0 && id != taskID {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
 // TaskIntelLinkTrace 是一条「任务视角」的勾连记录：既覆盖本任务勾连别人
 // （direction=out），也覆盖别人勾连本任务（direction=in）。Related* 是对端
 // 任务与它所属项目；相关项目可能为空（任务未挂项目）。

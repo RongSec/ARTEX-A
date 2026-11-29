@@ -377,38 +377,19 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 					"note":       "未能从 surface 中抽出可比对的键（URL/路径/host:port/产品版本）；可改用更具体的接口或资产描述重试。" + readerLinkCandidateNote,
 				})
 			}
-			matches, err := s.m.pg.MatchTaskIntel(ctx, pid, keys, excludeID, scope == "cross")
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+			q, qerr := s.queryReaderLinks(ctx, pid, excludeID, keys, scope == "cross", limit)
+			if qerr != nil {
+				return actool.Errorf(qerr.Error()), nil
 			}
-			// V11：精确 match_key 只认「归一化后完全相等」，同 controller 的
-			// /api/user/list 与 /api/user/info 会漏。这里补一层路径模糊匹配，
-			// 按 (task_id,kind,key) 与精确结果合并（精确优先，不重复计分）。
-			exactCount := len(matches)
-			if fuzzy, ferr := s.m.pg.MatchTaskIntelFuzzy(ctx, pid, keys, excludeID, scope == "cross", 0.6); ferr == nil {
-				matches = mergeIntelMatches(matches, fuzzy)
-			} else {
-				debug["fuzzy_error"] = ferr.Error()
+			// debug 面：把 surface → 精确键 → 匹配键的换算结果一并回给模型/
+			// 运维，线上排查"为什么 0 候选"时不必再猜比对口径。
+			debug["exact_rows"] = q.ExactRows
+			debug["fuzzy_rows"] = q.FuzzyRows
+			debug["weak_dropped"] = q.WeakDropped
+			if q.FuzzyErr != nil {
+				debug["fuzzy_error"] = q.FuzzyErr.Error()
 			}
-			debug["exact_rows"] = exactCount
-			debug["fuzzy_rows"] = len(matches) - exactCount
-			cands, weakDropped := aggregateReaderLinkCandidates(matches, limit)
-			debug["weak_dropped"] = weakDropped
-			// 候选落库：审计要能列出「所有候选的评分与是否采纳」。只落不给
-			// 规划者——暴露门槛在 adopt（阅读者读完两张图后的 relevance 评分）。
-			// 已有 adopted/dismissed 的对会被 SaveCandidateIntelLink 保护，不覆盖。
-			if excludeID > 0 {
-				for _, c := range cands {
-					raw, _ := json.Marshal(c.Hits)
-					_, _, _ = s.m.pg.SaveCandidateIntelLink(ctx, db.TaskIntelLink{
-						ProjectID: pid, TaskID: excludeID, RelatedTaskID: c.TaskID,
-						Reason: fmt.Sprintf("SQL 命中 %d 条（%.2f/%s），待阅读者读图判定",
-							c.HitCount, c.MatchScore, c.MatchStrength),
-						Matched: raw, MatchStrength: c.MatchStrength,
-						MatchScore: c.MatchScore, MatchHits: c.HitCount,
-					})
-				}
-			}
+			cands := q.Cands
 			out := map[string]any{
 				"surface":    a.Surface,
 				"scope":      scope,
@@ -422,6 +403,64 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 			}
 			return jsonResult(out)
 		})
+}
+
+// readerLinkQuery 是「按攻击面键找候选」的唯一实现，工具（request_reader_links）
+// 与调度器（图变更锚点）共用同一份。
+//
+// 为什么要共用：打分口径、模糊阈值、weak 过滤、候选落库全在这里。分两套实现
+// 时任何一处改了另一处不会跟着改——两条路径对同一批键给出不同候选，排查成本
+// 极高（同一个接口在工具里是 medium、在锚点里被 weak 丢掉，这种 bug 只能靠
+// 对日志才能发现）。
+type readerLinkQuery struct {
+	Keys        []db.IntelKeyRef
+	Cands       []readerLinkCandidate
+	ExactRows   int
+	FuzzyRows   int
+	WeakDropped int
+	// FuzzyErr 非致命：模糊匹配失败时降级为「只用精确命中」，不让整次查询失败。
+	FuzzyErr error
+}
+
+// queryReaderLinks 做「精确 JOIN + 路径模糊补漏 → 聚合打分 → 候选落库」。
+// cross=false 只看同项目；true 只看其它开启了 reader_enabled 的项目。
+// excludeTaskID>0 时把候选写进 task_intel_links(decision=candidate)，供审计。
+func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID int64, keys []db.IntelKeyRef, cross bool, limit int) (readerLinkQuery, error) {
+	q := readerLinkQuery{Keys: keys}
+	if len(keys) == 0 || projectID <= 0 {
+		return q, nil
+	}
+	matches, err := s.m.pg.MatchTaskIntel(ctx, projectID, keys, excludeTaskID, cross)
+	if err != nil {
+		return q, err
+	}
+	q.ExactRows = len(matches)
+	// V11：精确 match_key 只认「归一化后完全相等」，同 controller 的
+	// /api/user/list 与 /api/user/info 会漏。补一层路径模糊匹配，按
+	// (task_id,kind,key) 与精确结果合并（精确优先，不重复计分）。
+	if fuzzy, ferr := s.m.pg.MatchTaskIntelFuzzy(ctx, projectID, keys, excludeTaskID, cross, 0.6); ferr == nil {
+		matches = mergeIntelMatches(matches, fuzzy)
+	} else {
+		q.FuzzyErr = ferr
+	}
+	q.FuzzyRows = len(matches) - q.ExactRows
+	q.Cands, q.WeakDropped = aggregateReaderLinkCandidates(matches, limit)
+	// 候选落库：审计要能列出「所有候选的评分与是否采纳」。只落不给规划者——
+	// 暴露门槛在 adopt（阅读者读完两张图后的 relevance 评分）。已有
+	// adopted/dismissed 的对会被 SaveCandidateIntelLink 保护，不覆盖。
+	if excludeTaskID > 0 {
+		for _, c := range q.Cands {
+			raw, _ := json.Marshal(c.Hits)
+			_, _, _ = s.m.pg.SaveCandidateIntelLink(ctx, db.TaskIntelLink{
+				ProjectID: projectID, TaskID: excludeTaskID, RelatedTaskID: c.TaskID,
+				Reason: fmt.Sprintf("SQL 命中 %d 条（%.2f/%s），待阅读者读图判定",
+					c.HitCount, c.MatchScore, c.MatchStrength),
+				Matched: raw, MatchStrength: c.MatchStrength,
+				MatchScore: c.MatchScore, MatchHits: c.HitCount,
+			})
+		}
+	}
+	return q, nil
 }
 
 // mergeIntelMatches 把精确 JOIN 与模糊补漏的命中行合并，按

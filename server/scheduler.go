@@ -32,16 +32,11 @@ type Scheduler struct {
 	lastAnchor map[int64]time.Time
 }
 
-// projectGraphFireInterval 是同项目两次图变更触发的最小间隔。
+// readerAnchorFireInterval 是同一锚点任务两次「图变更阅读」的最小间隔。
 // 任务运行时事件几乎不间断；阅读者每轮要判多个候选（每个约 2~3 万输入
 // token），1 分钟一轮会把 worker 的模型配额吃掉。5 分钟足够捕捉跨任务复用，
 // 又不会让阅读者成为主要成本。
-const projectGraphFireInterval = 5 * time.Minute
-
-// readerAnchorFireInterval 与 projectGraphFireInterval 同值不同义：前者按
-// 锚点任务节流（一个项目里 5 个运行任务 = 5 个独立锚点），后者是历史上按
-// 项目的口径。保留两个名字是为了让调用点自解释。
-const readerAnchorFireInterval = projectGraphFireInterval
+const readerAnchorFireInterval = 5 * time.Minute
 
 const (
 	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
@@ -306,61 +301,6 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 // 作用域（另一条是定时触发的【scope=cross】），改成锚点模型后前缀不变，
 // 以免存量提示词与判别逻辑同时失效。
 const trReaderAnchorPrefix = "【scope=project】"
-
-// projectEventGroup 是 fireProjectGraph 的分组结果（纯函数产物，单测断言用）。
-type projectEventGroup struct {
-	projectID int64
-	events    []db.GraphEvent
-}
-
-// groupGraphEventsByProject 纯函数：把一批事件按 project_id 分组，组顺序=
-// 该项目首事件的出现顺序（水位扫出是 id 升序→项目按"最早变更"排序，稳定
-// 且对测试可断言）；组内保持原顺序。
-func groupGraphEventsByProject(events []db.GraphEvent) []projectEventGroup {
-	byProject := map[int64][]db.GraphEvent{}
-	var order []int64
-	for _, e := range events {
-		if _, seen := byProject[e.ProjectID]; !seen {
-			order = append(order, e.ProjectID)
-		}
-		byProject[e.ProjectID] = append(byProject[e.ProjectID], e)
-	}
-	out := make([]projectEventGroup, 0, len(order))
-	for _, pid := range order {
-		out = append(out, projectEventGroup{projectID: pid, events: byProject[pid]})
-	}
-	return out
-}
-
-// renderEventLimit 触发清单最多渲染的事件条数（超出的只报计数，防一批积压
-// 把 observer 上下文撑爆——投影/事件全量仍可读，清单只是"本次有哪些变更"）。
-const renderEventLimit = 30
-
-// renderProjectGraphMessage 纯函数：把某项目的一批图事件渲染成喂 observer 的
-// 触发消息正文（不含 agent 的用户消息模板 tr.ProjectGraphMessage——那由调用方
-// 拼接，与本渲染解耦、便于单测）。清单 ≤renderEventLimit 条，含 kind/摘要/
-// task_id；超出部分折叠成一行计数。无事件返回 ""（调用方已提前拦，这里防御）。
-func renderProjectGraphMessage(projectID int64, events []db.GraphEvent) string {
-	if len(events) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n【本次由项目 #%d 的探索图变更触发】", projectID)
-	shown := events
-	omitted := 0
-	if len(shown) > renderEventLimit {
-		omitted = len(shown) - renderEventLimit
-		shown = shown[:renderEventLimit]
-	}
-	fmt.Fprintf(&b, "\n本批 %d 条变更：", len(events))
-	for _, e := range shown {
-		fmt.Fprintf(&b, "\n- %s", e.DeltaSummary)
-	}
-	if omitted > 0 {
-		fmt.Fprintf(&b, "\n- …另有 %d 条未列出（用 query_project_index 查看全量投影）", omitted)
-	}
-	return b.String()
-}
 
 // fireGoals fires on_goal_met triggers for met goals not yet in the fired set.
 func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {

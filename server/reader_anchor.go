@@ -126,21 +126,15 @@ func topCandidateScore(a readerAnchor) float64 {
 }
 
 // readerCandidatesFor 是「SQL 比对」本体：拿锚点的键在同项目里找别的任务，
-// 合并精确 + 模糊命中，聚合成候选，再滤掉「判过且证据没变」的对。
+// 再滤掉「判过且证据没变」的对。找候选本身复用 queryReaderLinks（与
+// request_reader_links 工具同一份实现），这里只多一道重判闸。
 func (s *Server) readerCandidatesFor(ctx context.Context, projectID, anchorTaskID int64, keys []db.IntelKeyRef) []readerLinkCandidate {
-	matches, err := s.m.pg.MatchTaskIntel(ctx, projectID, keys, anchorTaskID, false)
-	if err != nil {
+	q, err := s.queryReaderLinks(ctx, projectID, anchorTaskID, keys, false, readerLinkDefaultLimit)
+	if err != nil || len(q.Cands) == 0 {
 		return nil
 	}
-	if fuzzy, ferr := s.m.pg.MatchTaskIntelFuzzy(ctx, projectID, keys, anchorTaskID, false, 0.6); ferr == nil {
-		matches = mergeIntelMatches(matches, fuzzy)
-	}
-	cands, _ := aggregateReaderLinkCandidates(matches, readerLinkDefaultLimit)
-	if len(cands) == 0 {
-		return nil
-	}
-	out := make([]readerLinkCandidate, 0, len(cands))
-	for _, c := range cands {
+	out := make([]readerLinkCandidate, 0, len(q.Cands))
+	for _, c := range q.Cands {
 		prev, perr := s.m.pg.TaskIntelLinkFor(ctx, anchorTaskID, c.TaskID)
 		if perr != nil {
 			continue
@@ -183,21 +177,14 @@ func linkNeedsRejudge(prev *db.TaskIntelLink, cand readerLinkCandidate) bool {
 }
 
 // adoptedSourceIDs 返回本任务 adopt 过的来源任务 id（只取 out 方向）。
+// 用 db.AdoptedRelatedTaskIDs 这一条只读 id 的 SQL，不套 ReaderRefs
+// （那是给规划者的富视图，每条 ref 还要算重合接口与五类计数）。
 func (s *Server) adoptedSourceIDs(ctx context.Context, taskID int64) []int64 {
-	traces, err := s.m.pg.ListTaskIntelLinkTraces(ctx, taskID)
+	ids, err := s.m.pg.AdoptedRelatedTaskIDs(ctx, taskID)
 	if err != nil {
 		return nil
 	}
-	var out []int64
-	for _, t := range traces {
-		if t.Direction != "out" || t.Decision != "adopted" {
-			continue
-		}
-		if t.RelatedTaskID > 0 && t.RelatedTaskID != taskID {
-			out = append(out, t.RelatedTaskID)
-		}
-	}
-	return out
+	return ids
 }
 
 // intelKeyRefs 把情报行转成比对键（kind+key 去重，按 kind 价值排序后截断）。
