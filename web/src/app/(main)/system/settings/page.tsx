@@ -23,6 +23,9 @@ export default function SystemSettingsPage() {
   const [packetShot, setPacketShot] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
+  // 自建 SearXNG 地址：单独一项，保存后立即生效（工具每次调用现读）。
+  const [searxngUrlInput, setSearxngUrlInput] = React.useState("");
+  const [savingSearxngUrl, setSavingSearxngUrl] = React.useState(false);
   const [braveKeySet, setBraveKeySet] = React.useState(false);
   const [braveKeyInput, setBraveKeyInput] = React.useState("");
   const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
@@ -58,6 +61,7 @@ export default function SystemSettingsPage() {
     setPacketShot(!!s.packet_shot_enabled);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
+    setSearxngUrlInput(s.searxng_url || "");
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
     setOutboundProxyInput(s.outbound_proxy ?? s.web_search_proxy ?? "");
@@ -208,6 +212,19 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingKey(false));
+  };
+
+  // 保存 SearXNG 地址（空 = 清除，后端回落 127.0.0.1:18080）
+  const saveSearxngUrl = () => {
+    setSavingSearxngUrl(true);
+    api
+      .setSettings({ searxng_url: searxngUrlInput.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存 SearXNG 地址");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSearxngUrl(false));
   };
 
   const saveTavilyKey = () => {
@@ -645,10 +662,29 @@ export default function SystemSettingsPage() {
               </div>
             )}
             {webSearch && backend === "searxng" && (
-              <p className="text-muted-foreground text-xs">
-                使用系统内置 SearXNG 地址（settings.searxng_url，默认 http://127.0.0.1:18080）。
-                每个 Agent 仍需在 Agent 配置里打开「网络搜索」；工具名仍是 web_search。
-              </p>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="searxng-url" className="text-sm font-normal text-muted-foreground">
+                  SearXNG 地址
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="searxng-url"
+                    autoComplete="off"
+                    placeholder="http://127.0.0.1:18080（留空用默认）"
+                    value={searxngUrlInput}
+                    disabled={!loaded || savingSearxngUrl}
+                    onChange={(e) => setSearxngUrlInput(e.target.value)}
+                  />
+                  <Button type="button" onClick={saveSearxngUrl} disabled={!loaded || savingSearxngUrl}>
+                    保存
+                  </Button>
+                </div>
+                <p className="text-muted-foreground text-xs leading-relaxed">
+                  SearXNG 需开启 <code className="bg-muted rounded px-1">format=json</code>（settings.yml 的 search.formats），
+                  并关闭 <code className="bg-muted rounded px-1">limiter</code>；上游出口由 SearXNG 自己配代理，
+                  本系统只连这个地址。工具名仍是 <b>web_search</b>，每个 Agent 仍需在 Agent 配置里打开「网络搜索」。
+                </p>
+              </div>
             )}
 
             {webSearch && backend === "deepseek" && (

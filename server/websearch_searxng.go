@@ -38,11 +38,18 @@ type searxngResponse struct {
 	UnresponsiveEngines [][]string      `json:"unresponsive_engines"`
 }
 
+// settingSearxngURL 是 SearXNG 实例地址（设置 → 网络搜索 → 来源选 SearXNG 后可改）。
+const settingSearxngURL = "searxng_url"
+
+// defaultSearxngURL 是本机默认值：宿主用 host 网络部署时，SearXNG 常监听
+// 127.0.0.1:18080；改成远程实例只改设置里这一项。
+const defaultSearxngURL = "http://127.0.0.1:18080"
+
 // searxngBaseURL 读设置里的 SearXNG 地址；默认本机 18080（host 网络部署）。
 func (s *Server) searxngBaseURL() string {
-	base := strings.TrimSpace(settingString(s.m.pg, "searxng_url"))
+	base := strings.TrimSpace(settingString(s.m.pg, settingSearxngURL))
 	if base == "" {
-		base = "http://127.0.0.1:18080"
+		base = defaultSearxngURL
 	}
 	return strings.TrimRight(base, "/")
 }

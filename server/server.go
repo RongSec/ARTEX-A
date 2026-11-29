@@ -3578,6 +3578,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	searxBase := strings.TrimSpace(settingString(s.m.pg, settingSearxngURL))
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
@@ -3592,6 +3593,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"llm_record":               s.m.LLMRecordEnabled(),
 		"web_search_enabled":       on,
 		"web_search_backend":       backend,
+		"searxng_url":              searxBase, // 自建 SearXNG 地址(空=UI 显示默认值)
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // 兼容字段：等同 outbound_proxy
@@ -3669,6 +3671,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
 		WebSearchBackend *string `json:"web_search_backend"`
+		SearxngURL       *string `json:"searxng_url"` // 自建 SearXNG 地址；null=不改，""=回落默认 127.0.0.1:18080
 		BraveKey         *string `json:"brave_search_api_key"`
 		TavilyKey        *string `json:"tavily_search_api_key"`
 		WebSearchProxy   *string `json:"web_search_proxy"`   // 兼容字段：等同 outbound_proxy
@@ -3867,6 +3870,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		changed = true
+	}
+	// SearXNG 实例地址：独立一项，改它不重建 agent（工具每次调用现读）。
+	if req.SearxngURL != nil {
+		u := strings.TrimSpace(*req.SearxngURL)
+		if u != "" {
+			if pu, err := url.Parse(u); err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+				writeErr(w, 400, "SearXNG 地址必须是 http(s)://主机[:端口] 形式")
+				return
+			}
+		}
+		if err := s.m.pg.SetSetting(settingSearxngURL, u); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
