@@ -451,7 +451,7 @@ func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID 
 	if cross {
 		minScore = readerLinkMinScoreCrossProject
 	}
-	q.Cands, q.WeakDropped = aggregateReaderLinkCandidates(matches, limit, minScore)
+	q.Cands, q.WeakDropped = aggregateReaderLinkCandidates(matches, limit, minScore, keys)
 	// 候选落库：审计要能列出「所有候选的评分与是否采纳」。只落不给规划者——
 	// 暴露门槛在 adopt（阅读者读完两张图后的 relevance 评分）。已有
 	// adopted/dismissed 的对会被 SaveCandidateIntelLink 保护，不覆盖。
@@ -503,7 +503,7 @@ func mergeIntelMatches(exact, fuzzy []db.IntelTaskMatch) []db.IntelTaskMatch {
 // 组件 0.3。Σ≥2.0 strong、Σ≥1.0 medium、Σ>0 weak。
 // **weak 不进候选**：单条模糊路径或仅组件同名，不足以让阅读者去读两张完整图。
 // 组件仍然随强信号返回（作为旁证），只是不能单独成候选。
-func aggregateReaderLinkCandidates(matches []db.IntelTaskMatch, limit int, minScore int) ([]readerLinkCandidate, int) {
+func aggregateReaderLinkCandidates(matches []db.IntelTaskMatch, limit int, minScore int, anchorKeys []db.IntelKeyRef) ([]readerLinkCandidate, int) {
 	if len(matches) == 0 {
 		return []readerLinkCandidate{}, 0
 	}
@@ -535,14 +535,13 @@ func aggregateReaderLinkCandidates(matches []db.IntelTaskMatch, limit int, minSc
 			continue // vuln 等不可比类型
 		}
 		hitSeen[m.TaskID][id] = true
-		// 三档：exact=归一化相等；analog=模糊相似度 1.0（参数/版本归一后相等，
-		// 如 /api/user/{id} 与 /api/user/123）；similar=其余模糊命中。
-		// 机械分按档给权重（见 reader_score.go），不再用 1.0/0.6 的 Σ 口径。
+		// 档位由「锚点侧全部接口」与这条候选键的关系决定：相同接口 / 相似接口
+		// （同本体不同 base）/ 相同 base / 路径相近。见 reader_score.go。
 		tier := how
-		if how == "fuzzy" {
-			tier = "similar"
-			if score >= 0.999 {
-				tier = "analog"
+		if m.Kind == db.IntelKindEndpoint {
+			if t := classifyHit(anchorKeys, m.Key); t != "" {
+				tier = t
+				score = 1 // 仅供 audit 显示，不再参与打分
 			}
 		}
 		c.Hits = append(c.Hits, readerLinkHit{

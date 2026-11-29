@@ -821,24 +821,31 @@ func TestIntelSurfaceKeysHighFreqComponents(t *testing.T) {
 // 分（同项目 55 / 跨项目 70）。旧口径（Σ≥1.0 medium）已废弃——它让「1 精确 +
 // 1 模糊」就进候选，跨项目时会送来大量噪声。
 func TestReaderLinkScoringMechanical(t *testing.T) {
-	// 3 条相同接口 + 12 条相似接口 + 1 个相同组件 = 36 + 24 + 3 = 63。
-	mk := func(task int64, kind, key string, fuzzy float64) db.IntelTaskMatch {
-		m := db.IntelTaskMatch{TaskIntel: db.TaskIntel{TaskID: task, Kind: kind, Key: key, MatchKey: key}}
+	// 用户口径的例子：3 条相同接口 + 12 条相似接口（同本体不同 base）+ 1 个组件。
+	// 36（12×3）+ 24（6×12，封顶 24）+ 3 = 63。
+	mk := func(kind, key string, fuzzy float64) db.IntelTaskMatch {
+		m := db.IntelTaskMatch{TaskIntel: db.TaskIntel{TaskID: 1, Kind: kind, Key: key, MatchKey: key}}
 		if fuzzy > 0 {
 			m.MatchScore, m.MatchKind = fuzzy, "fuzzy"
 		}
 		return m
 	}
+	anchorKeys := []db.IntelKeyRef{}
 	var matches []db.IntelTaskMatch
 	for i := 0; i < 3; i++ {
-		matches = append(matches, mk(1, db.IntelKindEndpoint, "/api/v1/user/list"+string(rune('a'+i)), 0))
+		path := "/api/user/list" + string(rune('a'+i))
+		anchorKeys = append(anchorKeys, db.IntelKeyRef{Kind: db.IntelKindEndpoint, Key: path})
+		matches = append(matches, mk(db.IntelKindEndpoint, path, 0))
 	}
+	// 相似接口：本体相同、base 不同（neikong vs leasing）。
 	for i := 0; i < 12; i++ {
-		matches = append(matches, mk(1, db.IntelKindEndpoint, "/api/order/detail"+string(rune('a'+i)), 0.7))
+		torso := "/user/detail" + string(rune('a'+i))
+		anchorKeys = append(anchorKeys, db.IntelKeyRef{Kind: db.IntelKindEndpoint, Key: "/neikong" + torso})
+		matches = append(matches, mk(db.IntelKindEndpoint, "/leasing"+torso, 0.8))
 	}
-	matches = append(matches, mk(1, db.IntelKindComponent, "nginx@1.18", 0))
+	matches = append(matches, mk(db.IntelKindComponent, "nginx@1.18", 0))
 
-	out, dropped := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreSameProject)
+	out, dropped := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreSameProject, anchorKeys)
 	if dropped != 0 || len(out) != 1 {
 		t.Fatalf("63 分应过同项目门槛 55，得到 %d 个候选（丢弃 %d）: %+v", len(out), dropped, out)
 	}
@@ -846,8 +853,37 @@ func TestReaderLinkScoringMechanical(t *testing.T) {
 		t.Fatalf("机械分应为 63，得到 %.0f（%s）", out[0].MatchScore, out[0].ScoreParts)
 	}
 	// 同一批证据换成跨项目门槛：63 < 70，必须被丢弃。
-	if got, drop2 := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreCrossProject); len(got) != 0 || drop2 != 1 {
+	if got, drop2 := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreCrossProject, anchorKeys); len(got) != 0 || drop2 != 1 {
 		t.Fatalf("63 分不该过跨项目门槛 70，得到 %+v（丢弃 %d）", got, drop2)
+	}
+}
+
+// TestReaderLinkSameBase：base 相同、接口本体不同 → 弱信号（4 分/条）。
+// /neikong/user 与 /neikong/login 属于同一子系统但不是同一个接口。
+func TestReaderLinkSameBase(t *testing.T) {
+	// 4 条 × 4 分 = 16（正好封顶）。
+	score, parts := mechanicalLinkScore([]readerLinkHit{
+		{Kind: "endpoint", Key: "/neikong/login", Match: hitTierBase},
+		{Kind: "endpoint", Key: "/neikong/role", Match: hitTierBase},
+		{Kind: "endpoint", Key: "/neikong/dept", Match: hitTierBase},
+		{Kind: "endpoint", Key: "/neikong/menu", Match: hitTierBase},
+	})
+	if score != 16 || parts["endpoint_base"] != 4 {
+		t.Fatalf("4 条相同 base 应得 16 分（base=4），得到 %d %+v", score, parts)
+	}
+	// 通用 base（api）不算同一子系统：/api/user 与 /api/role 不应进 base 档。
+	genericAnchor := []db.IntelKeyRef{{Kind: db.IntelKindEndpoint, Key: "/api/user"}}
+	if tier := classifyHit(genericAnchor, "/api/role"); tier == hitTierBase {
+		t.Fatalf("api 是通用 base，/api/role 不该判成「相同 base」")
+	}
+	// 非通用 base 才给分：neikong 下换接口是本子系统的另一条线。
+	neikongAnchor := []db.IntelKeyRef{{Kind: db.IntelKindEndpoint, Key: "/neikong/user"}}
+	if tier := classifyHit(neikongAnchor, "/neikong/login"); tier != hitTierBase {
+		t.Fatalf("/neikong/login 相对 /neikong/user 应判成「相同 base」，得到 %q", tier)
+	}
+	// base 不同、本体相同 → 相似接口（相似度高于同 base）。
+	if tier := classifyHit(neikongAnchor, "/leasing/user"); tier != hitTierTorso {
+		t.Fatalf("/leasing/user 相对 /neikong/user 应判成「相似接口」，得到 %q", tier)
 	}
 }
 
@@ -859,7 +895,7 @@ func TestReaderLinkComponentOnlyDropped(t *testing.T) {
 		{TaskIntel: db.TaskIntel{TaskID: 2, Kind: db.IntelKindComponent, Key: "dvwa@1.10", MatchKey: "dvwa", Value: "DVWA 1.10"}},
 		{TaskIntel: db.TaskIntel{TaskID: 2, Kind: db.IntelKindEndpoint, Key: "post /vulnerabilities/sqli/", MatchKey: "/vulnerabilities/sqli/", Value: "http://t/x"}},
 	}
-	out, dropped := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreSameProject)
+	out, dropped := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreSameProject, nil)
 	if len(out) != 0 {
 		t.Fatalf("1 个接口 + 1 个组件只有 15 分，不该进候选: %+v", out)
 	}

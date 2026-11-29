@@ -41,6 +41,8 @@ type readerAnchor struct {
 	LinkedIDs []int64
 	// Cands 是仍需判定的候选（已按范围门槛过滤、已排除「判过且证据未变」）。
 	Cands []readerLinkCandidate
+	// Scopes 是本轮实际生效的视角（跨任务 / 跨项目），渲染给模型看。
+	Scopes []string
 }
 
 // readerAnchorInterval 是同一个任务两次锚点阅读的最小间隔。
@@ -121,8 +123,13 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 
 	cands := make([]readerLinkCandidate, 0, 6)
 	seen := map[int64]bool{}
-	// 同项目：需要本项目开启【跨任务】视角。
-	if s.projectObserverEnabled(ctx, rt.ProjectID) {
+	var scopes []string
+	// 两个视角是独立的开关（用户口径：视角不同，不是同一件事）：
+	//   - 跨任务（observer_enabled）：本项目内任务互相比对；
+	//   - 跨项目（reader_enabled）  ：本项目参与跨项目比对——既包括「我去读别人的」，
+	//     也包括「别人能读我的」（SQL 侧同样要求目标项目 reader_enabled）。
+	obsOn, ownCrossOn := s.projectReaderSwitches(ctx, rt.ProjectID)
+	if obsOn {
 		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, false, readerLinkDefaultLimit); qerr == nil {
 			for _, c := range q.Cands {
 				if !seen[c.TaskID] {
@@ -130,14 +137,21 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 					cands = append(cands, c)
 				}
 			}
+			if len(q.Cands) > 0 {
+				scopes = append(scopes, "跨任务")
+			}
 		}
 	}
-	// 跨项目：SQL 内已按目标项目 reader_enabled 过滤。
-	if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, true, readerLinkDefaultLimit); qerr == nil {
-		for _, c := range q.Cands {
-			if !seen[c.TaskID] {
-				seen[c.TaskID] = true
-				cands = append(cands, c)
+	if ownCrossOn {
+		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, true, readerLinkDefaultLimit); qerr == nil {
+			for _, c := range q.Cands {
+				if !seen[c.TaskID] {
+					seen[c.TaskID] = true
+					cands = append(cands, c)
+				}
+			}
+			if len(q.Cands) > 0 {
+				scopes = append(scopes, "跨项目")
 			}
 		}
 	}
@@ -162,7 +176,7 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 	}
 	return readerAnchor{
 		TaskID: rt.ID, ProjectID: rt.ProjectID, TaskName: rt.Name,
-		Surface: keys, LinkedIDs: linkedHit, Cands: need,
+		Surface: keys, LinkedIDs: linkedHit, Cands: need, Scopes: scopes,
 	}, true
 }
 
@@ -177,17 +191,21 @@ func (s *Server) adoptedSourceIDs(ctx context.Context, taskID int64) []int64 {
 	return ids
 }
 
-// projectObserverEnabled 读项目的【跨任务视角】开关（observer_enabled）。
-// 读不到项目（任务没挂项目）时按关闭处理：没有项目就没有跨任务可比。
-func (s *Server) projectObserverEnabled(ctx context.Context, projectID int64) bool {
+// projectReaderSwitches 读项目的两个阅读开关：
+//
+//	跨任务 observer_enabled —— 本项目内任务互相比对
+//	跨项目 reader_enabled   —— 本项目参与跨项目比对（双向：读别人 + 被读）
+//
+// 任务没挂项目时两个都按关闭处理：没有项目就没有可比范围。
+func (s *Server) projectReaderSwitches(ctx context.Context, projectID int64) (crossTask, crossProject bool) {
 	if projectID <= 0 {
-		return false
+		return false, false
 	}
 	p, err := s.m.pg.GetProject(projectID)
 	if err != nil || p == nil {
-		return false
+		return false, false
 	}
-	return p.ObserverEnabled
+	return p.ObserverEnabled, p.ReaderEnabled
 }
 
 func topCandidateScore(a readerAnchor) float64 {
@@ -300,6 +318,9 @@ func renderReaderAnchorMessage(a readerAnchor, now time.Time) string {
 		fmt.Fprintf(&b, " %s", clipText(n, 80))
 	}
 	fmt.Fprintf(&b, "\n时间：%s（每 %d 分钟一个窗口）", now.Format("2006-01-02 15:04"), int(readerAnchorInterval.Minutes()))
+	if len(a.Scopes) > 0 {
+		fmt.Fprintf(&b, "\n本轮生效视角：%s（项目开关）", strings.Join(a.Scopes, " + "))
+	}
 	fmt.Fprintf(&b, "\n参与比对的情报 %d 条（本任务全部 + 勾连来源）：", len(a.Surface))
 	shown := a.Surface
 	if len(shown) > readerAnchorMaxRowsRender {
@@ -318,11 +339,12 @@ func renderReaderAnchorMessage(a readerAnchor, now time.Time) string {
 		readerLinkMinScoreSameProject, readerLinkMinScoreCrossProject)
 	for _, c := range a.Cands {
 		scope := "跨项目"
+		threshold := 75
 		if c.ProjectID == a.ProjectID {
-			scope = "同项目"
+			scope, threshold = "同项目", 60
 		}
-		fmt.Fprintf(&b, "\n- task#%d %s（%s，%s，命中 %d 条）：%s",
-			c.TaskID, clipText(c.TaskName, 40), c.ScoreParts, scope, c.HitCount, renderCandidateHits(c.Hits, 4))
+		fmt.Fprintf(&b, "\n- task#%d %s（%s，%s，采纳门槛 %d，命中 %d 条）：%s",
+			c.TaskID, clipText(c.TaskName, 40), c.ScoreParts, scope, threshold, c.HitCount, renderCandidateHits(c.Hits, 4))
 	}
 	fmt.Fprintf(&b, "\n\n判定方式：对每个候选 judge_related_tasks(task_id=%d, candidate_ids=[...]) 一次判完；"+
 		"判官会读两边完整图并给 0-100 分。门槛：同项目 ≥60 采纳、跨项目 ≥75 采纳。"+

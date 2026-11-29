@@ -90,7 +90,7 @@ func TestRenderReaderAnchorMessage(t *testing.T) {
 		Cands: []readerLinkCandidate{{
 			TaskID: 9, TaskName: "旧任务", ProjectID: 3,
 			MatchScore: 63, MatchStrength: "medium", HitCount: 2,
-			ScoreParts: "63 分（同接口3 相似12 组件1）",
+			ScoreParts: "63 分（相同接口3 相似接口12 组件1）",
 			Hits: []readerLinkHit{
 				{Kind: "endpoint", Key: "GET /api/user/list", Score: 1.0, Match: "exact"},
 				{Kind: "component", Key: "nginx 1.18", Score: 0.3, Match: "exact"},
@@ -107,7 +107,7 @@ func TestRenderReaderAnchorMessage(t *testing.T) {
 		}
 	}
 	// 候选必须点名命中明细与机械分构成，否则模型没有依据判「值不值得读图」。
-	if !strings.Contains(msg, "/api/user/list") || !strings.Contains(msg, "同接口3") {
+	if !strings.Contains(msg, "/api/user/list") || !strings.Contains(msg, "相同接口3") {
 		t.Fatalf("候选应带命中明细与分项:\n%s", msg)
 	}
 }

@@ -81,35 +81,33 @@ type readerJudgeOutput struct {
 	Chains  []db.ReaderChain `json:"chains"`
 }
 
-// readerTaskGraphText 把一张任务图渲染成判官能读的完整文本（目标 + 节点正文 +
-// 边 + 情报明细）。V15 起判官读的是这个，而不是只有首行的摘要：
-// 判 60/75 这种门槛时，「这条 fact 到底验证了什么、怎么验的」决定结论，
-// 摘要里只有一个标题，判出来的分数没有依据。代价是 token——所以 SQL 层先
-// 用机械分（55/70）把候选压到个位数，再让判官读全图。
-func (s *Server) readerTaskGraphText(ctx context.Context, taskID int64, maxNodes int) string {
+// readerTaskGraphText 把一张任务图**完整**渲染给判官：目标 + 全部节点正文 +
+// 全部边 + 全部情报明细，不做条数/字数截断。
+//
+// 为什么不截断（用户口径）：判 60/75 这种门槛，结论取决于「这条 fact 到底
+// 验证了什么、怎么验的、请求长什么样」，截断等于让判官看标题打分。成本由
+// 前一级控制——SQL 机械分（55/70）先把候选压到个位数，一次判官调用只读
+// 两张图；模型上下文装不下会直接报错，比「悄悄少读一半」更容易发现。
+func (s *Server) readerTaskGraphText(ctx context.Context, taskID int64) string {
 	pg := s.m.pg
 	if pg == nil || taskID <= 0 {
 		return ""
-	}
-	if maxNodes <= 0 || maxNodes > 80 {
-		maxNodes = 48
 	}
 	t, err := pg.GetTask(taskID)
 	if err != nil || t == nil {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "任务#%d「%s」状态=%s\n目标：%s\n", t.ID, strings.TrimSpace(t.Name), t.Status, clipText(t.Goal, 300))
+	fmt.Fprintf(&b, "任务#%d「%s」状态=%s\n目标：%s\n", t.ID, strings.TrimSpace(t.Name), t.Status, t.Goal)
 	if d := strings.TrimSpace(t.Description); d != "" {
-		fmt.Fprintf(&b, "描述：%s\n", clipText(d, 200))
+		fmt.Fprintf(&b, "描述：%s\n", d)
 	}
 
 	// 节点：goal/finding/fact/intent 优先（判相关性靠结论与测法），其余按 id 补足。
 	rows, qerr := pg.QueryContext(ctx, `
-SELECT id, kind, COALESCE(state,''), COALESCE(payload->>'summary', payload->>'text', '')
+SELECT id, kind, COALESCE(state,''), COALESCE(payload->>'summary', payload->>'text', payload::text)
 FROM exploration_nodes WHERE exploration_id=$1
-ORDER BY CASE kind WHEN 'goal' THEN 0 WHEN 'finding' THEN 1 WHEN 'fact' THEN 2 WHEN 'intent' THEN 3 WHEN 'hint' THEN 4 ELSE 5 END, id
-LIMIT $2`, t.ExplorationID, maxNodes)
+ORDER BY CASE kind WHEN 'goal' THEN 0 WHEN 'finding' THEN 1 WHEN 'fact' THEN 2 WHEN 'intent' THEN 3 WHEN 'hint' THEN 4 ELSE 5 END, id`, t.ExplorationID)
 	if qerr == nil {
 		defer rows.Close()
 		b.WriteString("节点：\n")
@@ -119,15 +117,13 @@ LIMIT $2`, t.ExplorationID, maxNodes)
 			if err := rows.Scan(&id, &kind, &state, &body); err != nil {
 				continue
 			}
-			// 节点正文放宽到 420 字：finding 的复现步骤、fact 的判定依据都在这里，
-			// 只留 180 字等于让判官看标题打分。
-			fmt.Fprintf(&b, "- [%s#%d%s] %s\n", kind, id, stateSuffix(state), clipText(body, 420))
+			fmt.Fprintf(&b, "- [%s#%d%s] %s\n", kind, id, stateSuffix(state), body)
 		}
 	}
 
 	edges, eerr := pg.QueryContext(ctx, `
 SELECT e.src_id, e.rel, e.dst_id FROM exploration_edges e
-WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id LIMIT 100`, t.ExplorationID)
+WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id`, t.ExplorationID)
 	if eerr == nil {
 		defer edges.Close()
 		lines := make([]string, 0, 24)
@@ -148,16 +144,11 @@ WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id LIMIT 100`, t.Explorat
 
 	if intels, ierr := pg.TaskIntelForTask(ctx, taskID); ierr == nil && len(intels) > 0 {
 		b.WriteString("情报：\n")
-		n := 0
 		for _, it := range intels {
-			if n >= 40 {
-				break
-			}
 			if it.Kind == db.IntelKindAsset {
 				continue // 资产只作定位，判相关性用接口/凭据/组件/漏洞
 			}
-			fmt.Fprintf(&b, "- %s %s %s\n", it.Kind, it.Key, clipText(intelDetailText(it), 200))
-			n++
+			fmt.Fprintf(&b, "- %s %s %s\n", it.Kind, it.Key, intelDetailText(it))
 		}
 	}
 	// 判官只需要语义，不需要 host/凭据明文。
@@ -205,8 +196,8 @@ func clipText(s string, max int) string {
 func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int64) readerJudgeVerdict {
 	out := readerJudgeVerdict{CandidateTaskID: candID}
 	rt := &taskLLMRuntime{s: s, taskID: strconv.FormatInt(taskID, 10), agentKey: "reader"}
-	a := s.readerTaskGraphText(ctx, taskID, 60)
-	bb := s.readerTaskGraphText(ctx, candID, 60)
+	a := s.readerTaskGraphText(ctx, taskID)
+	bb := s.readerTaskGraphText(ctx, candID)
 	if a == "" || bb == "" {
 		out.Error = "任务图摘要为空（任务不存在或已删除）"
 		return out

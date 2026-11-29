@@ -81,6 +81,47 @@ func pathSegments(p string) []string {
 	return out
 }
 
+// 通用 base：它们只表示「这是个 API」，不表示同一个业务子系统。相同 base 的
+// 加分不能给这些——/api/user 与 /api/order 毫无关系。
+var genericPathBases = map[string]bool{
+	"api": true, "rest": true, "openapi": true, "service": true, "services": true,
+	"v1": true, "v2": true, "v3": true, "www": true, "portal": true, "web": true,
+}
+
+// SplitPathBase 把路径拆成「业务 base + 接口本体」，只拆一层（用户口径）：
+//
+//	/neikong/user/login → base=neikong, torso=/user/login, generic=false
+//	/leasing/user/login → base=leasing, torso=/user/login, generic=false
+//	/api/user/login     → base=api,     torso=/user/login, generic=true
+//	/user/login         → base="",      torso=/user/login, generic=true
+//
+// base 取归一化后的第一段（版本段已被 pathSegments 丢掉，apiv2/restv2 已并成
+// api）；通用 base 只用于「同 base」判断，会被排除，但仍参与 torso 比对。
+func SplitPathBase(p string) (base, torso string, generic bool) {
+	segs := pathSegments(p)
+	if len(segs) == 0 {
+		return "", "", true
+	}
+	if genericPathBases[segs[0]] {
+		return segs[0], "/" + strings.Join(segs, "/"), true
+	}
+	if len(segs) == 1 {
+		// 只有一段：它既是 base 也是全部接口，没有可比的 torso。
+		return segs[0], "/" + segs[0], false
+	}
+	return segs[0], "/" + strings.Join(segs[1:], "/"), false
+}
+
+// SameBasePrefix 返回「同 base」粗筛用的 LIKE 前缀（/neikong%）。
+// 通用 base 返回空：按 /api% 粗筛等于全表。
+func SameBasePrefix(p string) string {
+	base, _, generic := SplitPathBase(p)
+	if generic || base == "" {
+		return ""
+	}
+	return "/" + base + "%"
+}
+
 // FuzzyPathScore 返回两条路径的相似度（0..1）。1.0 仅在归一化后完全相等时出现。
 func FuzzyPathScore(a, b string) float64 {
 	pa, pb := normalizePathForFuzzy(a), normalizePathForFuzzy(b)
@@ -255,6 +296,11 @@ func (d *DB) MatchTaskIntelFuzzy(ctx context.Context, projectID int64, keys []In
 		// /apiv2/user%，LIKE 根本匹配不到另一边的 /api/user/login——模糊打分再准
 		// 也轮不到它（SQL 先把它筛掉了）。归一化后两边都是 /api/user%。
 		if pre := segmentPrefixOf(p, 2); pre != "" && pre != "/%" {
+			prefixSet[pre] = true
+		}
+		// 同 base 的接口本体可能完全不同（/neikong/user 与 /neikong/login），
+		// 两段前缀互相匹配不到；再补一个 base 前缀，交给 Go 侧判「同 base」。
+		if pre := SameBasePrefix(p); pre != "" {
 			prefixSet[pre] = true
 		}
 	}
