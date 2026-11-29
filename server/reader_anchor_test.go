@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -81,31 +82,33 @@ func TestIntelKeyRefsDedupeAndOrder(t *testing.T) {
 func TestRenderReaderAnchorMessage(t *testing.T) {
 	a := readerAnchor{
 		TaskID: 42, ProjectID: 3, TaskName: "示例任务",
-		NewRows: []db.TaskIntel{
-			{TaskID: 42, Kind: "endpoint", Key: "GET /api/user/list"},
-			{TaskID: 9, Kind: "component", Key: "nginx 1.18"},
+		Surface: []db.IntelKeyRef{
+			{Kind: "endpoint", Key: "GET /api/user/list"},
+			{Kind: "component", Key: "nginx 1.18"},
 		},
 		LinkedIDs: []int64{9},
 		Cands: []readerLinkCandidate{{
-			TaskID: 9, TaskName: "旧任务", MatchScore: 63, MatchStrength: "medium",
-			HitCount: 2,
+			TaskID: 9, TaskName: "旧任务", ProjectID: 3,
+			MatchScore: 63, MatchStrength: "medium", HitCount: 2,
+			ScoreParts: "63 分（同接口3 相似12 组件1）",
 			Hits: []readerLinkHit{
-				{Kind: "endpoint", Key: "GET /api/user/list", Score: 1.0},
-				{Kind: "component", Key: "nginx 1.18", Score: 0.3},
+				{Kind: "endpoint", Key: "GET /api/user/list", Score: 1.0, Match: "exact"},
+				{Kind: "component", Key: "nginx 1.18", Score: 0.3, Match: "exact"},
 			},
 		}},
 	}
-	msg := renderReaderAnchorMessage(a, 100, 120)
+	msg := renderReaderAnchorMessage(a, time.Now())
 	for _, want := range []string{
-		"锚点任务 task#42", "rev 100→120", "task#9", "SQL 比对候选",
-		"judge_related_tasks(task_id=42", "不要再调 request_reader_links",
+		"锚点阅读", "task#42", "参与比对的情报", "SQL 机械分候选",
+		"judge_related_tasks(task_id=42", "不要再调 request_reader_links", "同项目",
 	} {
 		if !strings.Contains(msg, want) {
-			t.Fatalf("触发消息缺少 %q:\n%s", want, msg)
+			t.Fatalf("触发消息缺少 %q://n%s", want, msg)
 		}
 	}
-	// 候选必须点名命中明细，否则模型没有依据判「值不值得读图」。
-	if !strings.Contains(msg, "/api/user/list") {
-		t.Fatalf("候选应带命中明细:\n%s", msg)
+	// 候选必须点名命中明细与机械分构成，否则模型没有依据判「值不值得读图」。
+	if !strings.Contains(msg, "/api/user/list") || !strings.Contains(msg, "同接口3") {
+		t.Fatalf("候选应带命中明细与分项:\n%s", msg)
 	}
 }
+
