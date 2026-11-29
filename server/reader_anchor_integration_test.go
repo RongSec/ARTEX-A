@@ -1,0 +1,92 @@
+package server
+
+// 锚点构建的集成测试：连真 PG，验「图变更 → SQL 比对 → 选锚点」这条链路。
+// 无 DSN 时 NewManager 会失败，测试跳过（CI 环境不连库）。
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	proj, err := m.pg.CreateProject(db.CreateProjectInput{Name: "_reader_anchor_probe", Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { purgeTestProject(m, proj.ID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM projects WHERE id=$1`, proj.ID) })
+
+	running, err := m.CreateTaskWithOptions("anchor-running", "anchor goal", db.TaskCreateOptions{ProjectID: &proj.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := m.CreateTaskWithOptions("anchor-source", "source goal", db.TaskCreateOptions{ProjectID: &proj.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningID, sourceID := mustTaskID(t, running.ID), mustTaskID(t, source.ID)
+	// 只有 running 的任务才是锚点；source 保持 created（它是「旧任务」）。
+	if _, err := m.pg.Exec(`UPDATE tasks SET status='running' WHERE id=$1`, runningID); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// 两边都有同一个接口 → SQL 精确命中（endpoint 分 1.0 = medium）。
+	for _, taskID := range []int64{runningID, sourceID} {
+		if _, err := m.pg.UpsertTaskIntel(ctx, proj.ID, taskID, []db.TaskIntel{{
+			Kind: db.IntelKindEndpoint, Key: "GET /api/user/list",
+			Value: "GET /api/user/list", Source: "finding",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delta, err := m.pg.TaskIntelForTask(ctx, runningID)
+	if err != nil || len(delta) == 0 {
+		t.Fatalf("读锚点情报失败: %v (%d 行)", err, len(delta))
+	}
+
+	s := &Server{m: m}
+	anchors, err := s.buildReaderAnchors(ctx, delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anchors) != 1 {
+		t.Fatalf("应只产生 1 个锚点（只有 running 的那个），得到 %d", len(anchors))
+	}
+	a := anchors[0]
+	if a.TaskID != runningID {
+		t.Fatalf("锚点应为 task#%d，得到 task#%d", runningID, a.TaskID)
+	}
+	if len(a.Cands) != 1 || a.Cands[0].TaskID != sourceID {
+		t.Fatalf("候选应只有 task#%d，得到 %+v", sourceID, a.Cands)
+	}
+	if a.Cands[0].MatchScore < 1.0 {
+		t.Fatalf("精确接口命中的分应 ≥1.0，得到 %.2f", a.Cands[0].MatchScore)
+	}
+
+	// 同一组证据再跑一次：已 adopted 且命中键没变 → 不再进候选（hint 不重复挂）。
+	matched, _ := json.Marshal(a.Cands[0].Hits)
+	if _, err := m.pg.SaveTaskIntelLink(ctx, db.TaskIntelLink{
+		ProjectID: proj.ID, TaskID: runningID, RelatedTaskID: sourceID,
+		Decision: "adopted", Reason: "集成测试：先采纳一次", Matched: matched,
+		DecidedBy: "reader", RelevanceScore: 70, RelevanceStrength: "strong",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	anchors2, err := s.buildReaderAnchors(ctx, delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anchors2) != 0 {
+		t.Fatalf("证据没变时应 0 锚点（否则每 5 分钟重复判、重复挂 hint），得到 %d: %+v", len(anchors2), anchors2)
+	}
+}
