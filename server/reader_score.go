@@ -57,6 +57,18 @@ const (
 	readerLinkMinScoreCrossProject = 70
 )
 
+// 手动探测入口（request_reader_links）的探针门槛。
+//
+// 为什么另一套：锚点路径的 surface 是「本任务当前全部情报」（最多 60 条），
+// 55 分门槛等价于「至少 5 条同接口 / 1 凭据 + 若干同构」；而手动入口传的是
+// 一段已知攻击面，常常只有一两条，用 55 会被挡成 0 候选——那不是「不相关」，
+// 是「问得太窄」。
+//
+// 探针门槛取「一条相同接口」的分值（12）：有一条精确命中就回候选，剩下的
+// 相关性判断交给判官读图。跨项目在这条路上不再加码——加码的是锚点路径
+// （70），因为那里是「拿整套攻击面去扫别人」，误命中代价高。
+const readerLinkProbeMinScore = scoreSameEndpoint
+
 // 命中档位：写进 readerLinkHit.Match，也是审计里解释分数构成的依据。
 const (
 	hitTierExact = "exact"   // 相同接口

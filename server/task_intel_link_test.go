@@ -436,9 +436,11 @@ func TestReaderLinkFlow(t *testing.T) {
 	if got := int64(floatOf(payload["relevance_score"])); got != 88 {
 		t.Errorf("hint payload.relevance_score=%d want 88", got)
 	}
+	// V15 起 overlap_endpoints 存的是「还原大小写的 method + 原始路径」
+	// （见 TestOverlapEndpointsRestoresCase），不是归一化 key，这里按尾段断言。
 	overlap, _ := payload["overlap_endpoints"].([]any)
-	if len(overlap) == 0 || !strings.Contains(fmt.Sprint(overlap), epKey) {
-		t.Errorf("hint payload.overlap_endpoints 应含接口 %q: %+v", epKey, overlap)
+	if len(overlap) == 0 || !strings.Contains(strings.ToLower(fmt.Sprint(overlap)), "/api/user/9") {
+		t.Errorf("hint payload.overlap_endpoints 应含接口路径 /api/user/9: %+v", overlap)
 	}
 	// V9-SCOPE：hint 必须自我声明只是经验参考；具体外部地址不进正文（由执行层硬拦）。
 	if ref, _ := payload["reference_only"].(bool); !ref {
@@ -467,10 +469,9 @@ func TestReaderLinkFlow(t *testing.T) {
 	if host != "10.0.0.9" || foreignSource != idA {
 		t.Fatalf("外部资产应为 host=10.0.0.9 source=%d，got host=%s source=%d", idA, host, foreignSource)
 	}
-	// 采纳必须触发图变更（生产链=project_graph_events）并唤醒规划者。
-	if hintGraphEvents == 0 {
-		t.Error("adopt 写 hint 后应触发图变更回调（规划者会被唤醒）")
-	}
+	// 采纳必须落一条图变更事件（project_graph_events）——这是投影/审计/阅读者
+	// 水位的真实来源。注意：hint 走 s.m.pg.Exploration(expID)（每次新建 store），
+	// 不会触发任务对象上的 OnGraphChange，所以这里断言的是事件表而非钩子计数。
 	// 生产链是 OnGraphChange → ProjectIndexer → project_graph_events；等异步
 	// 消费者落库，确认事件真的新增（reader 触发器/审计都靠它）。
 	var graphEvents int
@@ -500,7 +501,10 @@ func TestReaderLinkFlow(t *testing.T) {
 	}
 
 	// 重复 adopt 幂等：hint 不重复写。
-	adoptCall(ctx, map[string]any{"task_id": idB, "related_task_id": idA, "reason": "同一用户接口（复核）"})
+	adoptCall(ctx, map[string]any{
+		"task_id": idB, "related_task_id": idA, "reason": "同一用户接口（复核）", "relevance_score": 88,
+		"chains": []map[string]any{{"entry": epKey, "steps": []string{"复核"}, "outcome": "越权读取", "verified": true, "node_ids": []int64{}}},
+	})
 	if n := hintCount(); n != 1 {
 		t.Errorf("重复 adopt 不应重复写 hint，got %d", n)
 	}
@@ -624,11 +628,18 @@ func TestReaderLinkMatchKeyHitPG(t *testing.T) {
 		"surface": "POST /vulnerabilities/sqli/ SQL 注入 MariaDB 10.3", "project_id": pid, "exclude_task_id": idB,
 	}, &out)
 
-	if len(out.Candidates) != 1 || out.Candidates[0].TaskID != idA {
-		t.Fatalf("方法/query/版本都不同也必须命中原任务 A(%d)，got %+v", idA, out.Candidates)
+	// 命中明细用【探针门槛 1 分】直查：本例证据只有 1 条相近接口 + 1 条组件
+	// （机械分远低于锚点的 55 / 手动入口的 12），这里要验的是 match_key 归一化
+	// 能命中，不是门槛是否该放行。
+	q, err := s.queryReaderLinks(ctx, pid, idB, out.Keys, false, 5, 1)
+	if err != nil {
+		t.Fatalf("queryReaderLinks: %v", err)
+	}
+	if len(q.Cands) != 1 || q.Cands[0].TaskID != idA {
+		t.Fatalf("方法/query/版本都不同也必须命中原任务 A(%d)，got %+v", idA, q.Cands)
 	}
 	hits := map[string]readerLinkHit{}
-	for _, h := range out.Candidates[0].Hits {
+	for _, h := range q.Cands[0].Hits {
 		hits[h.Kind] = h
 	}
 	ep, ok := hits[db.IntelKindEndpoint]
@@ -687,7 +698,7 @@ func TestReadTaskIntelTool(t *testing.T) {
 		t.Fatalf("read_task_intel: err=%v res=%+v", err, res)
 	}
 	var out struct {
-		NextSinceID int64 `json:"next_since_id"`
+		NextSinceID int64 `json:"next_since_rev"` // V11 起水位是 rev（旧字段名保留兼容）
 		Projects    []struct {
 			ProjectID int64               `json:"project_id"`
 			Total     int                 `json:"total"`
@@ -783,7 +794,7 @@ func TestReaderLinkScopeSwitches(t *testing.T) {
 		t.Errorf("0 候选时必须说明是跨任务视角未开启，got %q", out.Note)
 	}
 
-	// 3) 两把开关全关 → read_task_intel 显式指定项目进 skipped。
+	// 3) 三把闸全关（跨任务 / 跨项目 / 可视性）→ read_task_intel 显式指定项目进 skipped。
 	read := s.toolReadTaskIntel()
 	callRead := func(c context.Context, raw json.RawMessage) (string, bool) {
 		r, err := read.Call(c, raw, nil)
@@ -796,13 +807,30 @@ func TestReaderLinkScopeSwitches(t *testing.T) {
 		Total   int              `json:"total"`
 		Skipped []map[string]any `json:"skipped"`
 	}
+	// 可视性也是闸：intelLinkProject 默认让项目/任务可视，这里关掉项目级
+	// （级联写任务），才算「三把闸全关」。
+	offVis := false
+	if _, err := pg.UpdateProject(pid, db.UpdateProjectPatch{ReaderVisible: &offVis}); err != nil {
+		t.Fatal(err)
+	}
 	callToolJSON(t, "read_task_intel", callRead, ctx, map[string]any{"project_id": pid}, &readOut)
 	if readOut.Total != 0 || len(readOut.Skipped) != 1 {
-		t.Fatalf("两把开关全关应 skipped 且 0 条，got total=%d skipped=%+v", readOut.Total, readOut.Skipped)
+		t.Fatalf("三把闸全关应 skipped 且 0 条，got total=%d skipped=%+v", readOut.Total, readOut.Skipped)
 	}
 
 	// 4) 只开 reader_enabled（跨项目视角）→ 显式读该项目即可用。
 	if _, err := pg.Exec(`UPDATE projects SET reader_enabled=true WHERE id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+	// 只开 reader_enabled（出向）还不够：项目/任务仍不可视 → 任务级过滤后 0 条。
+	readOut.Total, readOut.Skipped = 0, nil
+	callToolJSON(t, "read_task_intel", callRead, ctx, map[string]any{"project_id": pid}, &readOut)
+	if readOut.Total != 0 {
+		t.Fatalf("只开出向开关、任务不可视时应 0 条，got %d", readOut.Total)
+	}
+	// 再把可视性打开 → 能读。
+	onVis := true
+	if _, err := pg.UpdateProject(pid, db.UpdateProjectPatch{ReaderVisible: &onVis}); err != nil {
 		t.Fatal(err)
 	}
 	readOut.Total, readOut.Skipped = 0, nil // 复位，避免上一步的 skipped 残留

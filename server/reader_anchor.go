@@ -133,7 +133,7 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 	//   项目改动会级联写任务列），SQL 侧已经按它过滤。
 	obsOn, ownCrossOn := s.projectReaderSwitches(ctx, rt.ProjectID)
 	if obsOn {
-		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, false, readerLinkDefaultLimit); qerr == nil {
+		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, false, readerLinkDefaultLimit, 0); qerr == nil {
 			for _, c := range q.Cands {
 				if !seen[c.TaskID] {
 					seen[c.TaskID] = true
@@ -146,7 +146,7 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 		}
 	}
 	if ownCrossOn {
-		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, true, readerLinkDefaultLimit); qerr == nil {
+		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, true, readerLinkDefaultLimit, 0); qerr == nil {
 			for _, c := range q.Cands {
 				if !seen[c.TaskID] {
 					seen[c.TaskID] = true
@@ -220,7 +220,7 @@ func topCandidateScore(a readerAnchor) float64 {
 
 // readerCandidatesFor 保留给测试与旧调用点：只查同项目，门槛 55。
 func (s *Server) readerCandidatesFor(ctx context.Context, projectID, anchorTaskID int64, keys []db.IntelKeyRef) []readerLinkCandidate {
-	q, err := s.queryReaderLinks(ctx, projectID, anchorTaskID, keys, false, readerLinkDefaultLimit)
+	q, err := s.queryReaderLinks(ctx, projectID, anchorTaskID, keys, false, readerLinkDefaultLimit, 0)
 	if err != nil {
 		return nil
 	}

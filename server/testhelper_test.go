@@ -25,5 +25,8 @@ func newInsightTestPG(t *testing.T) (*Server, *db.DB) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = pg.Close() })
-	return &Server{m: &Manager{pg: pg}}, pg
+	// tasks 是懒初始化 map（NewManager 里建）：这里手工构造 Manager，得自己建，
+	// 否则任何 CreateTaskWithOptions 都会 panic: assignment to entry in nil map。
+	m := &Manager{pg: pg, tasks: map[string]*Task{}}
+	return &Server{m: m}, pg
 }

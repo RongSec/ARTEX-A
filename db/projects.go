@@ -294,10 +294,10 @@ func (d *DB) UpdateProject(id int64, patch UpdateProjectPatch) (*Project, error)
 	auto_report   = CASE WHEN $16::boolean THEN $17 ELSE auto_report END,
 	auto_report_tasks = CASE WHEN $18::boolean THEN $19 ELSE auto_report_tasks END,
 	reader_enabled = CASE WHEN $20::boolean THEN $21 ELSE reader_enabled END,
-	reader_visible = CASE WHEN $28::boolean THEN $29 ELSE reader_visible END,
-	task_template_id = CASE WHEN $22::boolean THEN $23::bigint ELSE task_template_id END,
-	targets       = CASE WHEN $24::boolean THEN $25 ELSE targets END,
-	credentials   = CASE WHEN $26::boolean THEN $27::jsonb ELSE credentials END
+	reader_visible = CASE WHEN $22::boolean THEN $23::boolean ELSE reader_visible END,
+	task_template_id = CASE WHEN $24::boolean THEN $25::bigint ELSE task_template_id END,
+	targets       = CASE WHEN $26::boolean THEN $27 ELSE targets END,
+	credentials   = CASE WHEN $28::boolean THEN $29::jsonb ELSE credentials END
 WHERE id=$1
 RETURNING `+projectCols,
 		id,

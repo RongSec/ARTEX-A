@@ -76,7 +76,8 @@ func TestReaderPromptUpgradeFor(t *testing.T) {
 }
 
 // 工具返回结构：cross_project_assets 与 projects 并存；cross_project_assets
-// 必须按 reader_enabled 可见集裁剪（未开闸项目不得出现在行里）。
+// 必须按【阅读者可视性 reader_visible】可见集裁剪（V16-VIS：入向开关，
+// 与项目的出向开关 reader_enabled 无关；不可视项目不得出现在行里）。
 func TestReadAllProjectInsightsCrossProjectAssets(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -92,15 +93,15 @@ func TestReadAllProjectInsightsCrossProjectAssets(t *testing.T) {
 	suffix := strconv.FormatInt(n%1000000, 10)
 	sharedIP := fmt.Sprintf("10.97.%d.%d", n%256, (n/256)%256)
 
-	projA, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-a-" + suffix, ReaderEnabled: true})
+	projA, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-a-" + suffix, ReaderEnabled: true, ReaderVisible: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	projB, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-b-" + suffix, ReaderEnabled: true})
+	projB, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-b-" + suffix, ReaderEnabled: true, ReaderVisible: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	projC, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-c-" + suffix}) // 未开 reader_enabled
+	projC, err := pg.CreateProject(db.CreateProjectInput{Name: "reader-c-" + suffix}) // 未开 reader_visible（不可视）
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,13 +163,13 @@ func TestReadAllProjectInsightsCrossProjectAssets(t *testing.T) {
 	if hit == nil {
 		t.Fatalf("共享资产 %d 应出现在 cross_project_assets，得到 %+v", assetID, out.CrossProjectAssets)
 	}
-	// C 未开 reader_enabled：行里只应剩 A/B 两个项目。
+	// C 不可视：行里只应剩 A/B 两个项目。
 	if hit.ProjectCount != 2 || len(hit.Projects) != 2 {
-		t.Fatalf("reader_enabled 裁剪后应剩 2 个项目，得到 %+v", hit)
+		t.Fatalf("reader_visible 裁剪后应剩 2 个项目，得到 %+v", hit)
 	}
 	for _, p := range hit.Projects {
 		if p.ID == pidC {
-			t.Fatalf("未开 reader_enabled 的项目 %d 不应出现在 cross_project_assets", pidC)
+			t.Fatalf("未开 reader_visible 的项目 %d 不应出现在 cross_project_assets", pidC)
 		}
 	}
 }

@@ -379,7 +379,7 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 					"note":       "未能从 surface 中抽出可比对的键（URL/路径/host:port/产品版本）；可改用更具体的接口或资产描述重试。" + readerLinkCandidateNote,
 				})
 			}
-			q, qerr := s.queryReaderLinks(ctx, pid, excludeID, keys, scope == "cross", limit)
+			q, qerr := s.queryReaderLinks(ctx, pid, excludeID, keys, scope == "cross", limit, probeGate(scope == "cross"))
 			if qerr != nil {
 				return actool.Errorf(qerr.Error()), nil
 			}
@@ -424,10 +424,18 @@ type readerLinkQuery struct {
 	FuzzyErr error
 }
 
+// probeGate 是手动探测入口（request_reader_links）用的门槛：surface 往往只有
+// 一两条，用锚点的 55/70 会被挡成 0 候选。见 reader_score.go 的探针门槛注释。
+func probeGate(cross bool) int {
+	_ = cross // 探针门槛不按范围分档：一条精确命中就该回候选，严格度交给判官
+	return readerLinkProbeMinScore
+}
+
 // queryReaderLinks 做「精确 JOIN + 路径模糊补漏 → 聚合打分 → 候选落库」。
-// cross=false 只看同项目；true 只看其它开启了 reader_enabled 的项目。
+// cross=false 只看同项目；true 只看其它项目中 reader_visible=TRUE 的任务。
+// gate=0 用默认门槛（同项目 55 / 跨项目 70），>0 覆盖（手动探测入口）。
 // excludeTaskID>0 时把候选写进 task_intel_links(decision=candidate)，供审计。
-func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID int64, keys []db.IntelKeyRef, cross bool, limit int) (readerLinkQuery, error) {
+func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID int64, keys []db.IntelKeyRef, cross bool, limit, gate int) (readerLinkQuery, error) {
 	q := readerLinkQuery{Keys: keys}
 	if len(keys) == 0 || projectID <= 0 {
 		return q, nil
@@ -447,9 +455,15 @@ func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID 
 	}
 	q.FuzzyRows = len(matches) - q.ExactRows
 	// 门槛按范围分：同项目 55，跨项目 70（见 reader_score.go 顶部说明）。
+	// gate>0 时覆盖默认——手动探测入口（request_reader_links）传的是探针门槛：
+	// 它的 surface 往往只有一两条接口，「拿一条接口问谁还有」不该被全量锚点
+	// 的 55 分门槛挡死。锚点路径恒传 0＝用默认门槛。
 	minScore := readerLinkMinScoreSameProject
 	if cross {
 		minScore = readerLinkMinScoreCrossProject
+	}
+	if gate > 0 {
+		minScore = gate
 	}
 	q.Cands, q.WeakDropped = aggregateReaderLinkCandidates(matches, limit, minScore, keys)
 	// 候选落库：审计要能列出「所有候选的评分与是否采纳」。只落不给规划者——
