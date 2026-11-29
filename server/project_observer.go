@@ -797,6 +797,7 @@ func (s *Server) seedProjectTools() {
 	s.upgradeReaderPromptV14()
 	s.upgradeReaderPromptV15()
 	s.reconcileReaderTriggerV15()
+	s.backfillReaderVisibleV16()
 
 	// V4 安全面：只读总结型 agent 剥离执行底座（tool_base='none'，装配层不再注入
 	// DefaultTools，见 agent/chat.go chatBaseTools——reader 触发会话实测 21 次
@@ -915,6 +916,38 @@ func (s *Server) reconcileReaderTriggerV15() {
 		log.Printf("[reader] 已摘掉定时条件（V15 起跨项目并进锚点流程）")
 	}
 	_ = pg.SetSetting(flag, "true")
+}
+
+// readerVisibleBackfillFlag 是 V16-VIS 一次性回填的标记。
+const readerVisibleBackfillFlag = "reader_visible_backfill_v16"
+
+// backfillReaderVisibleV16 把老库里「项目 reader_enabled=true」的历史语义
+// 翻译成新的入向开关：升级前 reader_enabled 同时表示「我要读别人」和
+// 「别人能读我」，升级后两者拆开且 reader_visible 默认 false——不回填的话，
+// 已经在做跨项目串联的库会在升级瞬间静默失去可见性，等下次有人问
+// 「为什么跨项目没候选」才发现。
+//
+// 只回填一次（flag 管住），并且以项目为准：项目 reader_enabled=true → 项目与
+// 其下所有任务 reader_visible=true。全新库没有存量行，这一步是空转。
+func (s *Server) backfillReaderVisibleV16() {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	if v, _, _ := pg.GetSetting(readerVisibleBackfillFlag); v == "true" {
+		return
+	}
+	if _, err := pg.Exec(`UPDATE projects SET reader_visible = reader_enabled WHERE reader_visible IS DISTINCT FROM reader_enabled`); err != nil {
+		log.Printf("[reader] 回填 projects.reader_visible 失败: %v", err)
+		return
+	}
+	if _, err := pg.Exec(`UPDATE tasks t SET reader_visible = p.reader_enabled
+FROM projects p WHERE p.id = t.project_id AND t.reader_visible IS DISTINCT FROM p.reader_enabled`); err != nil {
+		log.Printf("[reader] 回填 tasks.reader_visible 失败: %v", err)
+		return
+	}
+	_ = pg.SetSetting(readerVisibleBackfillFlag, "true")
+	log.Printf("[reader] 已按历史 reader_enabled 回填阅读者可视性（V16 一次性）")
 }
 
 // readerPromptUpgradeFlagV15 是 V15-SCOPE 的一次性升级标记。

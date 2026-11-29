@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.47] - 2026-11-29
+
+### 修复
+
+- **升级回填**：`reader_enabled` 在 V16 之前同时表示「我要读别人」和「别人能读我」。
+  拆出 `reader_visible`（默认关）之后，已经在做跨项目串联的库升级瞬间会静默
+  失去可见性。加一次性回填（`reader_visible_backfill_v16` 标记）：项目
+  `reader_enabled=true` → 项目与其下所有任务 `reader_visible=true`；只跑一次，
+  之后用户关掉不会被重启覆盖。
+- `UpdateProject` 的 `reader_visible` 占位符错位（$28/$29 ↔ 第 22/23 个参数），
+  PG 报 `cannot encode true into int8`——**任何项目 PATCH 都会 500**。
+- `request_reader_links` 的 surface 常常只有一两条，锚点门槛 55/70 会把它挡成
+  0 候选：加探针门槛（一条相同接口 12 分），锚点路径仍用 55/70。
+
 ## [v0.3.16-hs.45] - 2026-11-29
 
 ### 变更

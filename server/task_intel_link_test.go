@@ -1093,3 +1093,55 @@ func TestProjectReaderVisibleCascade(t *testing.T) {
 	}
 	_ = ctx
 }
+
+// TestBackfillReaderVisibleV16 守升级回填：老库 reader_enabled=true 表示
+// 「参与跨项目串联」（既读别人也被读），V16 拆出 reader_visible 后默认 false。
+// 不回填的话，已经在做跨项目串联的库升级瞬间静默失去可见性。
+func TestBackfillReaderVisibleV16(t *testing.T) {
+	s, pg := newInsightTestPG(t)
+	ctx := context.Background()
+	// 清掉一次性标记，让本轮真的执行回填。
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, readerVisibleBackfillFlag); err != nil {
+		t.Fatal(err)
+	}
+	p, err := pg.CreateProject(db.CreateProjectInput{Name: "vis-backfill", ReaderEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := p.ID
+	t.Cleanup(func() { pg.Exec(`DELETE FROM projects WHERE id=$1`, pid) }) //nolint:errcheck
+	_, tid := intelLinkTask(t, s, pg, pid, "vis-backfill-t")
+	// CreateTask 会复制项目当前值（false），这里先把项目改成「老库形态」：
+	// reader_enabled=true 且 reader_visible=false。
+	if _, err := pg.Exec(`UPDATE projects SET reader_visible=false WHERE id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET reader_visible=false WHERE project_id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+
+	s.backfillReaderVisibleV16()
+
+	var pv, tv bool
+	if err := pg.QueryRow(`SELECT reader_visible FROM projects WHERE id=$1`, pid).Scan(&pv); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.QueryRow(`SELECT reader_visible FROM tasks WHERE id=$1`, tid).Scan(&tv); err != nil {
+		t.Fatal(err)
+	}
+	if !pv || !tv {
+		t.Fatalf("回填后项目/任务都应可视，got project=%v task=%v", pv, tv)
+	}
+	// 幂等：标记置位后再改回 false，重跑不应回填。
+	if _, err := pg.Exec(`UPDATE projects SET reader_visible=false WHERE id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+	s.backfillReaderVisibleV16()
+	if err := pg.QueryRow(`SELECT reader_visible FROM projects WHERE id=$1`, pid).Scan(&pv); err != nil {
+		t.Fatal(err)
+	}
+	if pv {
+		t.Fatalf("一次性标记生效后不应再次回填（否则用户关掉的可视性会被重启覆盖）")
+	}
+	_ = ctx
+}
