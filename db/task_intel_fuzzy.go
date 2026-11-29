@@ -193,6 +193,20 @@ func MatchStrengthOf(score float64) string {
 }
 
 // pathPrefixOf 取路径的前 n 个非空段拼回前缀，用于 SQL LIKE 粗筛。
+// segmentPrefixOf 用【归一化后的语义段】拼 LIKE 前缀：版本/参数段先被丢掉，
+// /apiv2/user/login 与 /api/user/login 都得到 "/api/user%"。
+// 与 pathPrefixOf 的区别：后者按原文切段，版本前缀不同的两条路径会互相筛掉。
+func segmentPrefixOf(p string, n int) string {
+	segs := pathSegments(p)
+	if len(segs) == 0 {
+		return ""
+	}
+	if len(segs) > n {
+		segs = segs[:n]
+	}
+	return "/" + strings.Join(segs, "/") + "%"
+}
+
 func pathPrefixOf(p string, n int) string {
 	parts := []string{}
 	for _, seg := range strings.Split(normalizePathForFuzzy(p), "/") {
@@ -236,7 +250,11 @@ func (d *DB) MatchTaskIntelFuzzy(ctx context.Context, projectID int64, keys []In
 		queries = append(queries, qPath{path: p})
 		// 粗筛取前两段：/api/user/list → /api/user%。只取一段太宽（/api%），
 		// 取三段会漏掉 /api/user 与 /api/user/list 这种父子关系。
-		if pre := pathPrefixOf(p, 2); pre != "" && pre != "/%" {
+		//
+		// 前缀必须走【归一化段】（pathSegments）：/apiv2/user/login 的 raw 前缀是
+		// /apiv2/user%，LIKE 根本匹配不到另一边的 /api/user/login——模糊打分再准
+		// 也轮不到它（SQL 先把它筛掉了）。归一化后两边都是 /api/user%。
+		if pre := segmentPrefixOf(p, 2); pre != "" && pre != "/%" {
 			prefixSet[pre] = true
 		}
 	}
