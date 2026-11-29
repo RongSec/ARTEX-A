@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -101,18 +102,34 @@ func (s *Server) searxngProbe(ctx context.Context, query string, limit int) ([]s
 }
 
 // toolWebSearchSearxng 构造与 norma web_search 同名的工具：参数、返回形态、
-// 默认条数都对齐，模型不需要区分来源。
+// 默认条数、**只读/并发/人工确认**四项语义全部对齐，模型与权限层都不需要
+// 区分来源。
+//
+// 注意这里不能偷懒用 wrTool：它的 Permissions 恒 Allowed 且不声明 ReadOnly/
+// Concurrent。换成本文件后 web_search 会从「每次搜索要人确认」变成静默执行、
+// 从「可并发」变成串行——那是换了来源却换了安全语义，比多一个工具更难查。
 func (s *Server) toolWebSearchSearxng() actool.CoreTool {
-	return wrTool("web_search",
-		"Search the web via self-hosted SearXNG and return ranked results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read a specific URL. No API quota; multiple engines behind one endpoint.",
-		objSchema(map[string]any{
+	return actool.Build(actool.Spec{
+		Name: "web_search",
+		// 与 norma 同一句文案：能力没变，只是背后换成了自建 SearXNG。
+		Description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.",
+		Schema: objSchema(map[string]any{
 			"query": strParam("The search query."),
 			"limit": map[string]any{
 				"type": "integer", "description": "Maximum number of results (1-20). Default 5.",
 				"minimum": 1, "maximum": 20,
 			},
 		}, "query"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(_ context.Context, input json.RawMessage, _ permission.Context) permission.Decision {
+			var in struct {
+				Query string `json:"query"`
+			}
+			_ = json.Unmarshal(input, &in)
+			return permission.AskUser("web search: " + in.Query)
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Query string `json:"query"`
 				Limit int    `json:"limit"`
@@ -142,5 +159,6 @@ func (s *Server) toolWebSearchSearxng() actool.CoreTool {
 				}
 			}
 			return actool.Text(b.String()), nil
-		})
+		},
+	})
 }
