@@ -44,6 +44,9 @@ type WebSearchOpts struct {
 	BraveKey  string
 	TavilyKey string
 	Proxy     string
+	// SearxngURL 是自建 SearXNG 的地址（Backend=="searxng" 时必填）。SearXNG
+	// 自己配了上游出口，所以这个地址永远直连，不走上面的 Proxy。
+	SearxngURL string
 	// DeepSeek* 来自当前激活的 LLM 配置(仅 anthropic 格式的 DeepSeek 官方端点)，
 	// 不单独配置，随 LLM 配置切换而变。
 	DeepSeekBaseURL string
@@ -541,6 +544,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
 		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
+		WebSearchSearxngURL:   w.webSearch.SearxngURL,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
 		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),

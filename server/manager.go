@@ -660,7 +660,40 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	if backend == deepSeekWebSearchBackend {
 		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
 	}
+	// 自建 SearXNG：地址单独一项（设置页可改），缺地址时关掉工具而不是让
+	// norma 在构造期报错——后者会把整个 agent 的构建搞崩，而用户只是没填地址。
+	if backend == searxngBackend {
+		if v, _, err := m.pg.GetSetting(settingSearxngURL); err == nil {
+			o.SearxngURL = strings.TrimSpace(v)
+		}
+		if o.SearxngURL == "" {
+			o.SearxngURL = defaultSearxngURL
+		}
+	}
 	return o
+}
+
+// SearXNG 作为 web_search 的后端（norma 侧 backend="searxng"，见 third_party/norma）。
+const (
+	searxngBackend = "searxng"
+	// settingSearxngURL 是实例地址（设置 → 网络搜索 → 来源选 SearXNG 后可改）。
+	settingSearxngURL = "searxng_url"
+	// defaultSearxngURL 是本机默认值：host 网络部署时 SearXNG 常监听 127.0.0.1:18080。
+	defaultSearxngURL = "http://127.0.0.1:18080"
+)
+
+// searxngURL 返回当前 SearXNG 地址（设置里空=默认本机实例）。设置页的
+// 「测试搜索」与 agent 工具读同一份，避免两处各算一次。
+func (s *Server) searxngURL() string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return defaultSearxngURL
+	}
+	if v, _, err := s.m.pg.GetSetting(settingSearxngURL); err == nil {
+		if u := strings.TrimSpace(v); u != "" {
+			return u
+		}
+	}
+	return defaultSearxngURL
 }
 
 // deepSeekSearchCreds resolves the credentials the "deepseek" search backend

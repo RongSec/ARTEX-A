@@ -151,11 +151,6 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
 			for _, t := range ht {
-				// SearXNG 版 web_search 与 norma 同名；每-Agent 开关仍以
-				// agents.web_search 为准，关闭的 Agent 不能看到它。
-				if t.Name() == "web_search" && !a.WebSearch {
-					continue
-				}
 				extra = append(extra, t)
 			}
 			for name, boundAgents := range deferredBinds {

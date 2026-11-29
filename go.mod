@@ -59,3 +59,8 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+// 内置 norma（v0.4.4 + searxng 后端补丁）。上游没有 provider 注册钩子，
+// WebSearchConfig 也没有自定义地址字段，只能改源码；把改动收在 third_party/
+// 里而不是维护一个 fork，CI 不需要额外凭据也能拉到代码。
+replace github.com/Autumn-27/norma => ./third_party/norma

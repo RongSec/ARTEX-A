@@ -477,11 +477,6 @@ func (s *Server) reapplyActiveProfile() {
 // web_search flag: the backend/key come from the global config, each agent decides on/off.
 func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
 	o := s.m.WebSearchOpts()
-	// searxng 由主机侧 web_search 实现（见 hostTools/websearch_searxng.go），
-	// norma 不认识这个后端；这里关掉它的同名工具，避免出现两个 web_search。
-	if strings.EqualFold(strings.TrimSpace(o.Backend), "searxng") {
-		o.Enabled = false
-	}
 	if a, err := s.m.pg.GetAgentByKey(key); err != nil || a == nil || !a.WebSearch {
 		o.Enabled = false
 	}
@@ -3948,19 +3943,9 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
-	// searxng 不是 norma 的后端：直接打自建实例，返回形态与其它来源一致。
-	if strings.EqualFold(strings.TrimSpace(backend), "searxng") {
-		res, err := s.searxngProbe(ctx, probeQuery, 3)
-		if err != nil {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
-			return
-		}
-		if len(res) == 0 {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "搜索返回 0 条结果（上游引擎可能限流）", "backend": backend})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "count": len(res), "backend": backend})
-		return
+	// SearXNG 与其它后端同一条路径：地址取自设置（表单里没有这一项，改了立即生效）。
+	if strings.EqualFold(strings.TrimSpace(backend), searxngBackend) {
+		cfg.SearxngURL = s.searxngURL()
 	}
 	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
 	if err != nil {
