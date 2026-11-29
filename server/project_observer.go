@@ -473,6 +473,31 @@ const readerUnifiedPromptV13 = "你同时承担两个只读视角：项目内【
 	"  3) 若某个正在运行的任务明显可复用另一项目的打法，用 adopt_related_task 把它关联到该运行中任务（task_id=运行中任务，relevance_score, reason, chains 同 scope=project 的要求）；对方不在运行时用 push_task_hint 给该任务留一条可执行提示（每轮 ≤2 条）。\n" +
 	"没有真发现就直接结束本轮，绝不写客套 hint。"
 
+// readerUnifiedPromptV14 是 V14-ANCHOR 的当前默认正文：图变更触发的候选
+// 由服务端 SQL 比对后直接写在触发消息里（锚点任务 + 候选清单），阅读者不再
+// 自己调 request_reader_links 现查。为什么换：旧流程要靠模型从变更清单里
+// 猜「谁是发起方」，且每轮新会话拿不回 next_since_rev，增量形同全量；改成
+// 服务端算好之后，task_id 与候选都是确定的，重复判定也在 SQL 层挡掉了。
+// V13 保留为升级比对基准。
+const readerUnifiedPromptV14 = "你同时承担两个只读视角：项目内【跨任务阅读者】（scope=project）、跨项目【跨项目阅读者】（scope=cross）。只读与总结，禁止执行任何渗透动作（不调用扫描/请求/命令类工具，也没有它们）。\n" +
+	"触发时机：项目探索图变更（图变更触发）或定时兜底（每 30 分钟一轮）；一条触发器同时挂这两个条件。\n" +
+	"【先看触发消息前缀判别本轮作用域】\n" +
+	"· 【scope=project】（锚点任务触发）：触发消息已给出「锚点任务 task#N」、本轮情报增量（rev 水位）与【SQL 比对候选】。你的核心职责是【替规划者读图判定勾连】，hint 一律落到这个锚点任务上——\n" +
+	"  1) 锚点就是消息里的 task#N，不要自己另挑发起方；候选就是消息里列出的 task#M（已按命中分排序、已过滤 weak、已排除「判过且证据没变」的对）；\n" +
+	"  2) 调 judge_related_tasks(task_id=锚点, candidate_ids=[消息里的候选 id...]) 一次判完：每个候选一个独立上下文（双方摘要），互不影响；只有某项 error（判官说证据不足）时，才用 read_task_graph 单独读那一张图补证；\n" +
+	"  3) 判官返回的 score(0-100) 就是 relevance_score：≥60 同一利用链/≥2 接口同构/已验证组件可复用；40-59 同攻击面部分可迁移；<40 只是键相同或组件同名；\n" +
+	"  4) relevance_score ≥40 才 adopt_related_task(task_id=锚点, related_task_id=候选, relevance_score, reason, chains)；低于 40 一律 dismiss_related_task。reason 必须写「在两边读到了什么」——点名重合的接口/组件/利用链，不能只写「键相同」；40-59 时还要写清「哪部分可迁移、哪部分不行」；\n" +
+	"  5) chains 用判官返回的原样带上（最多 6 条）；判官没给链但你确认可迁移时，再按 entry（method+path，不含 host）/steps/outcome/verified/node_ids 补写；\n" +
+	"  6) 采纳后：规划者只会看到脱敏后的 reader_refs（任务概述、接口 method+path、链摘要、计数、可下钻 id）。它需要细节时会用 ask_reader 找你下钻，你只回【测试细节/方法】——不要把整图、host、凭据写进 reason、chains 或 hint；\n" +
+	"  7) 消息里没有候选＝本轮没有值得读图的新证据，直接结束，不要自己去 request_reader_links 或翻历史任务找感觉；\n" +
+	"  ★同一对任务已经 adopted 过：adopt 只会更新决策明细、不会重复写 hint（服务端已幂等），所以你不用自己记「挂过没挂过」——但也不要为了刷分反复采纳同一对；\n" +
+	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint；你判完才轮到它。\n" +
+	"· 【scope=cross】（定时触发）：做跨项目串联（你是跨项目阅读者）——\n" +
+	"  1) read_cross_project_assets 拿本轮输入，看 cross_project_assets——它已 join 好「同一资产/组件出现在 ≥2 个项目」；为空即无跨项目信号，直接空转结束；\n" +
+	"  2) 非空时围绕这些行核实：用 read_task_graph 读涉及任务的完整图（接口/组件/漏洞），确认真实可复用；\n" +
+	"  3) 若某个正在运行的任务明显可复用另一项目的打法，用 adopt_related_task 把它关联到该运行中任务（task_id=运行中任务，relevance_score, reason, chains 同 scope=project 的要求）；对方不在运行时用 push_task_hint 给该任务留一条可执行提示（每轮 ≤2 条）。\n" +
+	"没有真发现就直接结束本轮，绝不写客套 hint。"
+
 // seedObserverAgent 是 V6 之前的「跨任务观察者」seed（回退路径保留）。
 // V6-U3 起 observer 退化为只读别名：收敛完成后（reader_unified_v1 置位）
 // 一律早退，不再新建 agent/触发器；收官 nudge 硬编码的主 key 是 reader，
@@ -543,7 +568,7 @@ func (s *Server) seedReaderAgent() {
 		log.Printf("[reader] 创建 agent 失败: %v", err)
 		return
 	}
-	if err := s.m.pg.SeedPromptIfEmpty(a.ID, readerUnifiedPromptV13); err != nil {
+	if err := s.m.pg.SeedPromptIfEmpty(a.ID, readerUnifiedPromptV14); err != nil {
 		log.Printf("[reader] seed prompt 失败: %v", err)
 	}
 	// serial+merge=all：整波图变更合并成一次会话（observer 原策略），max_parallel=2。
@@ -723,6 +748,9 @@ func (s *Server) seedProjectTools() {
 	// 存量库里已建好的 reader 永远拿不到新正文——必须每次启动无条件收编
 	// （动作本身幂等：逐字节比对旧默认才升级，见 upgradeReaderPrompt）。
 	s.upgradeReaderPrompt()
+	// V14-ANCHOR：再把未编辑的默认正文升到「锚点触发 + 预置候选」口径。
+	// 顺序在 V13 之后：V13 可能刚把正文从更旧的版本升上来，这里接着升到最新。
+	s.upgradeReaderPromptV14()
 
 	// V4 安全面：只读总结型 agent 剥离执行底座（tool_base='none'，装配层不再注入
 	// DefaultTools，见 agent/chat.go chatBaseTools——reader 触发会话实测 21 次
@@ -803,10 +831,56 @@ func readerPromptUpgradeFor(cur string) readerPromptUpgrade {
 	switch strings.TrimSpace(cur) {
 	case "":
 		return readerPromptSeed
-	case readerPromptV1, readerPrompt, readerUnifiedPromptV6, readerUnifiedPrompt, readerUnifiedPromptNames, readerUnifiedPromptV9, readerUnifiedPromptV10, readerUnifiedPromptV11, readerUnifiedPromptV12:
+	case readerPromptV1, readerPrompt, readerUnifiedPromptV6, readerUnifiedPrompt, readerUnifiedPromptNames, readerUnifiedPromptV9, readerUnifiedPromptV10, readerUnifiedPromptV11, readerUnifiedPromptV12, readerUnifiedPromptV13:
 		return readerPromptReplace
 	default:
 		return readerPromptKeep
+	}
+}
+
+// readerPromptUpgradeFlagV14 是 V14-ANCHOR 的一次性升级标记。
+// 为什么要新标记：V13 的 flag 在存量库里已经是 true，同一个开关不会再跑一遍。
+const readerPromptUpgradeFlagV14 = "reader_prompt_anchor_v14"
+
+// upgradeReaderPromptV14 把未编辑过的默认正文升到 V14-ANCHOR。
+//
+// 只做一件事：scope=project 的入口从「自己找候选」改成「读触发消息里服务端
+// 算好的候选」。为什么必须换：V14 起图变更触发是按【锚点任务】单发的，消息
+// 里不再有「本批变更清单」让模型挑发起方；继续用旧正文会让它去 request_reader_links
+// 现查，等于多花一轮工具调用还可能查到另一批候选。
+func (s *Server) upgradeReaderPromptV14() {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	if v, _, _ := pg.GetSetting(readerPromptUpgradeFlagV14); v == "true" {
+		return
+	}
+	a, err := pg.GetAgentByKey("reader")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[reader] 读取当前 prompt 失败: %v", err)
+		return
+	}
+	trimmed := strings.TrimSpace(cur)
+	replaceable := trimmed == "" || trimmed == readerUnifiedPromptV13 ||
+		trimmed == readerUnifiedPromptV12 || trimmed == readerUnifiedPromptV11 ||
+		trimmed == readerUnifiedPromptV10 || trimmed == readerUnifiedPromptV9
+	if replaceable {
+		if _, err := pg.SavePrompt(a.ID, readerUnifiedPromptV14,
+			"V14-ANCHOR 默认正文升级：图变更改为按锚点任务触发，候选由服务端 SQL 比对后直接给出", "system"); err != nil {
+			log.Printf("[reader] 升级 V14 默认 prompt 失败: %v", err)
+			return
+		}
+		log.Printf("[reader] 已把默认 prompt 升级为 V14-ANCHOR（锚点触发 + 预置候选）")
+	} else {
+		log.Printf("[reader] 当前 prompt 已被用户编辑，跳过 V14 默认正文升级（新流程仍生效，只差正文口径）")
+	}
+	if err := pg.SetSetting(readerPromptUpgradeFlagV14, "true"); err != nil {
+		log.Printf("[reader] 写入 V14 升级标记失败: %v", err)
 	}
 }
 

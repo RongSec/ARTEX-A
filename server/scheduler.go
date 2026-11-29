@@ -24,12 +24,12 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
-	// 项目图变更触发的按项目节流：任务运行时 2~3 秒就有一批图事件，若不节流
-	// 会每 5s tick 起一轮阅读者（每轮 3 个候选 × 3 万 token），把任务本身的
-	// LLM 配额挤掉。60s 内同项目最多触发一次；窗口内的事件跳过没关系——任务
-	// 还在跑，下一个窗口会有新事件。
-	graphMu   sync.Mutex
-	lastGraph map[int64]time.Time
+	// 项目图变更触发的按【锚点任务】节流：任务运行时 2~3 秒就有一批图事件，
+	// 若不节流会每 5s tick 起一轮阅读者（每轮 3 个候选 × 3 万 token），把任务
+	// 本身的 LLM 配额挤掉。5 分钟内同一锚点最多触发一次；窗口内跳过的证据不
+	// 会丢——候选过滤在 SQL 层按「证据是否变过」判，下一个窗口仍会算出来。
+	graphMu    sync.Mutex
+	lastAnchor map[int64]time.Time
 }
 
 // projectGraphFireInterval 是同项目两次图变更触发的最小间隔。
@@ -38,6 +38,11 @@ type Scheduler struct {
 // 又不会让阅读者成为主要成本。
 const projectGraphFireInterval = 5 * time.Minute
 
+// readerAnchorFireInterval 与 projectGraphFireInterval 同值不同义：前者按
+// 锚点任务节流（一个项目里 5 个运行任务 = 5 个独立锚点），后者是历史上按
+// 项目的口径。保留两个名字是为了让调用点自解释。
+const readerAnchorFireInterval = projectGraphFireInterval
+
 const (
 	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
 	schedKeyFiredGoals     = "fired_goals"        // JSON array of goal node ids already fired
@@ -45,6 +50,7 @@ const (
 	schedKeyLastToolCall   = "last_toolcall_id"   // watermark: max activity id fired for tool call
 	schedKeyLastTaskCreate = "last_taskcreate_id" // watermark: max task id fired for task create
 	schedKeyLastProjGraph  = "last_projgraph_id"  // artex-hs T11: max project_graph_events id fired for
+	schedKeyLastIntelRev   = "last_intel_rev"     // V14: max task_intel.rev 已参与过 SQL 比对的水位
 )
 
 func newScheduler(s *Server) *Scheduler {
@@ -206,16 +212,22 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
 }
 
-// fireProjectGraph fires on_project_graph triggers (observer) for
-// project_graph_events above the persisted global watermark (T11, 架构 §2.2)。
-// 范式 1:1 复制 fireFindings：水位单调 id → 重启不双发；**无激活 trigger 也
-// 推进水位**（否则迟开的 observer 触发器会一次性回放全部历史事件——与
-// finding 的"启用后计"语义一致）。事件按项目分组，每个有变更的项目起一次
-// StartTriggeredRun（触发消息=该项目本批事件摘要清单，≤renderEventLimit 条）。
-// 事件恒生成（投影常开，见 §2.1），observer_enabled=false 的项目：
-// db.NewGraphEventsSince 只让水位跨过其事件、不进 matched——不产触发。这是
-// observer_enabled 语义收窄后的职责之一（[已核实 T12 定稿]：只管触发 + insight
-// 注入两处，投影不受它控制）。
+// fireProjectGraph 是阅读者的图变更入口（V14-ANCHOR 重写）。
+//
+// 旧实现：每项目起一轮，消息里是变更清单，候选由模型自己现查——见
+// reader_anchor.go 顶部注释里列的三条缺陷。
+//
+// 新实现分三步，全部在服务端完成「SQL 比对」这一步：
+//  1. 图事件水位（谁变了）+ 情报 rev 水位（拿什么比对）各自推进；
+//  2. buildReaderAnchors 找出【正在运行】且本轮有新证据、且 SQL 比对后确实
+//     还有「需要判」的候选的锚点任务——有候选才起 run，没候选不空跑；
+//  3. 每个锚点起一轮，触发消息里直接带 task_id 与候选清单（阅读者只判不找）。
+//
+// 这样「勾连任务在别的项目长了新接口」也能触发：情报增量是全局 rev 水位读的，
+// 不按项目分组；锚点侧再用 adopted 关联把来源任务的增量并进来比对。
+//
+// 水位推进：图事件沿用旧口径（无条件推进，防迟开回放）；情报 rev 只在比对
+// 成功后才推进——构建失败时保留原水位，下一 tick 重算，证据不会静默丢失。
 func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -223,47 +235,68 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastProjGraph), 10, 64)
-	events, watermark, err := sc.pg.NewGraphEventsSince(last, 0)
+	lastGraph, _ := strconv.ParseInt(sc.mustState(schedKeyLastProjGraph), 10, 64)
+	events, graphWM, err := sc.pg.NewGraphEventsSince(lastGraph, 0)
 	if err != nil {
 		return
 	}
-	// 水位无条件推进（哪怕本批全是 disabled 项目、matched 为空，或没有激活的
-	// on_project_graph 触发器）——防同一批事件每 tick 重复扫、也防迟开回放。
-	if watermark > last {
-		_ = sc.pg.SetSchedState(schedKeyLastProjGraph, strconv.FormatInt(watermark, 10))
+	if graphWM > lastGraph {
+		_ = sc.pg.SetSchedState(schedKeyLastProjGraph, strconv.FormatInt(graphWM, 10))
 	}
-	if len(events) == 0 || len(want) == 0 {
+	if len(want) == 0 {
 		return
 	}
-	// 按项目分组本批事件：observer 是"每项目一个观察会话"，同项目多事件合并
-	// 进一条触发消息（清单），不同项目各自一次 run。
-	for _, g := range groupGraphEventsByProject(events) {
-		// 按项目节流：任务运行期间图事件持续产生，阅读者每轮要读多个候选摘要，
-		// 不节流会每 tick 起一轮、把 worker 的模型配额挤掉。窗口内跳过的事件
-		// 不补发——只要项目还在跑，下个窗口自然有新事件。
+	// 情报 rev 增量是「比对输入」：图变了但情报没变（例如只新增了一个 intent
+	// 节点），比对结果必然与上轮相同，不必起 run。反过来，情报行被 ticker 补
+	// 富了（purpose/params 变详细）rev 也会涨——那正是需要复核的时机。
+	lastRev, _ := strconv.ParseInt(sc.mustState(schedKeyLastIntelRev), 10, 64)
+	rows, intelWM, err := sc.pg.IntelSinceAll(lastRev)
+	if err != nil {
+		return
+	}
+	if len(events) == 0 && len(rows) == 0 {
+		return
+	}
+	anchors, aerr := sc.s.buildReaderAnchors(sc.s.ctx, rows)
+	if aerr != nil {
+		return // 水位不动，下个 tick 重算
+	}
+	if intelWM > lastRev {
+		_ = sc.pg.SetSchedState(schedKeyLastIntelRev, strconv.FormatInt(intelWM, 10))
+	}
+	if len(anchors) == 0 {
+		return
+	}
+	for _, a := range anchors {
+		// 按锚点节流：同一任务 5 分钟内只读一轮，避免「任务猛出接口」时把
+		// worker 的模型配额挤掉。窗口内跳过的证据不丢——候选过滤按证据是否
+		// 变过判，下个窗口仍会算出来。
 		sc.graphMu.Lock()
-		if sc.lastGraph == nil {
-			sc.lastGraph = map[int64]time.Time{}
+		if sc.lastAnchor == nil {
+			sc.lastAnchor = map[int64]time.Time{}
 		}
 		now := time.Now()
-		prev, seen := sc.lastGraph[g.projectID]
-		if seen && now.Sub(prev) < projectGraphFireInterval {
+		prev, seen := sc.lastAnchor[a.TaskID]
+		if seen && now.Sub(prev) < readerAnchorFireInterval {
 			sc.graphMu.Unlock()
 			continue
 		}
-		sc.lastGraph[g.projectID] = now
+		sc.lastAnchor[a.TaskID] = now
 		sc.graphMu.Unlock()
 
-		msg := renderProjectGraphMessage(g.projectID, g.events)
+		msg := trReaderAnchorPrefix + renderReaderAnchorMessage(a, lastRev, intelWM)
 		for _, tr := range want {
-			// mergeable=false：observer 用 merge=all 整波合并（serial），这里一次
-			// 已按项目聚合，不再逐事件拆分；taskID=0（跨任务的项目级触发）。
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("项目图变更触发 · project#%d", g.projectID),
-				tr.ProjectGraphMessage+msg, 0, false, "", "")
+			// mergeable=false：一次触发已按锚点聚合；taskID=锚点（hint 落点）。
+			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("图变更 · 锚点 task#%d", a.TaskID),
+				msg, a.TaskID, false, "", "")
 		}
 	}
 }
+
+// trReaderAnchorPrefix 是图变更触发的消息前缀。阅读者靠【scope=project】判别
+// 作用域（另一条是定时触发的【scope=cross】），改成锚点模型后前缀不变，
+// 以免存量提示词与判别逻辑同时失效。
+const trReaderAnchorPrefix = "【scope=project】"
 
 // projectEventGroup 是 fireProjectGraph 的分组结果（纯函数产物，单测断言用）。
 type projectEventGroup struct {

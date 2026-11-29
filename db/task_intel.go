@@ -511,6 +511,32 @@ FROM task_intel WHERE project_id=$1 AND rev>$2 ORDER BY rev LIMIT 500`, projectI
 	return list, watermark, nil
 }
 
+// IntelSinceAll 是按 rev 的【全局】增量读（不按项目）。
+//
+// 阅读者要在一次 tick 里同时看到「本项目」与「被勾连的其它项目」的情报变化：
+// 按项目读会漏掉另一个项目里刚出现的、正好和本任务撞上接口的新行——那正是
+// 「勾连任务图变更也要比对」要覆盖的情况。单批上限 1000 行，循环调用直到
+// 返回空（水位由调用方持久化）。
+func (d *DB) IntelSinceAll(ctx context.Context, afterRev int64) ([]TaskIntel, int64, error) {
+	rows, err := d.QueryContext(ctx, `SELECT `+taskIntelCols+`
+FROM task_intel WHERE rev>$1 ORDER BY rev LIMIT 1000`, afterRev)
+	if err != nil {
+		return nil, afterRev, err
+	}
+	defer rows.Close()
+	list, err := scanTaskIntelRows(rows)
+	if err != nil {
+		return nil, afterRev, err
+	}
+	watermark := afterRev
+	for _, r := range list {
+		if r.Rev > watermark {
+			watermark = r.Rev
+		}
+	}
+	return list, watermark, nil
+}
+
 func scanTaskIntelRows(rows *sql.Rows) ([]TaskIntel, error) {
 	var out []TaskIntel
 	for rows.Next() {

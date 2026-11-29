@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -936,6 +937,37 @@ func (d *DB) SetTaskSystemName(taskID int64, name string) (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// RunningTaskRef 是「正在运行」任务的最小投影：阅读者挑锚点只用这三样。
+type RunningTaskRef struct {
+	ID        int64
+	ProjectID int64
+	Name      string
+}
+
+// RunningTaskRefs 返回所有正在运行（status='running'、未删除）的任务。
+//
+// 为什么查库而不是用 Manager 的内存表：暂停、排队、刚唤醒、刚好在两次唤醒之间
+// 的任务在内存表里是缺的，而「给当前任务挂 Hint」必须覆盖这类边界状态——挂不上
+// 等于这一轮白判。
+func (d *DB) RunningTaskRefs(ctx context.Context) ([]RunningTaskRef, error) {
+	rows, err := d.QueryContext(ctx, `
+SELECT id, COALESCE(project_id,0), COALESCE(NULLIF(name,''), description)
+FROM tasks WHERE status='running' AND deleted_at IS NULL ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RunningTaskRef
+	for rows.Next() {
+		var r RunningTaskRef
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // TaskSystemName 读任务已登记的系统名；空=未登记（报告回退任务 ID）。
