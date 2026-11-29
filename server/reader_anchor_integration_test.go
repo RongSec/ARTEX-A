@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -53,13 +54,10 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	delta, err := m.pg.TaskIntelForTask(ctx, runningID)
-	if err != nil || len(delta) == 0 {
-		t.Fatalf("读锚点情报失败: %v (%d 行)", err, len(delta))
-	}
-
 	s := &Server{m: m}
-	anchors, err := s.buildReaderAnchors(ctx, delta)
+	// V15：锚点构建自己按任务读全量情报，不再吃外部传入的增量；now 传当前时间
+	// 表示「窗口到了」（reader_last_at 为空，首轮必跑）。
+	anchors, err := s.buildReaderAnchors(ctx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +84,11 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	anchors2, err := s.buildReaderAnchors(ctx, delta)
+	// 第二轮：先把节流时间往前挪（否则 10 分钟窗口会直接跳过，测不到「不重判」）。
+	if _, err := m.pg.Exec(`UPDATE tasks SET reader_last_at = now() - interval '20 minutes' WHERE id=$1`, runningID); err != nil {
+		t.Fatal(err)
+	}
+	anchors2, err := s.buildReaderAnchors(ctx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
