@@ -1472,6 +1472,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_by_project BOOLEAN NOT NULL DE
 -- 报告系统名：agent 在测试中确认的真实系统名（登录页标题/产品名）。空=未知，
 -- 报告回退「任务N」。不再用任务名/域名/IP 猜系统名（1000+ 任务无法人工逐个命名）。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS system_name TEXT NOT NULL DEFAULT '';
+
+-- V15-READER：这个任务上一次「锚点阅读」的时刻。阅读者按任务 10 分钟节流，
+-- 时间必须落库——放内存里重启就会把所有运行中任务一次性重跑（20 个任务 20
+-- 轮模型调用），而这恰恰是节流本来要防的事。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reader_last_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_projects_alive ON projects(created_at DESC) WHERE status='active';
 DROP TRIGGER IF EXISTS trg_projects_upd ON projects;
 CREATE TRIGGER trg_projects_upd BEFORE UPDATE ON projects

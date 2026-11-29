@@ -37,23 +37,26 @@ const readerJudgeConcurrency = 3
 
 // readerJudgePrompt 是判官的系统提示。它只判「测法能不能迁移」，不写洞察、
 // 不做总结——那些是阅读者主会话的职责。
-const readerJudgePrompt = `你是渗透测试平台的【阅读者·判官】。输入是同一项目内两个任务图的摘要：发起方任务 A（正在测）与参考任务 B（历史任务）。
+const readerJudgePrompt = `你是渗透测试平台的【阅读者·判官】。输入是两张【完整任务图】：发起方任务 A（正在测）与参考任务 B（历史/并行任务），包含节点正文、边与情报明细。
 只做一件事：判断 B 里已验证的测试方法能否迁移到 A 的目标上，并给出 0-100 的相关性评分。
 
-评分口径：
-- ≥60：同一利用链（B 前一步的产出正好是 A 后一步的输入），或 ≥2 条接口 method+path 同构且测法可迁移，或同一已验证组件/凭据可直接复用；
-- 40-59：同一攻击面、只有部分可迁移（例如接口相同但认证体系不同）；
-- <40：只是键相同、或仅组件同名。
+评分口径（两种范围同一个尺子，只是采纳门槛不同）：
+- 85-100：同一利用链已闭环（B 前一步产出正好是 A 后一步输入，且 B 已验证），换 A 的资产就能复现；
+- 70-84：≥2 条接口 method+path 同构且请求/鉴权形态一致，或同一已验证组件/凭据可直接复用；
+- 60-69：同一攻击面、测法大体可迁移，但认证体系或参数形态有差异，需要改造；
+- 40-59：只有部分可迁移（例如同 controller 不同动作、同组件不同版本）；
+- <40：只是键相同、仅组件同名，或证据不足以判断。
 
 输出要求：
 1. 只输出一个 JSON 对象，不要 markdown 代码块，不要解释文字。
 2. 字段：
    {"score": 0-100,
-    "reason": "在两边读到了什么（点名重合接口/组件/利用链），不能只写键相同",
+    "reason": "在两边读到了什么（点名重合接口/组件/利用链、B 验证到哪一步），不能只写键相同",
     "overlap": ["GET /api/x", "POST /api/y"],
     "chains": [{"entry":"GET /api/x","steps":["..."],"outcome":"...","verified":true,"node_ids":[123]}]}
-3. overlap 只写 method+path，不写 host/IP/端口；chains 最多 4 条，node_ids 只填摘要里真实出现过的节点 id。
-4. 证据不足以下结论时给低分（<40），并在 reason 里写「缺少什么证据」，不要猜。`
+3. overlap 只写 method+path，不写 host/IP/端口；chains 最多 4 条，node_ids 只填图里真实出现过的节点 id。
+4. 证据不足以下结论时给低分（<40），并在 reason 里写「缺少什么证据」，不要猜。
+5. 判分要能解释：分数落在哪一档，就按那一档的条件逐条对照，reason 里写清满足/不满足。`
 
 // readerJudgeVerdict 是单个候选的判定结果。
 type readerJudgeVerdict struct {
@@ -63,7 +66,11 @@ type readerJudgeVerdict struct {
 	Reason          string           `json:"reason"`
 	Overlap         []string         `json:"overlap,omitempty"`
 	Chains          []db.ReaderChain `json:"chains,omitempty"`
-	Error           string           `json:"error,omitempty"`
+	// Scope/Threshold 让阅读者不必自己记门槛：同项目 60、跨项目 75。
+	// 判官只给分，采纳与否仍由阅读者按门槛决定（门槛留在提示词里可改）。
+	Scope     string `json:"scope,omitempty"`
+	Threshold int    `json:"threshold,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // readerJudgeOutput 是判官模型的 JSON 输出。
@@ -74,16 +81,18 @@ type readerJudgeOutput struct {
 	Chains  []db.ReaderChain `json:"chains"`
 }
 
-// readerTaskDigest 把一张任务图压成判官能读的紧凑文本（目标 + 节点 + 边 + 情报）。
-// 与 get_task_graph_digest 的区别：面向「一次性判官」而不是「可继续下钻的 agent」，
-// 所以不带 id 跳转说明、不带工具指引，只留判相关性需要的语义。
-func (s *Server) readerTaskDigest(ctx context.Context, taskID int64, maxNodes int) string {
+// readerTaskGraphText 把一张任务图渲染成判官能读的完整文本（目标 + 节点正文 +
+// 边 + 情报明细）。V15 起判官读的是这个，而不是只有首行的摘要：
+// 判 60/75 这种门槛时，「这条 fact 到底验证了什么、怎么验的」决定结论，
+// 摘要里只有一个标题，判出来的分数没有依据。代价是 token——所以 SQL 层先
+// 用机械分（55/70）把候选压到个位数，再让判官读全图。
+func (s *Server) readerTaskGraphText(ctx context.Context, taskID int64, maxNodes int) string {
 	pg := s.m.pg
 	if pg == nil || taskID <= 0 {
 		return ""
 	}
-	if maxNodes <= 0 || maxNodes > 60 {
-		maxNodes = 36
+	if maxNodes <= 0 || maxNodes > 80 {
+		maxNodes = 48
 	}
 	t, err := pg.GetTask(taskID)
 	if err != nil || t == nil {
@@ -110,13 +119,15 @@ LIMIT $2`, t.ExplorationID, maxNodes)
 			if err := rows.Scan(&id, &kind, &state, &body); err != nil {
 				continue
 			}
-			fmt.Fprintf(&b, "- [%s#%d%s] %s\n", kind, id, stateSuffix(state), clipText(body, 180))
+			// 节点正文放宽到 420 字：finding 的复现步骤、fact 的判定依据都在这里，
+			// 只留 180 字等于让判官看标题打分。
+			fmt.Fprintf(&b, "- [%s#%d%s] %s\n", kind, id, stateSuffix(state), clipText(body, 420))
 		}
 	}
 
 	edges, eerr := pg.QueryContext(ctx, `
 SELECT e.src_id, e.rel, e.dst_id FROM exploration_edges e
-WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id LIMIT 60`, t.ExplorationID)
+WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id LIMIT 100`, t.ExplorationID)
 	if eerr == nil {
 		defer edges.Close()
 		lines := make([]string, 0, 24)
@@ -139,13 +150,13 @@ WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id LIMIT 60`, t.Explorati
 		b.WriteString("情报：\n")
 		n := 0
 		for _, it := range intels {
-			if n >= 30 {
+			if n >= 40 {
 				break
 			}
 			if it.Kind == db.IntelKindAsset {
 				continue // 资产只作定位，判相关性用接口/凭据/组件/漏洞
 			}
-			fmt.Fprintf(&b, "- %s %s %s\n", it.Kind, it.Key, clipText(intelDetailText(it), 120))
+			fmt.Fprintf(&b, "- %s %s %s\n", it.Kind, it.Key, clipText(intelDetailText(it), 200))
 			n++
 		}
 	}
@@ -194,11 +205,19 @@ func clipText(s string, max int) string {
 func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int64) readerJudgeVerdict {
 	out := readerJudgeVerdict{CandidateTaskID: candID}
 	rt := &taskLLMRuntime{s: s, taskID: strconv.FormatInt(taskID, 10), agentKey: "reader"}
-	a := s.readerTaskDigest(ctx, taskID, 30)
-	bb := s.readerTaskDigest(ctx, candID, 36)
+	a := s.readerTaskGraphText(ctx, taskID, 60)
+	bb := s.readerTaskGraphText(ctx, candID, 60)
 	if a == "" || bb == "" {
 		out.Error = "任务图摘要为空（任务不存在或已删除）"
 		return out
+	}
+	// 范围与门槛：同项目 60、跨项目 75（门槛可改，所以只在判定结果里标注，
+	// 不在服务端硬拦——用户明确要求门槛放在提示词里可调）。
+	out.Scope, out.Threshold = "cross_project", 75
+	if at, e1 := s.m.pg.GetTask(taskID); e1 == nil && at != nil && at.ProjectID != nil {
+		if ct, e2 := s.m.pg.GetTask(candID); e2 == nil && ct != nil && ct.ProjectID != nil && *ct.ProjectID == *at.ProjectID {
+			out.Scope, out.Threshold = "same_project", 60
+		}
 	}
 	if t, err := s.m.pg.GetTask(candID); err == nil && t != nil {
 		out.CandidateName = t.Name

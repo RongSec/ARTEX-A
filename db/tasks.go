@@ -944,6 +944,9 @@ type RunningTaskRef struct {
 	ID        int64
 	ProjectID int64
 	Name      string
+	// LastReaderAt 是这个任务上一次锚点阅读的时刻（零值=从未读过）。
+	// 阅读者按任务 10 分钟节流，判断依据就是它。
+	LastReaderAt sql.NullTime
 }
 
 // RunningTaskRefs 返回所有正在运行（status='running'、未删除）的任务。
@@ -953,7 +956,7 @@ type RunningTaskRef struct {
 // 等于这一轮白判。
 func (d *DB) RunningTaskRefs(ctx context.Context) ([]RunningTaskRef, error) {
 	rows, err := d.QueryContext(ctx, `
-SELECT id, COALESCE(project_id,0), COALESCE(NULLIF(name,''), description)
+SELECT id, COALESCE(project_id,0), COALESCE(NULLIF(name,''), description), reader_last_at
 FROM tasks WHERE status='running' AND deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -962,12 +965,22 @@ FROM tasks WHERE status='running' AND deleted_at IS NULL ORDER BY id`)
 	var out []RunningTaskRef
 	for rows.Next() {
 		var r RunningTaskRef
-		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Name); err != nil {
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Name, &r.LastReaderAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// MarkTaskReaderRun 记一次锚点阅读的时刻（节流依据）。失败只影响下一轮是否
+// 提前一点跑，不影响本次判定，所以调用方可以忽略错误。
+func (d *DB) MarkTaskReaderRun(ctx context.Context, taskID int64) error {
+	if taskID <= 0 {
+		return nil
+	}
+	_, err := d.ExecContext(ctx, `UPDATE tasks SET reader_last_at=now() WHERE id=$1`, taskID)
+	return err
 }
 
 // TaskSystemName 读任务已登记的系统名；空=未登记（报告回退任务 ID）。

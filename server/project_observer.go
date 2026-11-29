@@ -302,10 +302,12 @@ const unifiedIntervalMessage = "【scope=cross】定时跨项目阅读：读各�
 // unifiedReaderTrigger 构造阅读者的【唯一】触发器行：双条件 + enabled=true。
 // seedReaderAgent（全新库建行）与 unifyReaderAgent（存量库收敛）共用，口径单源。
 func unifiedReaderTrigger() *db.AgentTrigger {
+	// V15-SCOPE：不再挂「每 30 分钟跨项目」这个条件——跨项目已经并进同一条
+	// 锚点流程（每任务 10 分钟窗口、同项目 + 跨项目一起比、门槛不同）。
+	// 留着定时条件会每 30 分钟多起一轮只做跨项目聚合的空转会话。
 	return &db.AgentTrigger{
-		AgentKey: "reader", Enabled: true, OnProjectGraph: true, IntervalSec: 1800,
+		AgentKey: "reader", Enabled: true, OnProjectGraph: true, IntervalSec: 0,
 		ProjectGraphMessage: unifiedGraphMessage,
-		IntervalMessage:     unifiedIntervalMessage,
 	}
 }
 
@@ -498,6 +500,30 @@ const readerUnifiedPromptV14 = "你同时承担两个只读视角：项目内【
 	"  3) 若某个正在运行的任务明显可复用另一项目的打法，用 adopt_related_task 把它关联到该运行中任务（task_id=运行中任务，relevance_score, reason, chains 同 scope=project 的要求）；对方不在运行时用 push_task_hint 给该任务留一条可执行提示（每轮 ≤2 条）。\n" +
 	"没有真发现就直接结束本轮，绝不写客套 hint。"
 
+// readerUnifiedPromptV15 是 V15-SCOPE 的当前默认正文：一个阅读者、两种范围、
+// 同一套流程。与 V14 的差别：
+//   - 跨项目不再是「定时另一条路」：每 10 分钟一个窗口，同项目 + 跨项目一起比；
+//   - 判官读的是两边【完整图】，不是摘要（摘要判不出 60/75 这种门槛）；
+//   - 门槛：同项目 ≥60、跨项目 ≥75（都在本正文里，改这里就生效）；
+//   - 采纳后按「规划者视角」给出可尝试路径（chains + 事实 node id），
+//     hint 被消费后由规划者调 complete_hint 标掉。
+const readerUnifiedPromptV15 = "你是本平台的【阅读者】：只读与总结，禁止执行任何渗透动作（不调用扫描/请求/命令类工具，也没有它们）。\n" +
+	"触发时机：每个正在运行的任务每 10 分钟一个窗口（服务端到点做 SQL 机械比对，有候选才叫你）。一个阅读者、两种范围（同项目 / 跨项目），流程完全一样，只有采纳门槛不同。\n" +
+	"【触发消息会给你三样东西】锚点任务 task#N、参与比对的情报清单、SQL 机械分候选（同项目门槛 55 / 跨项目门槛 70 已在服务端过滤）。\n" +
+	"工作步骤：\n" +
+	"  1) 锚点就是消息里的 task#N，不要自己另挑发起方；候选就是消息里列出的 task#M，已按机械分排序、已排除「判过且证据没变」的对；\n" +
+	"  2) 调 judge_related_tasks(task_id=锚点, candidate_ids=[消息里的候选 id...]) 一次判完：判官会读两边【完整图】（节点正文/边/情报明细），每个候选一个独立上下文；某项 error 时才用 read_task_graph 单独补读那一张图；\n" +
+	"  3) 判官给 0-100 分。每条候选在结果里带 scope/threshold：同项目门槛 60、跨项目门槛 75；\n" +
+	"  4) 达到该候选门槛才 adopt_related_task(task_id=锚点, related_task_id=候选, relevance_score, reason, chains)，否则一律 dismiss_related_task。跨项目要更严：两边资产/认证体系不同，60-74 分在跨项目是「像」不是「可迁移」，不许因为同组件同名就采纳；\n" +
+	"  5) chains 必填（1-6 条）：这是你替规划者做的【路径规划】——entry（method+path，不含 host）→ steps（2-4 条中间结论）→ outcome（终点/影响）→ verified（对方是否已验证）→ node_ids（途中的事实节点 id）。规划者看不到对方整图，只靠这几条判断值不值得迁移、该下钻哪几条事实；\n" +
+	"  6) reason 必须写「在两边读到了什么」（点名重合接口/组件/利用链、对方验证到哪一步），不能只写「键相同」；\n" +
+	"  7) 消息里没有候选＝本轮没有够格的候选，直接结束。不要自己调 request_reader_links 或翻历史任务找感觉；\n" +
+	"  8) 采纳后：hint 会带来源任务、重合接口、可试路径与事实 id 落到锚点图上，并唤醒规划者。规划者/执行者要细节时用 ask_reader 找你下钻，你只回【测试细节/方法】——不要把整图、host、凭据写进 reason/chains/hint；\n" +
+	"  ★同一对任务已 adopted：adopt 只更新决策明细、不重复写 hint（服务端幂等）。不要为刷分反复采纳同一对；只有对方长出【新的】接口/凭据（新的命中键）才会重新进候选。\n" +
+	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint。\n" +
+	"最终判定口径（与判官一致，冲突时以你的判断为准但要写清依据）：\n" +
+	"  ≥85 同一利用链已闭环可直接复现；70-84 多条接口同构/已验证组件凭据可复用；60-69 同攻击面需改造；40-59 部分可迁移；<40 只是键相同。"
+
 // seedObserverAgent 是 V6 之前的「跨任务观察者」seed（回退路径保留）。
 // V6-U3 起 observer 退化为只读别名：收敛完成后（reader_unified_v1 置位）
 // 一律早退，不再新建 agent/触发器；收官 nudge 硬编码的主 key 是 reader，
@@ -568,7 +594,7 @@ func (s *Server) seedReaderAgent() {
 		log.Printf("[reader] 创建 agent 失败: %v", err)
 		return
 	}
-	if err := s.m.pg.SeedPromptIfEmpty(a.ID, readerUnifiedPromptV14); err != nil {
+	if err := s.m.pg.SeedPromptIfEmpty(a.ID, readerUnifiedPromptV15); err != nil {
 		log.Printf("[reader] seed prompt 失败: %v", err)
 	}
 	// serial+merge=all：整波图变更合并成一次会话（observer 原策略），max_parallel=2。
@@ -751,6 +777,8 @@ func (s *Server) seedProjectTools() {
 	// V14-ANCHOR：再把未编辑的默认正文升到「锚点触发 + 预置候选」口径。
 	// 顺序在 V13 之后：V13 可能刚把正文从更旧的版本升上来，这里接着升到最新。
 	s.upgradeReaderPromptV14()
+	s.upgradeReaderPromptV15()
+	s.reconcileReaderTriggerV15()
 
 	// V4 安全面：只读总结型 agent 剥离执行底座（tool_base='none'，装配层不再注入
 	// DefaultTools，见 agent/chat.go chatBaseTools——reader 触发会话实测 21 次
@@ -841,6 +869,76 @@ func readerPromptUpgradeFor(cur string) readerPromptUpgrade {
 // readerPromptUpgradeFlagV14 是 V14-ANCHOR 的一次性升级标记。
 // 为什么要新标记：V13 的 flag 在存量库里已经是 true，同一个开关不会再跑一遍。
 const readerPromptUpgradeFlagV14 = "reader_prompt_anchor_v14"
+
+// reconcileReaderTriggerV15 把存量库 reader 触发器上的「每 30 分钟定时」条件
+// 摘掉：跨项目已并进锚点流程（V15-SCOPE）。只动 reader 这一条、只做一次。
+func (s *Server) reconcileReaderTriggerV15() {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	const flag = "reader_trigger_no_interval_v15"
+	if v, _, _ := pg.GetSetting(flag); v == "true" {
+		return
+	}
+	trs, err := pg.ListTriggersFor("reader")
+	if err != nil {
+		return
+	}
+	for _, tr := range trs {
+		if tr.IntervalSec == 0 {
+			continue
+		}
+		tr.IntervalSec = 0
+		if err := pg.UpdateTrigger(tr); err != nil {
+			log.Printf("[reader] 关闭定时条件失败: %v", err)
+			return
+		}
+		log.Printf("[reader] 已摘掉定时条件（V15 起跨项目并进锚点流程）")
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// readerPromptUpgradeFlagV15 是 V15-SCOPE 的一次性升级标记。
+const readerPromptUpgradeFlagV15 = "reader_prompt_scope_v15"
+
+// upgradeReaderPromptV15 把未编辑过的默认正文升到 V15-SCOPE。
+// 只改默认值：用户手改过的正文一律保留（新流程仍生效，只是正文口径旧）。
+func (s *Server) upgradeReaderPromptV15() {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	if v, _, _ := pg.GetSetting(readerPromptUpgradeFlagV15); v == "true" {
+		return
+	}
+	a, err := pg.GetAgentByKey("reader")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[reader] 读取当前 prompt 失败: %v", err)
+		return
+	}
+	trimmed := strings.TrimSpace(cur)
+	replaceable := trimmed == "" || trimmed == readerUnifiedPromptV14 ||
+		trimmed == readerUnifiedPromptV13 || trimmed == readerUnifiedPromptV12 ||
+		trimmed == readerUnifiedPromptV11 || trimmed == readerUnifiedPromptV10
+	if replaceable {
+		if _, err := pg.SavePrompt(a.ID, readerUnifiedPromptV15,
+			"V15-SCOPE 默认正文：同项目/跨项目同一流程，门槛 60/75，判官读完整图，hint 带可试路径", "system"); err != nil {
+			log.Printf("[reader] 升级 V15 默认 prompt 失败: %v", err)
+			return
+		}
+		log.Printf("[reader] 已把默认 prompt 升级为 V15-SCOPE")
+	} else {
+		log.Printf("[reader] 当前 prompt 已被用户编辑，跳过 V15 默认正文升级")
+	}
+	if err := pg.SetSetting(readerPromptUpgradeFlagV15, "true"); err != nil {
+		log.Printf("[reader] 写入 V15 升级标记失败: %v", err)
+	}
+}
 
 // upgradeReaderPromptV14 把未编辑过的默认正文升到 V14-ANCHOR。
 //

@@ -1,25 +1,22 @@
 package server
 
-// 阅读者的【锚点】模型（V14-ANCHOR）。
+// 阅读者的【锚点】模型（V14-ANCHOR → V15-SCOPE）。
 //
-// 旧模型（V6~V13）：图变更 → 每项目起一轮阅读者，消息里是一张变更清单，
-// 「发起方任务」由模型自己从清单里挑，候选由模型调 request_reader_links 现查。
-// 三个实际问题：
-//  1. 没有记忆载体：每轮是新会话，next_since_rev 传不回来，read_task_intel
-//     事实上每轮全量重读；「rev 增量」等于没生效。
-//  2. 锚点靠模型猜：一轮里同项目多条事件的 task_id 并列，模型可能把 A 的
-//     情报挂到 B 上（实测出现过 hint 写进非变更任务）。
-//  3. 勾连任务在别的项目时完全看不见：事件按项目分组，B 项目的事件不会
-//     触发 A 项目那一轮，A 永远不知道自己勾连的旧任务又长出了新接口。
+// 一个阅读者、两种范围、同一套流程：
+//   - 每 10 分钟（按任务节流）对一个正在运行的任务做一次锚点阅读；
+//   - 输入是这个任务【当前全部】情报（接口/凭据/组件/资产），不是增量——
+//     增量模型要求每轮新证据，但「A 任务新加的一个接口可能和 B 任务三个月前
+//     测过的接口撞上」，只看增量会一直漏；
+//   - 比对范围：同项目全部任务（要求本项目 observer_enabled）+ 其它开启
+//     reader_enabled 的项目；另外把「本任务采纳过的来源任务」的情报也并进
+//     比对输入（它们在别的项目、没开开关，也要能贡献可复用面）；
+//   - 机械打分（reader_score.go）先筛：同项目 ≥55、跨项目 ≥70 进候选；
+//   - 有候选才起一轮阅读者，消息里直接给 task_id 与候选清单。模型只负责读
+//     图、判分、写 hint（≥60 同项目 / ≥75 跨项目，见提示词）。
 //
-// 新模型（用户口径）：图变更（5 分钟节流）→ 服务端拿情报 rev 增量做 SQL 比对
-// → 对每个**正在运行**的锚点任务算出「有新证据的候选」，有候选才起一轮阅读者，
-// 消息里直接给 task_id 与候选清单；阅读者只负责读图判定 + adopt/dismiss，
-// hint 落在这个锚点上。
-//
-// 这样「以前挂过的 Hint 不再挂」由两层保证：
-//   - SQL 层：候选按 (task_id, related_task_id) 的既有决策过滤，证据没变就不再进候选；
-//   - 写入层：adopt 检测到已是 adopted 时不重复写 hint（toolAdoptRelatedTask 已有）。
+// 「以前挂过的 Hint 不再挂」由两层保证：
+//   - SQL 层：候选按 (task_id, related_task_id) 的既有决策过滤，证据没变就不进候选；
+//   - 写入层：adopt 检测到已是 adopted 时不重复写 hint。
 
 import (
 	"context"
@@ -27,42 +24,46 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-// readerAnchor 是一个「要读的任务」：正在跑、且本轮情报增量在它身上有候选。
+// readerAnchor 是一个「要读的任务」：正在跑、且本轮比对后有候选。
 type readerAnchor struct {
 	TaskID    int64
 	ProjectID int64
 	TaskName  string
-	// NewRows 是参与本次比对的增量情报行（锚点自己的 + 被勾连任务的），
-	// 只用于渲染给模型看「这轮为什么触发」，不参与打分。
-	NewRows []db.TaskIntel
-	// LinkedIDs 是本轮增量来自的被勾连任务（锚点自己 adopt 过的来源）。
+	// Surface 是本轮参与比对的键（锚点自己的 + 被勾连来源的），只用于渲染
+	// 「这轮为什么触发」，不参与打分。
+	Surface []db.IntelKeyRef
+	// LinkedIDs 是被勾连来源任务（它们的情报也进了比对）。
 	LinkedIDs []int64
-	// Cands 是 SQL 比对后仍需判定的候选（已过滤 weak 与「判过且证据未变」）。
+	// Cands 是仍需判定的候选（已按范围门槛过滤、已排除「判过且证据未变」）。
 	Cands []readerLinkCandidate
 }
 
-// readerAnchorMaxPerTick 是一次 tick 最多起几轮阅读者。
-// 一个项目同时跑 8 个任务时，一轮变更可能给 8 个锚点都算出候选；全起会
-// 把 worker 的模型配额挤掉（阅读者是后台增强，不能反客为主）。按候选分
-// 从高到低取前 N 个，剩下的留给下个节流窗口（情报不会消失，水位按锚点推进）。
+// readerAnchorInterval 是同一个任务两次锚点阅读的最小间隔。
+// 用户口径：任务开始 10 分钟后触发一次，之后每 10 分钟一个窗口，窗口内累计
+// 的图变更合并到下一次。10 分钟是「够攒出一批可比对的变化」与「不把 worker
+// 的模型配额挤掉」之间的折中。
+const readerAnchorInterval = 10 * time.Minute
+
+// readerAnchorMaxPerTick 是一次 tick 最多起几轮阅读者（按候选分从高到低）。
+// 20 个任务同时到期时不能一次起 20 轮：一轮要读两张图 + 一次判官调用。
 const readerAnchorMaxPerTick = 3
 
-// readerAnchorMaxKeys 是单个锚点参与 SQL 比对的键上限。情报增量可能一次
-// 几十行（ticker 重建），全拿去 JOIN 会退化成长 IN 列表；按分值取前 N。
-const readerAnchorMaxKeys = 40
+// readerAnchorMaxKeys 是单个锚点参与 SQL 比对的键上限（防一次 JOIN 太宽）。
+const readerAnchorMaxKeys = 60
 
-// readerAnchorMaxRowsRender 是触发消息里最多列几行增量（防一批积压把
-// 上下文撑大；行本身仍可通过 read_task_intel 查）。
+// readerAnchorMaxRowsRender 是触发消息里最多列几行比对输入。
 const readerAnchorMaxRowsRender = 12
 
-// buildReaderAnchors 把「本轮情报增量」变成「要读的锚点 + 候选」。
-// 纯服务端动作，不调模型：这就是用户说的「图变更就 SQL 比对」。
-func (s *Server) buildReaderAnchors(ctx context.Context, rows []db.TaskIntel) ([]readerAnchor, error) {
-	if s == nil || s.m == nil || s.m.pg == nil || len(rows) == 0 {
+// buildReaderAnchors 找出本轮该读的锚点。now 由调用方传入（便于测试）。
+//
+// 纯服务端动作，不调模型：这就是「到点就 SQL 比对」。
+func (s *Server) buildReaderAnchors(ctx context.Context, now time.Time) ([]readerAnchor, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, nil
 	}
 	running, err := s.m.pg.RunningTaskRefs(ctx)
@@ -72,43 +73,20 @@ func (s *Server) buildReaderAnchors(ctx context.Context, rows []db.TaskIntel) ([
 	if len(running) == 0 {
 		return nil, nil
 	}
-	// 情报增量按任务分组：key 是产生这行的任务。
-	byTask := map[int64][]db.TaskIntel{}
-	for _, r := range rows {
-		byTask[r.TaskID] = append(byTask[r.TaskID], r)
-	}
 	var out []readerAnchor
 	for _, rt := range running {
-		own := byTask[rt.ID]
-		// 被勾连任务（本任务 adopt 过的来源）本轮也长了新东西 → 一并参与比对。
-		// 方向只看 out：hint 落在「发起方」，所以锚点必须是 link.task_id 那一侧。
-		linked := s.adoptedSourceIDs(ctx, rt.ID)
-		var linkedRows []db.TaskIntel
-		var linkedHit []int64
-		for _, id := range linked {
-			if rs := byTask[id]; len(rs) > 0 {
-				linkedRows = append(linkedRows, rs...)
-				linkedHit = append(linkedHit, id)
-			}
-		}
-		if len(own) == 0 && len(linkedRows) == 0 {
-			continue // 这个锚点本轮没有任何新证据：不空跑
-		}
-		keys := intelKeyRefs(append(append([]db.TaskIntel{}, own...), linkedRows...), readerAnchorMaxKeys)
-		if len(keys) == 0 {
+		// 10 分钟节流：还没到窗口就跳过，不查库、不比对。
+		if rt.LastReaderAt.Valid && now.Sub(rt.LastReaderAt.Time) < readerAnchorInterval {
 			continue
 		}
-		cands := s.readerCandidatesFor(ctx, rt.ProjectID, rt.ID, keys)
-		if len(cands) == 0 {
-			continue // 比对后没有值得读图的候选：不空跑
+		a, ok := s.buildOneAnchor(ctx, rt)
+		if !ok {
+			// 没有候选也要记一次「读过」：否则每 5s tick 都会重新扫一遍 SQL。
+			_ = s.m.pg.MarkTaskReaderRun(ctx, rt.ID)
+			continue
 		}
-		out = append(out, readerAnchor{
-			TaskID: rt.ID, ProjectID: rt.ProjectID, TaskName: rt.Name,
-			NewRows: append(append([]db.TaskIntel{}, own...), linkedRows...),
-			LinkedIDs: linkedHit, Cands: cands,
-		})
+		out = append(out, a)
 	}
-	// 候选分高的锚点优先（一次 tick 有预算上限）。
 	sort.SliceStable(out, func(i, j int) bool {
 		return topCandidateScore(out[i]) > topCandidateScore(out[j])
 	})
@@ -118,6 +96,89 @@ func (s *Server) buildReaderAnchors(ctx context.Context, rows []db.TaskIntel) ([
 	return out, nil
 }
 
+// buildOneAnchor 对一个任务做完整比对（同项目 + 跨项目 + 勾连来源）。
+func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (readerAnchor, bool) {
+	own, err := s.m.pg.TaskIntelForTask(ctx, rt.ID)
+	if err != nil || len(own) == 0 {
+		return readerAnchor{}, false
+	}
+	// 勾连来源：它们的情报也进比对输入（来源项目没开 reader_enabled 也能贡献面）。
+	linked := s.adoptedSourceIDs(ctx, rt.ID)
+	var linkedRows []db.TaskIntel
+	var linkedHit []int64
+	for _, id := range linked {
+		rows, lerr := s.m.pg.TaskIntelForTask(ctx, id)
+		if lerr != nil || len(rows) == 0 {
+			continue
+		}
+		linkedRows = append(linkedRows, rows...)
+		linkedHit = append(linkedHit, id)
+	}
+	keys := intelKeyRefs(append(append([]db.TaskIntel{}, own...), linkedRows...), readerAnchorMaxKeys)
+	if len(keys) == 0 {
+		return readerAnchor{}, false
+	}
+
+	cands := make([]readerLinkCandidate, 0, 6)
+	seen := map[int64]bool{}
+	// 同项目：需要本项目开启【跨任务】视角。
+	if s.projectObserverEnabled(ctx, rt.ProjectID) {
+		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, false, readerLinkDefaultLimit); qerr == nil {
+			for _, c := range q.Cands {
+				if !seen[c.TaskID] {
+					seen[c.TaskID] = true
+					cands = append(cands, c)
+				}
+			}
+		}
+	}
+	// 跨项目：SQL 内已按目标项目 reader_enabled 过滤。
+	if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, true, readerLinkDefaultLimit); qerr == nil {
+		for _, c := range q.Cands {
+			if !seen[c.TaskID] {
+				seen[c.TaskID] = true
+				cands = append(cands, c)
+			}
+		}
+	}
+	// 只留「还需要判」的对：判过且命中键没变的，正则层就挡掉。
+	need := make([]readerLinkCandidate, 0, len(cands))
+	for _, c := range cands {
+		prev, perr := s.m.pg.TaskIntelLinkFor(ctx, rt.ID, c.TaskID)
+		if perr != nil {
+			continue
+		}
+		if linkNeedsRejudge(prev, c) {
+			need = append(need, c)
+		}
+	}
+	if len(need) == 0 {
+		return readerAnchor{}, false
+	}
+	// 高分优先，最多 5 个候选进一轮（再多模型也判不完）。
+	sort.SliceStable(need, func(i, j int) bool { return need[i].MatchScore > need[j].MatchScore })
+	if len(need) > readerLinkDefaultLimit {
+		need = need[:readerLinkDefaultLimit]
+	}
+	return readerAnchor{
+		TaskID: rt.ID, ProjectID: rt.ProjectID, TaskName: rt.Name,
+		Surface: keys, LinkedIDs: linkedHit, Cands: need,
+	}, true
+}
+
+// projectObserverEnabled 读项目的【跨任务视角】开关（observer_enabled）。
+// 读不到项目（任务没挂项目）时按关闭处理：没有项目就没有跨任务可比。
+func (s *Server) projectObserverEnabled(ctx context.Context, projectID int64) bool {
+	if projectID <= 0 {
+		return false
+	}
+	p, err := s.m.pg.GetProject(projectID)
+	if err != nil || p == nil {
+		return false
+	}
+	return p.ObserverEnabled
+}
+
 func topCandidateScore(a readerAnchor) float64 {
 	if len(a.Cands) == 0 {
 		return 0
@@ -125,12 +186,10 @@ func topCandidateScore(a readerAnchor) float64 {
 	return a.Cands[0].MatchScore
 }
 
-// readerCandidatesFor 是「SQL 比对」本体：拿锚点的键在同项目里找别的任务，
-// 再滤掉「判过且证据没变」的对。找候选本身复用 queryReaderLinks（与
-// request_reader_links 工具同一份实现），这里只多一道重判闸。
+// readerCandidatesFor 保留给测试与旧调用点：只查同项目，门槛 55。
 func (s *Server) readerCandidatesFor(ctx context.Context, projectID, anchorTaskID int64, keys []db.IntelKeyRef) []readerLinkCandidate {
 	q, err := s.queryReaderLinks(ctx, projectID, anchorTaskID, keys, false, readerLinkDefaultLimit)
-	if err != nil || len(q.Cands) == 0 {
+	if err != nil {
 		return nil
 	}
 	out := make([]readerLinkCandidate, 0, len(q.Cands))
@@ -139,10 +198,9 @@ func (s *Server) readerCandidatesFor(ctx context.Context, projectID, anchorTaskI
 		if perr != nil {
 			continue
 		}
-		if !linkNeedsRejudge(prev, c) {
-			continue
+		if linkNeedsRejudge(prev, c) {
+			out = append(out, c)
 		}
-		out = append(out, c)
 	}
 	return out
 }
@@ -166,25 +224,15 @@ func linkNeedsRejudge(prev *db.TaskIntelLink, cand readerLinkCandidate) bool {
 	}
 	seen := make(map[string]bool, len(old))
 	for _, h := range old {
-		seen[strings.ToLower(h.Kind)+"\x00"+strings.ToLower(h.Key)] = true
+		seen[strings.ToLower(strings.TrimSpace(h.Kind))+"\x00"+strings.ToLower(strings.TrimSpace(h.Key))] = true
 	}
 	for _, h := range cand.Hits {
-		if !seen[strings.ToLower(h.Kind)+"\x00"+strings.ToLower(h.Key)] {
+		k := strings.ToLower(strings.TrimSpace(h.Kind)) + "\x00" + strings.ToLower(strings.TrimSpace(h.Key))
+		if !seen[k] {
 			return true // 出现了新证据
 		}
 	}
 	return false
-}
-
-// adoptedSourceIDs 返回本任务 adopt 过的来源任务 id（只取 out 方向）。
-// 用 db.AdoptedRelatedTaskIDs 这一条只读 id 的 SQL，不套 ReaderRefs
-// （那是给规划者的富视图，每条 ref 还要算重合接口与五类计数）。
-func (s *Server) adoptedSourceIDs(ctx context.Context, taskID int64) []int64 {
-	ids, err := s.m.pg.AdoptedRelatedTaskIDs(ctx, taskID)
-	if err != nil {
-		return nil
-	}
-	return ids
 }
 
 // intelKeyRefs 把情报行转成比对键（kind+key 去重，按 kind 价值排序后截断）。
@@ -232,37 +280,42 @@ func intelKeyRefs(rows []db.TaskIntel, limit int) []db.IntelKeyRef {
 	return out
 }
 
-// renderReaderAnchorMessage 渲染给阅读者的触发消息：锚点 + 本轮增量 + 候选。
-// 候选直接给定，模型不需要再调 request_reader_links 现查——少一轮工具往返，
-// 也避免它自己换 surface 把候选查成另一批。
-func renderReaderAnchorMessage(a readerAnchor, revFrom, revTo int64) string {
+// renderReaderAnchorMessage 渲染给阅读者的触发消息：锚点 + 本轮比对输入 + 候选。
+// 候选直接给定，模型不需要再调 request_reader_links 现查。
+func renderReaderAnchorMessage(a readerAnchor, now time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n【本次由图变更触发 · 锚点任务 task#%d（项目 #%d）】", a.TaskID, a.ProjectID)
+	fmt.Fprintf(&b, "\n\n【本次锚点阅读 · 任务 task#%d（项目 #%d）】", a.TaskID, a.ProjectID)
 	if n := strings.TrimSpace(a.TaskName); n != "" {
 		fmt.Fprintf(&b, " %s", clipText(n, 80))
 	}
-	fmt.Fprintf(&b, "\n情报增量 rev %d→%d（本轮与该锚点相关的 %d 行）：", revFrom, revTo, len(a.NewRows))
-	shown := a.NewRows
+	fmt.Fprintf(&b, "\n时间：%s（每 %d 分钟一个窗口）", now.Format("2006-01-02 15:04"), int(readerAnchorInterval.Minutes()))
+	fmt.Fprintf(&b, "\n参与比对的情报 %d 条（本任务全部 + 勾连来源）：", len(a.Surface))
+	shown := a.Surface
 	if len(shown) > readerAnchorMaxRowsRender {
 		shown = shown[:readerAnchorMaxRowsRender]
 	}
-	for _, r := range shown {
-		fmt.Fprintf(&b, "\n- [task#%d %s] %s", r.TaskID, r.Kind, clipText(r.Key, 120))
+	for _, k := range shown {
+		fmt.Fprintf(&b, "\n- %s %s", k.Kind, clipText(k.Key, 120))
 	}
-	if len(a.NewRows) > len(shown) {
-		fmt.Fprintf(&b, "\n- …另有 %d 行（read_task_intel 可查）", len(a.NewRows)-len(shown))
+	if len(a.Surface) > len(shown) {
+		fmt.Fprintf(&b, "\n- …另有 %d 条", len(a.Surface)-len(shown))
 	}
 	if len(a.LinkedIDs) > 0 {
-		fmt.Fprintf(&b, "\n其中来自你已勾连的来源任务：%s（它们本轮也长了新东西）", taskIDList(a.LinkedIDs))
+		fmt.Fprintf(&b, "\n其中勾连来源：%s（它们的情报也进了比对）", taskIDList(a.LinkedIDs))
 	}
-	fmt.Fprintf(&b, "\n\n【SQL 比对候选（已排除 weak 与「判过且证据未变」的对；按命中分排序）】")
+	fmt.Fprintf(&b, "\n\n【SQL 机械分候选（同项目门槛 %d / 跨项目门槛 %d，低于门槛已丢弃）】",
+		readerLinkMinScoreSameProject, readerLinkMinScoreCrossProject)
 	for _, c := range a.Cands {
-		fmt.Fprintf(&b, "\n- task#%d %s（%.2f/%s，命中 %d 条）：%s",
-			c.TaskID, clipText(c.TaskName, 40), c.MatchScore, c.MatchStrength, c.HitCount, renderCandidateHits(c.Hits, 4))
+		scope := "跨项目"
+		if c.ProjectID == a.ProjectID {
+			scope = "同项目"
+		}
+		fmt.Fprintf(&b, "\n- task#%d %s（%s，%s，命中 %d 条）：%s",
+			c.TaskID, clipText(c.TaskName, 40), c.ScoreParts, scope, c.HitCount, renderCandidateHits(c.Hits, 4))
 	}
-	fmt.Fprintf(&b, "\n\n判定方式：直接 judge_related_tasks(task_id=%d, candidate_ids=[上面的候选 id]) 一次判完；"+
-		"只有判官报证据不足时，才用 read_task_graph 单独补读那一张图。不要再调 request_reader_links 现查候选。"+
-		"采纳必须带 task_id=%d（hint 落到这个锚点任务上），判过且证据没变的对不会重复出现在这里。", a.TaskID, a.TaskID)
+	fmt.Fprintf(&b, "\n\n判定方式：对每个候选 judge_related_tasks(task_id=%d, candidate_ids=[...]) 一次判完；"+
+		"判官会读两边完整图并给 0-100 分。门槛：同项目 ≥60 采纳、跨项目 ≥75 采纳。"+
+		"采纳必须带 task_id=%d（hint 落到这个任务上）。不要再调 request_reader_links 现查候选。", a.TaskID, a.TaskID)
 	return b.String()
 }
 

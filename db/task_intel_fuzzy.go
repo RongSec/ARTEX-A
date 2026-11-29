@@ -36,6 +36,9 @@ const (
 var (
 	rePathParamSeg = regexp.MustCompile(`^(\{[^}]*\}|:[A-Za-z_][A-Za-z0-9_]*|\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
 	rePathVersion  = regexp.MustCompile(`^v\d+$`)
+	// 版本前缀不改变「打哪」：/apiv2/user/login 与 /api/user/login 是同一个
+	// 端点的新旧两版。只认已知 API 基名，避免把 user2 之类普通段也并掉。
+	reApiBaseWithVersion = regexp.MustCompile(`^(api|rest|openapi|service|services)(v\d+|\d+)?$`)
 )
 
 // normalizePathForFuzzy 只做「比对用」的归一化：小写、去 query、去 fragment、
@@ -69,6 +72,9 @@ func pathSegments(p string) []string {
 		seg = strings.TrimSpace(seg)
 		if seg == "" || rePathParamSeg.MatchString(seg) || rePathVersion.MatchString(seg) {
 			continue
+		}
+		if reApiBaseWithVersion.MatchString(seg) {
+			seg = "api"
 		}
 		out = append(out, seg)
 	}

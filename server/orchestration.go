@@ -52,7 +52,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	// V10-INTEL：漏洞情报两工具（只读，公开源）。绑定见 seedOrchestrationTools。
 	tools = append(tools, s.intelTools()...)
 	// agent 主动登记：凭据/系统名（取代正则猜）。
-	tools = append(tools, s.toolRecordCredential(), s.toolSetSystemName())
+	tools = append(tools, s.toolRecordCredential(), s.toolSetSystemName(), s.toolCompleteHint())
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)

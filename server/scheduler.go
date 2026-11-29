@@ -7,7 +7,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -24,19 +23,10 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
-	// 项目图变更触发的按【锚点任务】节流：任务运行时 2~3 秒就有一批图事件，
-	// 若不节流会每 5s tick 起一轮阅读者（每轮 3 个候选 × 3 万 token），把任务
-	// 本身的 LLM 配额挤掉。5 分钟内同一锚点最多触发一次；窗口内跳过的证据不
-	// 会丢——候选过滤在 SQL 层按「证据是否变过」判，下一个窗口仍会算出来。
-	graphMu    sync.Mutex
-	lastAnchor map[int64]time.Time
+	// 节流不在内存里：阅读者按任务 10 分钟一个窗口，时间记在
+	// tasks.reader_last_at（见 reader_anchor.go）。放内存的话，重启会把所有
+	// 运行中任务一次性重跑——正是节流要防的事。
 }
-
-// readerAnchorFireInterval 是同一锚点任务两次「图变更阅读」的最小间隔。
-// 任务运行时事件几乎不间断；阅读者每轮要判多个候选（每个约 2~3 万输入
-// token），1 分钟一轮会把 worker 的模型配额吃掉。5 分钟足够捕捉跨任务复用，
-// 又不会让阅读者成为主要成本。
-const readerAnchorFireInterval = 5 * time.Minute
 
 const (
 	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
@@ -45,7 +35,6 @@ const (
 	schedKeyLastToolCall   = "last_toolcall_id"   // watermark: max activity id fired for tool call
 	schedKeyLastTaskCreate = "last_taskcreate_id" // watermark: max task id fired for task create
 	schedKeyLastProjGraph  = "last_projgraph_id"  // artex-hs T11: max project_graph_events id fired for
-	schedKeyLastIntelRev   = "last_intel_rev"     // V14: max task_intel.rev 已参与过 SQL 比对的水位
 )
 
 func newScheduler(s *Server) *Scheduler {
@@ -207,22 +196,12 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
 }
 
-// fireProjectGraph 是阅读者的图变更入口（V14-ANCHOR 重写）。
+// fireProjectGraph 是阅读者的锚点入口（V15-SCOPE）。
 //
-// 旧实现：每项目起一轮，消息里是变更清单，候选由模型自己现查——见
-// reader_anchor.go 顶部注释里列的三条缺陷。
-//
-// 新实现分三步，全部在服务端完成「SQL 比对」这一步：
-//  1. 图事件水位（谁变了）+ 情报 rev 水位（拿什么比对）各自推进；
-//  2. buildReaderAnchors 找出【正在运行】且本轮有新证据、且 SQL 比对后确实
-//     还有「需要判」的候选的锚点任务——有候选才起 run，没候选不空跑；
-//  3. 每个锚点起一轮，触发消息里直接带 task_id 与候选清单（阅读者只判不找）。
-//
-// 这样「勾连任务在别的项目长了新接口」也能触发：情报增量是全局 rev 水位读的，
-// 不按项目分组；锚点侧再用 adopted 关联把来源任务的增量并进来比对。
-//
-// 水位推进：图事件沿用旧口径（无条件推进，防迟开回放）；情报 rev 只在比对
-// 成功后才推进——构建失败时保留原水位，下一 tick 重算，证据不会静默丢失。
+// 图事件只用来推进水位与留审计痕迹，**不再决定谁被读**：阅读者按任务每 10 分钟
+// 一个窗口，拿该任务【当前全部情报】做 SQL 比对（同项目 + 跨项目 + 勾连来源），
+// 有候选才起一轮。这样「任务一直没出 finding、只补了几个接口」也不会漏，
+// 而「任务猛出接口」也不会每 5 秒起一轮——节流靠 tasks.reader_last_at。
 func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -231,7 +210,7 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 		}
 	}
 	lastGraph, _ := strconv.ParseInt(sc.mustState(schedKeyLastProjGraph), 10, 64)
-	events, graphWM, err := sc.pg.NewGraphEventsSince(lastGraph, 0)
+	_, graphWM, err := sc.pg.NewGraphEventsSince(lastGraph, 0)
 	if err != nil {
 		return
 	}
@@ -241,66 +220,29 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 	if len(want) == 0 {
 		return
 	}
-	// 情报 rev 增量是「比对输入」：图变了但情报没变（例如只新增了一个 intent
-	// 节点），比对结果必然与上轮相同，不必起 run。反过来，情报行被 ticker 补
-	// 富了（purpose/params 变详细）rev 也会涨——那正是需要复核的时机。
-	lastRev, _ := strconv.ParseInt(sc.mustState(schedKeyLastIntelRev), 10, 64)
-	if lastRev == 0 {
-		// 首次启用（升级后第一次 tick）：只把水位抬到当前最大值，不回放历史情报。
-		// 否则会把整张情报表当成「本轮新增」喂给每个运行中任务，一次性判出
-		// 一批基于旧证据的 hint——正是用户说的「以前挂过的 Hint 不该再挂」。
-		if _, wm, werr := sc.pg.IntelSinceAll(sc.s.ctx, 0); werr == nil && wm > 0 {
-			_ = sc.pg.SetSchedState(schedKeyLastIntelRev, strconv.FormatInt(wm, 10))
-		}
-		return
-	}
-	rows, intelWM, err := sc.pg.IntelSinceAll(sc.s.ctx, lastRev)
-	if err != nil {
-		return
-	}
-	if len(events) == 0 && len(rows) == 0 {
-		return
-	}
-	anchors, aerr := sc.s.buildReaderAnchors(sc.s.ctx, rows)
+	now := time.Now()
+	anchors, aerr := sc.s.buildReaderAnchors(sc.s.ctx, now)
 	if aerr != nil {
-		return // 水位不动，下个 tick 重算
-	}
-	if intelWM > lastRev {
-		_ = sc.pg.SetSchedState(schedKeyLastIntelRev, strconv.FormatInt(intelWM, 10))
+		return
 	}
 	if len(anchors) == 0 {
 		return
 	}
 	for _, a := range anchors {
-		// 按锚点节流：同一任务 5 分钟内只读一轮，避免「任务猛出接口」时把
-		// worker 的模型配额挤掉。窗口内跳过的证据不丢——候选过滤按证据是否
-		// 变过判，下个窗口仍会算出来。
-		sc.graphMu.Lock()
-		if sc.lastAnchor == nil {
-			sc.lastAnchor = map[int64]time.Time{}
-		}
-		now := time.Now()
-		prev, seen := sc.lastAnchor[a.TaskID]
-		if seen && now.Sub(prev) < readerAnchorFireInterval {
-			sc.graphMu.Unlock()
-			continue
-		}
-		sc.lastAnchor[a.TaskID] = now
-		sc.graphMu.Unlock()
-
-		msg := trReaderAnchorPrefix + renderReaderAnchorMessage(a, lastRev, intelWM)
+		msg := trReaderAnchorPrefix + renderReaderAnchorMessage(a, now)
 		for _, tr := range want {
 			// mergeable=false：一次触发已按锚点聚合；taskID=锚点（hint 落点）。
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("图变更 · 锚点 task#%d", a.TaskID),
+			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("锚点阅读 · task#%d", a.TaskID),
 				msg, a.TaskID, false, "", "")
 		}
+		// 起了 run 才推进节流时间：构建/触发失败时下一 tick 会重算，不会静默跳过。
+		_ = sc.pg.MarkTaskReaderRun(sc.s.ctx, a.TaskID)
 	}
 }
 
-// trReaderAnchorPrefix 是图变更触发的消息前缀。阅读者靠【scope=project】判别
-// 作用域（另一条是定时触发的【scope=cross】），改成锚点模型后前缀不变，
-// 以免存量提示词与判别逻辑同时失效。
-const trReaderAnchorPrefix = "【scope=project】"
+// trReaderAnchorPrefix 是锚点阅读的消息前缀。V15 起没有「按前缀判别作用域」
+// 这一说了：同项目与跨项目在同一条流程里，用候选自带的 scope/门槛区分。
+const trReaderAnchorPrefix = "【锚点阅读】"
 
 // fireGoals fires on_goal_met triggers for met goals not yet in the fired set.
 func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {

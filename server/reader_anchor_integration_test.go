@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -40,12 +41,15 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	// 两边都有同一个接口 → SQL 精确命中（endpoint 分 1.0 = medium）。
+	// 两边都挂 5 条相同接口 → 机械分 5×12=60，刚过同项目门槛 55。
+	// （V15-SCORE 之后单条接口只有 12 分，不再像旧口径那样一条就进候选。）
+	rows := make([]db.TaskIntel, 0, 5)
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("GET /api/user/list/v%d", i)
+		rows = append(rows, db.TaskIntel{Kind: db.IntelKindEndpoint, Key: key, Value: key, Source: "finding"})
+	}
 	for _, taskID := range []int64{runningID, sourceID} {
-		if _, err := m.pg.UpsertTaskIntel(ctx, proj.ID, taskID, []db.TaskIntel{{
-			Kind: db.IntelKindEndpoint, Key: "GET /api/user/list",
-			Value: "GET /api/user/list", Source: "finding",
-		}}); err != nil {
+		if _, err := m.pg.UpsertTaskIntel(ctx, proj.ID, taskID, rows); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,8 +73,8 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 	if len(a.Cands) != 1 || a.Cands[0].TaskID != sourceID {
 		t.Fatalf("候选应只有 task#%d，得到 %+v", sourceID, a.Cands)
 	}
-	if a.Cands[0].MatchScore < 1.0 {
-		t.Fatalf("精确接口命中的分应 ≥1.0，得到 %.2f", a.Cands[0].MatchScore)
+	if a.Cands[0].MatchScore < float64(readerLinkMinScoreSameProject) {
+		t.Fatalf("5 条相同接口应过同项目门槛 %d，得到 %.2f", readerLinkMinScoreSameProject, a.Cands[0].MatchScore)
 	}
 
 	// 同一组证据再跑一次：已 adopted 且命中键没变 → 不再进候选（hint 不重复挂）。

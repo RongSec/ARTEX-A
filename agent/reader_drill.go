@@ -107,6 +107,7 @@ func (t *ToolSet) recordReaderDrill(ctx context.Context, relatedID int64, ids []
 
 func (t *ToolSet) askReader() actool.CoreTool {
 	desc := "向阅读者下钻被采纳任务的细节，拿回【接口测试方法论】（不含 host/IP/凭据）。\n" +
+		"权限：本任务 id 由系统自动绑定（你在哪个任务里调用就是哪个任务，不用填），related_task_id 必须是【本任务已采纳】的参考任务；未采纳的会被直接拒绝。\n" +
 		"什么时候用：graph_overview.reader_refs 里某个参考任务的接口/漏洞看着和当前目标同构，需要知道它当时怎么测的、验什么、判据是什么。\n" +
 		"不给 node_ids 时按 query 在对方 finding/fact/intent 摘要与执行步骤里检索；给 node_ids 就按 id 取（id 来自 reader_refs.drillable/intents，或本次返回的检索结果）。\n" +
 		"返回的 methodology 是阅读者读完证据后的总结；evidence 只是脱敏后的证据索引。方法论要套到当前任务的授权目标上验证，别照抄对方的目标。"

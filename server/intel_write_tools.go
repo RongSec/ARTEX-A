@@ -168,4 +168,6 @@ func (s *Server) seedIntelWriteTools() {
 	}
 	seed(s.toolRecordCredential(), []string{"worker", "mainagent", "pentest", "auto"})
 	seed(s.toolSetSystemName(), []string{"worker", "planner", "mainagent", "pentest", "auto"})
+	// 消费阅读者 hint：规划者读完就标掉，别让它每轮重复进上下文。
+	seed(s.toolCompleteHint(), []string{"planner", "worker", "mainagent"})
 }

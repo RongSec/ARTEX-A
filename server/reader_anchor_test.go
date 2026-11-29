@@ -87,7 +87,7 @@ func TestRenderReaderAnchorMessage(t *testing.T) {
 		},
 		LinkedIDs: []int64{9},
 		Cands: []readerLinkCandidate{{
-			TaskID: 9, TaskName: "旧任务", MatchScore: 2.4, MatchStrength: "strong",
+			TaskID: 9, TaskName: "旧任务", MatchScore: 63, MatchStrength: "medium",
 			HitCount: 2,
 			Hits: []readerLinkHit{
 				{Kind: "endpoint", Key: "GET /api/user/list", Score: 1.0},
