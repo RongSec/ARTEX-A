@@ -300,12 +300,12 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 		"备用入口：把一段攻击面描述（URL/裸路径/host:port/组件版本，可混合自由文本）交给情报表，找出命中同一接口/凭据/组件的其它任务。"+
 			"返回候选任务的 task_id、名称、命中明细与该任务的 finding/意图数量；这只是候选，须由你（阅读者）读完两边上下文判断相关性，相关的用 adopt_related_task 暴露给发起方规划者、无关的用 dismiss_related_task 舍弃。"+
 			"scope=project 是【跨任务阅读者】视角，只看同项目，需本项目 observer_enabled=true；"+
-			"scope=cross 是【跨项目阅读者】视角，只看其它项目，需目标项目 reader_enabled=true。",
+			"scope=cross 是【跨项目阅读者】视角，只看其它项目，需目标任务开启阅读者可视性(reader_visible=true)。",
 		objSchema(map[string]any{
 			"surface":         strParam("攻击面描述（可含 URL、/api/... 路径、host:port、产品/版本，或一段自然语言）"),
 			"project_id":      map[string]any{"type": "integer", "description": "检索锚定项目 id（scope=project 时即该项目；scope=cross 时排除该项目、查其它项目）"},
 			"exclude_task_id": map[string]any{"type": "integer", "description": "可选：排除的发起方任务 id（通常是本轮图变更的 task_id）"},
-			"scope":           map[string]any{"type": "string", "enum": []any{"project", "cross"}, "description": "检索范围：project=同项目(默认) / cross=已开启 reader_enabled 的其它项目"},
+			"scope":           map[string]any{"type": "string", "enum": []any{"project", "cross"}, "description": "检索范围：project=同项目(默认) / cross=其它项目中已开阅读者可视性(reader_visible)的任务"},
 			"limit":           map[string]any{"type": "integer", "description": "候选任务数上限（默认 5，最大 20）"},
 		}, "surface", "project_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -334,7 +334,7 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 			}
 			// V7-SCOPE：两个视角各自一把开关（V6-DUAL 语义），拉取侧同样要过闸。
 			//   scope=project（跨任务/项目内）→ 锚定项目 observer_enabled
-			//   scope=cross （跨项目）        → 目标项目 reader_enabled（在 SQL 内过滤）
+			//   scope=cross （跨项目）        → 目标任务 reader_visible（在 SQL 内过滤）
 			if scope == "project" {
 				if proj, perr := s.m.pg.GetProject(pid); perr == nil && proj != nil && !proj.ObserverEnabled {
 					return jsonResult(map[string]any{
@@ -1254,15 +1254,16 @@ type intelSummaryGroup struct {
 }
 
 // toolReadTaskIntel 按 since_rev 水位增量读情报表，按 kind 分组返回摘要。
-// project_id 缺省=全部开启 reader_enabled 的 active 项目（阅读者的常规视野）。
+// project_id 缺省=全部开启 reader_visible 的 active 项目（阅读者的常规视野）。
 func (s *Server) toolReadTaskIntel() actool.CoreTool {
 	return roTool("read_task_intel",
 		"按变更序列增量读任务情报表（每个任务终态生成的接口/凭据/组件/资产/漏洞表），用于判断「哪些任务可以互相比对」。"+
 			"since_rev 传上一轮返回的 next_since_rev（首轮 0）；它是全局变更序列，接口细节变丰富也会重新下发（不是只增不改的 id）。"+
-			"project_id 缺省=全部已开启 reader_enabled 的项目（跨项目视野）。"+
-			"显式指定 project_id 时，该项目需 observer_enabled 或 reader_enabled 至少一项开启，否则进 skipped。返回按 kind 分组的条目与任务归属，以及 next_since_rev（下次传回）。",
+			"project_id 缺省=全部已开启阅读者可视性(reader_visible)的项目（跨项目视野）。"+
+			"只返回【阅读者可视】的任务：任务级 reader_visible=false 的情报不会出现在结果里。"+
+			"显式指定 project_id 时，该项目需 observer_enabled / reader_enabled / reader_visible 至少一项开启，否则进 skipped。返回按 kind 分组的条目与任务归属，以及 next_since_rev（下次传回）。",
 		objSchema(map[string]any{
-			"project_id": map[string]any{"type": "integer", "description": "可选：只读某个项目；缺省=全部开启 reader_enabled 的项目"},
+			"project_id": map[string]any{"type": "integer", "description": "可选：只读某个项目；缺省=全部开启阅读者可视性的项目"},
 			"since_rev":  map[string]any{"type": "integer", "description": "可选：上次读到的最大 rev（首轮 0）"},
 			// 兼容旧参数：V10 提示词里写的是 since_id，传进来按 rev 处理并回显提示。
 			"since_id": map[string]any{"type": "integer", "description": "已废弃：等同 since_rev（保留兼容）"},
@@ -1286,12 +1287,12 @@ func (s *Server) toolReadTaskIntel() actool.CoreTool {
 			skipped := []map[string]any{}
 			if pid > 0 {
 				// V7-SCOPE：显式指定项目也要过视角开关——任一视角开着就可读：
-				// 跨任务看 observer_enabled，跨项目看 reader_enabled。
+				// 跨任务看 observer_enabled，跨项目看 reader_enabled，被读看 reader_visible。
 				if proj, perr := s.m.pg.GetProject(pid); perr != nil || proj == nil ||
-					(!proj.ObserverEnabled && !proj.ReaderEnabled) {
+					(!proj.ObserverEnabled && !proj.ReaderEnabled && !proj.ReaderVisible) {
 					skipped = append(skipped, map[string]any{
 						"project_id": pid,
-						"reason":     "该项目未开启任何阅读视角（observer_enabled=false 且 reader_enabled=false）",
+						"reason":     "该项目未开启任何阅读视角（observer_enabled / reader_enabled / reader_visible 全为 false）",
 					})
 				} else {
 					pids = []int64{pid}
@@ -1307,7 +1308,7 @@ func (s *Server) toolReadTaskIntel() actool.CoreTool {
 			total := 0
 			next := since
 			for _, p := range pids {
-				rows, watermark, err := s.m.pg.IntelSince(ctx, p, since)
+				rows, watermark, err := s.m.pg.IntelSinceVisible(ctx, p, since)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}

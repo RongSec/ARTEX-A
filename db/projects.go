@@ -27,7 +27,10 @@ type Project struct {
 	//   AutoReportTasks = 子任务都出报告（每个任务终态各一份）
 	AutoReport      bool      `json:"auto_report"`
 	AutoReportTasks bool      `json:"auto_report_tasks"`
-	ReaderEnabled   bool      `json:"reader_enabled"` // 跨项目阅读开关（scope='cross' 聚合/来源校验/注入；默认关）
+	ReaderEnabled   bool      `json:"reader_enabled"` // 跨项目阅读开关：本项目**使用**跨项目阅读（去读别人）；默认关
+	// ReaderVisible 是【可视性】开关：本项目的任务是否允许被别的项目的阅读者读到。
+	// 与 ReaderEnabled 正交——「我去读别人」和「别人能读我」是两件事。
+	ReaderVisible bool `json:"reader_visible"`
 	// TaskTemplateID 是项目默认任务模板（task_templates.id）；nil=未预设。
 	// 批量下发时作为默认带出，用户仍可在下发弹窗里改。
 	TaskTemplateID *int64 `json:"task_template_id"`
@@ -67,12 +70,12 @@ func normalizeProjectConcurrency(n int) int {
 	return n
 }
 
-const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, task_template_id, targets, credentials, created_at, updated_at`
+const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, created_at, updated_at`
 
 func scanProject(sc interface{ Scan(...any) error }) (*Project, error) {
 	var p Project
 	var credJSON []byte
-	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.TaskTemplateID, &p.Targets, &credJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.TaskTemplateID, &p.Targets, &credJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if len(credJSON) > 0 {
@@ -94,6 +97,7 @@ type CreateProjectInput struct {
 	AutoReport       bool   // 只出一个项目汇总报告
 	AutoReportTasks  bool   // 子任务都出报告（可与 AutoReport 同真=叠加）
 	ReaderEnabled    bool
+	ReaderVisible    bool   // 任务默认对其它项目的阅读者可见
 	TaskTemplateID   *int64 // 项目默认任务模板；nil=未预设
 	Targets          string // 项目默认测试资产文本
 	Credentials      []map[string]any
@@ -125,10 +129,10 @@ func (d *DB) CreateProject(in CreateProjectInput) (*Project, error) {
 		return nil, err
 	}
 	return scanProject(d.QueryRow(`
-INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, task_template_id, targets, credentials)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
 RETURNING `+projectCols, name, strings.TrimSpace(in.Description), strings.TrimSpace(in.Owner),
-		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, taskTmpl,
+		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, in.ReaderVisible, taskTmpl,
 		strings.TrimSpace(in.Targets), string(credJSON)))
 }
 
@@ -249,6 +253,9 @@ type UpdateProjectPatch struct {
 	AutoReport          *bool
 	AutoReportTasks     *bool
 	ReaderEnabled       *bool
+	// ReaderVisible 改动会【级联】写一遍本项目所有任务的 tasks.reader_visible
+	// （用户口径：改项目连带改下面所有任务，单任务仍可再覆盖）。
+	ReaderVisible *bool
 	// TaskTemplateIDSet/TaskTemplateID 与 ReportTemplateID 同款：nil 无法区分
 	// 「键缺席」与「显式清除」，由 server 判键后置 Set。
 	TaskTemplateID    *int64
@@ -287,6 +294,7 @@ func (d *DB) UpdateProject(id int64, patch UpdateProjectPatch) (*Project, error)
 	auto_report   = CASE WHEN $16::boolean THEN $17 ELSE auto_report END,
 	auto_report_tasks = CASE WHEN $18::boolean THEN $19 ELSE auto_report_tasks END,
 	reader_enabled = CASE WHEN $20::boolean THEN $21 ELSE reader_enabled END,
+	reader_visible = CASE WHEN $28::boolean THEN $29 ELSE reader_visible END,
 	task_template_id = CASE WHEN $22::boolean THEN $23::bigint ELSE task_template_id END,
 	targets       = CASE WHEN $24::boolean THEN $25 ELSE targets END,
 	credentials   = CASE WHEN $26::boolean THEN $27::jsonb ELSE credentials END
@@ -303,11 +311,18 @@ RETURNING `+projectCols,
 		patch.AutoReport != nil, derefBool(patch.AutoReport),
 		patch.AutoReportTasks != nil, derefBool(patch.AutoReportTasks),
 		patch.ReaderEnabled != nil, derefBool(patch.ReaderEnabled),
+		patch.ReaderVisible != nil, derefBool(patch.ReaderVisible),
 		patch.TaskTemplateIDSet, taskTmplAny(patch),
 		patch.Targets != nil, derefStr(patch.Targets),
 		patch.Credentials != nil, credentialsJSON(patch.Credentials)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrProjectNotFound
+	}
+	if err == nil && patch.ReaderVisible != nil {
+		// 级联：项目开关一改，本项目所有任务的可见性跟着改（用户口径）。
+		// 任务级仍可单独覆盖；下次再改项目又会被覆盖回来——这是「项目是默认值」
+		// 的语义，不是「继承」，避免两个值打架时没人知道生效的是哪个。
+		_, _ = d.Exec(`UPDATE tasks SET reader_visible=$2 WHERE project_id=$1`, id, *patch.ReaderVisible)
 	}
 	return p, err
 }

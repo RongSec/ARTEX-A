@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, EyeIcon, EyeOffIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -219,6 +219,7 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [togglingVisible, setTogglingVisible] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -290,6 +291,23 @@ function TaskDetailInner() {
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
+    }
+  }
+
+  // 阅读者可视性：单独控制「别的项目的阅读者能不能读到我」，与项目开关级联、
+  // 任务可覆盖。关掉后跨项目候选里就再也找不到本任务。
+  async function toggleReaderVisible() {
+    if (!task || togglingVisible) return;
+    const next = !(task.reader_visible ?? false);
+    setTogglingVisible(true);
+    try {
+      const updated = await api.updateTask(task.id, { reader_visible: next });
+      setTask(updated);
+      toast.success(next ? "已允许其它项目的阅读者读取本任务" : "已禁止其它项目的阅读者读取本任务");
+    } catch (e) {
+      toast.error("切换失败：" + (e as Error).message);
+    } finally {
+      setTogglingVisible(false);
     }
   }
 
@@ -382,6 +400,24 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant={task.reader_visible ? "outline" : "ghost"}
+                aria-label={task.reader_visible ? "阅读者可见：其它项目可读取本任务" : "阅读者不可见：其它项目读不到本任务"}
+                onClick={() => void toggleReaderVisible()}
+                disabled={togglingVisible}
+              >
+                {task.reader_visible ? <EyeIcon /> : <EyeOffIcon />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {task.reader_visible
+                ? "阅读者可见：其它项目的阅读者可以把本任务当参考（命中后给本任务挂 hint）"
+                : "阅读者不可见：其它项目的阅读者看不到本任务；本项目内跨任务阅读不受影响"}
+            </TooltipContent>
+          </Tooltip>
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (

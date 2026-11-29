@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.45] - 2026-11-29
+
+### 变更
+
+- **阅读者可视性独立成开关（V16-VIS）**：项目与任务各加一列 `reader_visible`，
+  管「别人能不能读我」，与既有两把出向开关（项目 `observer_enabled` 跨任务、
+  项目 `reader_enabled` 跨项目）互相独立。改项目会级联写本项目下所有任务，
+  单个任务可在任务详情页用眼睛图标单独覆盖；项目可视后**新建的任务自动继承**
+  项目值（`INSERT ... COALESCE(项目当前值)`），不会因为 schema 默认值掉队。
+- **跨项目候选改按任务可视性过滤**：`scope=cross` 的 SQL 从
+  `projects.reader_enabled` 换成 `tasks.reader_visible`——「我要不要读别人」和
+  「别人能不能读我」是两件事，以前用同一个开关，关掉出向就顺带把自己也藏了。
+  同样口径收敛到 `read_task_intel`（新增 `db.IntelSinceVisible`）与
+  `read_cross_project_assets`（`readerVisibleProjects`）。
+- **README 重写阅读者章节**：锚点模型、10 分钟窗口、三把开关的出向/入向、
+  机械打分表（含 base 拆分与封顶）、55/70 与 60/75 两道闸、hint 正文形态、
+  `complete_hint` 消费、`ask_reader` 权限模型、排障六问。
+
+### 修复
+
+- **任务详情切可视性要等重载**：`taskDTO` 读的是内存 lifecycle 快照，之前只写库，
+  点完图标界面不动。改走 `manager.SetTaskReaderVisible` 同时刷内存。
+- **同 base 命中被相似度阈值挡掉**（前一轮）：`MatchTaskIntelFuzzy` 里同 base 的
+  行不再要求 Jaccard ≥0.6，并在 SQL 前缀集里带上 base。
+
 ## [v0.3.16-hs.11] - 2026-11-26
 
 ### 修复

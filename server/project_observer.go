@@ -136,14 +136,19 @@ func (s *Server) toolPushTaskHint() actool.CoreTool {
 // 它查的是 assets/findings，跟洞察表无关，是跨项目串联真正的硬信号
 // （SQL join 出来的重叠，不该让模型从散文里猜）。
 //
-// project_ids 可选：空=全部【已开 reader_enabled 的 active 项目】。未开启的
+// project_ids 可选：空=全部【已开 reader_visible 的 active 项目】。未开启的
 // 不进视野，显式传入的同样过滤，被剔除的在返回体里如实标注 skipped_projects
 // （agent 需要知道哪些项目不在视野内，免得对着空结果反复重试）。
+//
+// V16-VIS：闸门从 reader_enabled 换成 reader_visible。两者语义不同：
+//   reader_enabled = 「我去读别人」（出向，项目自己决定要不要用跨项目视角）
+//   reader_visible = 「别人能读我」（入向，项目自己决定自己的情报是否外溢）
+// 跨项目聚合读的是别人的资产，守的必须是对方的入向开关。
 func (s *Server) toolReadCrossProjectAssets() actool.CoreTool {
 	return roTool("read_cross_project_assets",
 		"读跨项目串联输入：cross_project_assets＝同一资产出现在 ≥2 个项目里的聚合行"+
 			"(资产标签/类型/涉及项目[id+名称]/发现数/最近出现，按项目数降序，最多 20 行)。"+
-			"仅覆盖【开启跨项目阅读者开关(reader_enabled)】的 active 项目；project_ids 空=读全部已开启项目。"+
+			"仅覆盖【开启阅读者可视性(reader_visible)】的 active 项目；project_ids 空=读全部已开启项目。"+
 			"返回空即无跨项目信号，直接空转结束。",
 		objSchema(map[string]any{
 			"project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：限定项目 id；空=全部已开启项目"},
@@ -170,17 +175,18 @@ func (s *Server) toolReadCrossProjectAssets() actool.CoreTool {
 				"cross_project_assets": cross,
 			}
 			if len(skipped) > 0 {
-				// 被 reader_enabled 闸剔除的项目如实回报（照 warn 不拒纪律）。
+				// 被 reader_visible 闸剔除的项目如实回报（照 warn 不拒纪律）。
 				out["skipped_projects"] = skipped
-				out["note"] = "这些项目未开启 reader_enabled 或不是 active 项目，不在跨项目阅读视野内"
+				out["note"] = "这些项目未开启阅读者可视性(reader_visible)或不是 active 项目，不在跨项目阅读视野内"
 			}
 			return jsonResult(out)
 		})
 }
 
-// readerVisibleProjects 计算 reader 可见项目集：projectIDs 空=全部 active 且
-// reader_enabled=true 的项目；非空=逐个过滤（不存在/非 active/未开启的进
-// skipped）。返回的 skipped 是字符串描述数组，供工具返回体如实标注。
+// readerVisibleProjects 计算 reader 可见项目集（入向：谁的情报可以被读）：
+// projectIDs 空=全部 active 且 reader_visible=true 的项目；非空=逐个过滤
+// （不存在/非 active/不可见的进 skipped）。返回的 skipped 是字符串描述数组，
+// 供工具返回体如实标注。
 func (s *Server) readerVisibleProjects(projectIDs []int64) (visible []int64, skipped []string, err error) {
 	pg := s.m.pg
 	if len(projectIDs) == 0 {
@@ -189,7 +195,7 @@ func (s *Server) readerVisibleProjects(projectIDs []int64) (visible []int64, ski
 			return nil, nil, err
 		}
 		for _, p := range ps {
-			if p.ReaderEnabled {
+			if p.ReaderVisible {
 				visible = append(visible, p.ID)
 			}
 		}
@@ -212,8 +218,8 @@ func (s *Server) readerVisibleProjects(projectIDs []int64) (visible []int64, ski
 		switch {
 		case p.Status != "active":
 			skipped = append(skipped, fmt.Sprintf("%d(非 active)", pid))
-		case !p.ReaderEnabled:
-			skipped = append(skipped, fmt.Sprintf("%d(未开 reader_enabled)", pid))
+		case !p.ReaderVisible:
+			skipped = append(skipped, fmt.Sprintf("%d(未开 reader_visible)", pid))
 		default:
 			visible = append(visible, pid)
 		}
@@ -395,7 +401,7 @@ const readerUnifiedPromptV10 = "你同时承担两个只读视角：项目内【
 	"  5) 高置信度（满足上面任一条且证据能在两边图里指出来）→ adopt_related_task(task_id=发起方, related_task_id=候选, strength, reason)。reason 必须写「在两边读到了什么」——点名重合的接口/组件/利用链，不能只写「键相同」；\n" +
 	"  6) 中等置信度（只有一条弱信号）→ 不采纳，可写 dismiss_related_task 说明还缺什么证据；无关 → dismiss；\n" +
 	"  7) 采纳后：规划者只会看到脱敏后的 reader_refs（任务概述、接口 method+path、计数、可下钻 id）。它需要细节时会用 ask_reader 找你下钻，你只回【测试方法论】——不要把整图、host、凭据写进 reason 或洞察。\n" +
-	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启 reader_enabled 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的判定控制。\n" +
+	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启阅读者可视性 reader_visible 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的判定控制。\n" +
 	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint；你判完才轮到它。\n" +
 	"· 【scope=cross】（定时触发）：做跨项目串联（你是跨项目阅读者）——\n" +
 	"  1) read_all_project_insights 拿本轮输入，【先看 cross_project_assets】——它已 join 好「同一资产/组件出现在 ≥2 个项目」；为空即无跨项目信号，直接空转结束；\n" +
@@ -420,7 +426,7 @@ const readerUnifiedPromptV11 = "你同时承担两个只读视角：项目内【
 	"  5) relevance_score ≥40 才 adopt_related_task(task_id=发起方, related_task_id=候选, relevance_score, reason, chains)；低于 40 一律 dismiss_related_task。reason 必须写「在两边读到了什么」——点名重合的接口/组件/利用链，不能只写「键相同」；40-59 时还要写清「哪部分可迁移、哪部分不行」；\n" +
 	"  6) chains 必填（1-6 条）：每条给 entry（接口 method+path，不含 host）、steps（2-4 条中间结论）、outcome（终点/影响）、verified（对方是否已验证）、node_ids（出处节点）。规划者看不到原始边，只看到你写的链摘要——他靠它判断值不值得迁移；\n" +
 	"  7) 采纳后：规划者只会看到脱敏后的 reader_refs（任务概述、接口 method+path、链摘要、计数、可下钻 id）。它需要细节时会用 ask_reader 找你下钻，你只回【测试细节/方法】——不要把整图、host、凭据写进 reason、chains 或洞察。\n" +
-	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启 reader_enabled 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
+	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启阅读者可视性 reader_visible 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
 	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint；你判完才轮到它。\n" +
 	"· 【scope=cross】（定时触发）：做跨项目串联（你是跨项目阅读者）——\n" +
 	"  1) read_all_project_insights 拿本轮输入，【先看 cross_project_assets】——它已 join 好「同一资产/组件出现在 ≥2 个项目」；为空即无跨项目信号，直接空转结束；\n" +
@@ -443,7 +449,7 @@ const readerUnifiedPromptV12 = "你同时承担两个只读视角：项目内【
 	"  5) relevance_score ≥40 才 adopt_related_task(task_id=发起方, related_task_id=候选, relevance_score, reason, chains)；低于 40 一律 dismiss_related_task。reason 必须写「在两边读到了什么」——点名重合的接口/组件/利用链，不能只写「键相同」；40-59 时还要写清「哪部分可迁移、哪部分不行」；\n" +
 	"  6) chains 用判官返回的原样带上（最多 6 条）；判官没给链但你确认可迁移时，再按 entry（method+path，不含 host）/steps/outcome/verified/node_ids 补写。规划者看不到原始边，只看到链摘要；\n" +
 	"  7) 采纳后：规划者只会看到脱敏后的 reader_refs（任务概述、接口 method+path、链摘要、计数、可下钻 id）。它需要细节时会用 ask_reader 找你下钻，你只回【测试细节/方法】——不要把整图、host、凭据写进 reason、chains 或洞察。\n" +
-	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启 reader_enabled 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
+	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启阅读者可视性 reader_visible 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
 	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint；你判完才轮到它。\n" +
 	"· 【scope=cross】（定时触发）：做跨项目串联（你是跨项目阅读者）——\n" +
 	"  1) read_all_project_insights 拿本轮输入，【先看 cross_project_assets】——它已 join 好「同一资产/组件出现在 ≥2 个项目」；为空即无跨项目信号，直接空转结束；\n" +
@@ -467,7 +473,7 @@ const readerUnifiedPromptV13 = "你同时承担两个只读视角：项目内【
 	"  5) relevance_score ≥40 才 adopt_related_task(task_id=发起方, related_task_id=候选, relevance_score, reason, chains)；低于 40 一律 dismiss_related_task。reason 必须写「在两边读到了什么」——点名重合的接口/组件/利用链，不能只写「键相同」；40-59 时还要写清「哪部分可迁移、哪部分不行」；\n" +
 	"  6) chains 用判官返回的原样带上（最多 6 条）；判官没给链但你确认可迁移时，再按 entry（method+path，不含 host）/steps/outcome/verified/node_ids 补写。规划者看不到原始边，只看到链摘要；\n" +
 	"  7) 采纳后：规划者只会看到脱敏后的 reader_refs（任务概述、接口 method+path、链摘要、计数、可下钻 id）。它需要细节时会用 ask_reader 找你下钻，你只回【测试细节/方法】——不要把整图、host、凭据写进 reason、chains 或 hint。\n" +
-	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启 reader_enabled 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
+	"  ★跨项目候选同样可以采纳：request_reader_links(scope=cross) 返回的候选（仅覆盖开启阅读者可视性 reader_visible 的项目）与项目内候选同等对待，采纳不按项目设限；是否外溢由你的评分控制。\n" +
 	"  ★不要把未判定的候选丢给规划者：它不读旧任务、不做下钻，只采信你 adopt 后写入的 hint；你判完才轮到它。\n" +
 	"· 【scope=cross】（定时触发）：做跨项目串联（你是跨项目阅读者）——\n" +
 	"  1) read_cross_project_assets 拿本轮输入，看 cross_project_assets——它已 join 好「同一资产/组件出现在 ≥2 个项目」；为空即无跨项目信号，直接空转结束；\n" +
@@ -694,6 +700,12 @@ func (s *Server) unifyReaderAgent() {
 // 一次性标记。绑定本身每次启动都覆盖（幂等），此 flag 只控制 schema/描述刷新。
 const taskIntelLinkToolsV9Flag = "task_intel_link_tools_v9"
 
+// taskIntelLinkToolsV16Flag 是「勾连工具描述已按 reader_visible 口径刷新」的
+// 一次性标记。V9 的刷新只做一次，存量库不会再刷；V16 把描述里的闸门从
+// reader_enabled 改成 reader_visible（入向开关），要让页面上看到的参数说明
+// 与实际行为一致，必须再刷一次。
+const taskIntelLinkToolsV16Flag = "task_intel_link_tools_v16_vis"
+
 // seedProjectTools 把项目工具 SeedTool 入库（首插生效），并跑阅读者的
 // seed/收敛/升级。由 seedOrchestrationTools 末尾调用——agent 绑定要求工具行
 // 先存在（reporter 同款顺序依赖）。绑定不给 auto/planner：跨任务读图+写 hint
@@ -738,6 +750,9 @@ func (s *Server) seedProjectTools() {
 		if v, _, _ := s.m.pg.GetSetting(taskIntelLinkToolsV9Flag); v != "true" {
 			refresh = true
 		}
+		if v, _, _ := s.m.pg.GetSetting(taskIntelLinkToolsV16Flag); v != "true" {
+			refresh = true
+		}
 		for _, t := range s.taskIntelReaderTools() {
 			schema, serr := json.Marshal(t.InputSchema())
 			if serr != nil {
@@ -759,6 +774,9 @@ func (s *Server) seedProjectTools() {
 		if refresh {
 			if err := s.m.pg.SetSetting(taskIntelLinkToolsV9Flag, "true"); err != nil {
 				log.Printf("[project-tools] 写入 %s 标记失败: %v", taskIntelLinkToolsV9Flag, err)
+			}
+			if err := s.m.pg.SetSetting(taskIntelLinkToolsV16Flag, "true"); err != nil {
+				log.Printf("[project-tools] 写入 %s 标记失败: %v", taskIntelLinkToolsV16Flag, err)
 			}
 		}
 	}

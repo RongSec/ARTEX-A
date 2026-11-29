@@ -169,6 +169,7 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		AutoReport       bool   `json:"auto_report"`
 		AutoReportTasks  bool   `json:"auto_report_tasks"`
 		ReaderEnabled    bool   `json:"reader_enabled"`
+		ReaderVisible    bool   `json:"reader_visible"`
 		// TaskTemplateID 项目默认任务模板；0/null=不预设。校验存在性后落库。
 		TaskTemplateID *int64 `json:"task_template_id"`
 		// Targets/Credentials 项目默认测试资产（原始文本）与凭据行；批量下发
@@ -217,6 +218,7 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		AutoReport:       req.AutoReport,
 		AutoReportTasks:  req.AutoReportTasks,
 		ReaderEnabled:    req.ReaderEnabled,
+		ReaderVisible:    req.ReaderVisible,
 		TaskTemplateID:   req.TaskTemplateID,
 		Targets:          req.Targets,
 		Credentials:      req.Credentials,
@@ -528,6 +530,15 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.ReaderEnabled = &b
+	}
+	// 阅读者可视性：改项目会级联写本项目所有任务（db 层做），单任务仍可覆盖。
+	if v, has := raw["reader_visible"]; has {
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			writeErr(w, 400, "reader_visible 须为布尔")
+			return
+		}
+		patch.ReaderVisible = &b
 	}
 	// 项目默认任务模板：null/0=清除，>0=绑定（校验存在性，与创建同款）。
 	if v, has := raw["task_template_id"]; has {

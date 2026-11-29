@@ -78,8 +78,11 @@ func (d *DB) MatchTaskIntel(ctx context.Context, projectID int64, keys []IntelKe
 	args := []any{kinds, matchKeys, excludeTaskID, projectID}
 	var scope string
 	if cross {
-		scope = `ti.project_id <> $4 AND ti.project_id IN (
-SELECT id FROM projects WHERE reader_enabled = TRUE AND status = 'active')`
+		// 跨项目只看【任务级可视性】（V16-VIS）：项目开关只管「我要不要去读别人」，
+		// 「别人能不能读我」由 reader_visible 单独控制；改项目会级联写任务列。
+		// 这里只连 active 项目，避免读到归档项目。
+		scope = `ti.project_id <> $4 AND t.reader_visible = TRUE AND ti.project_id IN (
+SELECT id FROM projects WHERE status = 'active')`
 	} else {
 		scope = "ti.project_id = $4"
 	}

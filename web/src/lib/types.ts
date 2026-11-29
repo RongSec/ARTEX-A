@@ -14,6 +14,8 @@ export interface Task {
   description: string;
   goal: string;
   status: TaskStatus;
+  // 阅读者可视性：本任务是否允许被别的项目的阅读者读到（项目开关级联，任务可单独覆盖）
+  reader_visible?: boolean;
   created_at: string;
   created_unix?: number; // created_at as unix seconds (run-duration calc)
   completed_at?: string; // RFC3339 finish time (done/failed); "" if unfinished
@@ -1740,6 +1742,8 @@ export interface Project {
   auto_report: boolean; // 只出一个项目汇总报告（全部任务收官后）
   auto_report_tasks: boolean; // 子任务都出报告（与 auto_report 可同勾=叠加）
   reader_enabled: boolean; // V6-DUAL 跨项目阅读开关：跨项目聚合/来源校验/注入。与 observer_enabled 互相独立
+  // 阅读者可视性：本项目的任务是否允许被别的项目读到（改它会级联改任务）
+  reader_visible: boolean;
   /** 项目默认任务模板（task_templates.id）；null=未预设。批量下发时自动带出。 */
   task_template_id: number | null;
   /** 项目默认测试资产（一行一个的原始文本）；批量下发时作为默认值带出。 */

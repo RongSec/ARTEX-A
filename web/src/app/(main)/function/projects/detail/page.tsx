@@ -599,8 +599,8 @@ function OverviewTab({ detail, templates }: { detail: ProjectDetail; templates: 
         <p className="text-muted-foreground">
           创建时间：{new Date(detail.project.created_at).toLocaleString("zh-CN")} · 更新时间：
           {new Date(detail.project.updated_at).toLocaleString("zh-CN")} · 并发额度：{detail.project.concurrency} ·
-          跨任务阅读者：{detail.project.observer_enabled ? "开（项目内跨任务勾连 + hint）" : "关"} · 跨项目阅读者：
-          {p.reader_enabled ? "开（跨项目串联）" : "关"}
+          跨任务阅读者：{detail.project.observer_enabled ? "开（项目内跨任务勾连 + hint）" : "关"} · 使用跨项目：
+          {p.reader_enabled ? "开" : "关"} · 被其它项目可见：{p.reader_visible ? "开" : "关"}
         </p>
         <p className="text-muted-foreground mt-2">
           自动写报告：
@@ -669,6 +669,7 @@ function EditProjectDialog({
   const [concurrency, setConcurrency] = React.useState(String(project.concurrency));
   const [observer, setObserver] = React.useState(project.observer_enabled);
   const [reader, setReader] = React.useState(project.reader_enabled);
+  const [visible, setVisible] = React.useState(project.reader_visible);
   const [autoReport, setAutoReport] = React.useState(project.auto_report);
   const [autoReportTasks, setAutoReportTasks] = React.useState(project.auto_report_tasks);
   const [templateId, setTemplateId] = React.useState<string>(project.report_template_id ? String(project.report_template_id) : "");
@@ -682,6 +683,7 @@ function EditProjectDialog({
       setConcurrency(String(project.concurrency));
       setObserver(project.observer_enabled);
       setReader(project.reader_enabled);
+      setVisible(project.reader_visible);
       setAutoReport(project.auto_report);
       setAutoReportTasks(project.auto_report_tasks);
       setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
@@ -707,6 +709,7 @@ function EditProjectDialog({
         concurrency: conc,
         observer_enabled: observer,
         reader_enabled: reader,
+        reader_visible: visible,
         auto_report: autoReport,
         auto_report_tasks: autoReportTasks,
         // "" = 默认链（显式 null 清除绑定）；数字 = 绑定该模板。
@@ -773,7 +776,15 @@ function EditProjectDialog({
               <Switch checked={reader} onCheckedChange={setReader} />
             </label>
             <p className="text-muted-foreground text-xs">
-              本项目参与跨项目串联：允许跨项目阅读者读到本项目的资产重叠与任务图、并把打法 adopt 到本项目正在运行的任务。与项目无关的项目可以关掉，省配额。
+              本项目使用跨项目阅读：允许阅读者去别的项目找可复用打法。只控制「去读别人」，不代表别人能读你。
+            </p>
+            <label className="flex items-center justify-between gap-3 text-sm">
+              <span>阅读者可视性（被其它项目读取）</span>
+              <Switch checked={visible} onCheckedChange={setVisible} />
+            </label>
+            <p className="text-muted-foreground text-xs">
+              开启后本项目的任务可以被其它项目的阅读者读到（它们命中后会给本项目正在运行的任务挂 hint）。
+              改这里会连带修改本项目下所有任务；单个任务可在任务详情页单独关掉。
             </p>
             <label className="flex items-center justify-between gap-3 text-sm">
               <span>只出一个项目报告（汇总）</span>

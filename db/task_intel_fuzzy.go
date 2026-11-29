@@ -311,8 +311,9 @@ func (d *DB) MatchTaskIntelFuzzy(ctx context.Context, projectID int64, keys []In
 	args := []any{excludeTaskID, projectID}
 	var scope string
 	if cross {
-		scope = `ti.project_id <> $2 AND ti.project_id IN (
-SELECT id FROM projects WHERE reader_enabled = TRUE AND status = 'active')`
+		// 同 MatchTaskIntel：跨项目过滤只看任务级 reader_visible（V16-VIS）。
+		scope = `ti.project_id <> $2 AND t.reader_visible = TRUE AND ti.project_id IN (
+SELECT id FROM projects WHERE status = 'active')`
 	} else {
 		scope = "ti.project_id = $2"
 	}

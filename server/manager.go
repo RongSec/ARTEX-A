@@ -63,7 +63,11 @@ type Task struct {
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
-	Store                *pgdb.ExplorationStore `json:"-"`
+	// ReaderVisible 是任务级【阅读者可视性】（V16-VIS）：其它任务的阅读者
+	// 能不能把本任务当候选。跟 lifecycle 锁走（与 Name/PinnedAt 同一套快照），
+	// 因为 taskDTO 读的是快照而不是裸字段。
+	ReaderVisible bool                   `json:"reader_visible"`
+	Store         *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
@@ -95,6 +99,7 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	ReaderVisible bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -122,6 +127,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+		ReaderVisible: t.ReaderVisible,
 	}
 }
 
@@ -146,6 +152,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.ReaderVisible = state.ReaderVisible
 	t.lifecycleMu.Unlock()
 }
 
@@ -999,6 +1006,7 @@ func taskFromPG(m *Manager, pt *pgdb.Task, store *pgdb.ExplorationStore, ic *int
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		ReaderVisible:   pt.ReaderVisible,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guardForManager(m, ic), notify: make(chan struct{}, 1),
 	}
@@ -1026,6 +1034,33 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+	})
+	return task, nil
+}
+
+// SetTaskReaderVisible 改单个任务的【阅读者可视性】，同时刷库与内存快照。
+//
+// 为什么要经过 Manager 而不是直接写 pg：taskDTO 读的是内存里的 lifecycle
+// 快照，只改库会让页面上那颗眼睛图标点完不动（要等重启或重新加载任务）。
+// 返回更新后的内存任务，handler 直接拿它出 DTO。
+func (m *Manager) SetTaskReaderVisible(taskID string, visible bool) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, nil
+	}
+	if _, err := m.pg.SetTaskReaderVisible(id, visible); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return nil, nil
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.ReaderVisible = visible
 	})
 	return task, nil
 }

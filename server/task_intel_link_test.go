@@ -106,8 +106,13 @@ func TestIntelSurfaceKeys(t *testing.T) {
 func intelLinkProject(t *testing.T, pg *db.DB, name string, readerOn bool) int64 {
 	t.Helper()
 	n := time.Now().UnixNano()
+	// ReaderVisible 恒开：这组用例测的是「视角开关」（observer_enabled /
+	// reader_enabled），不是可视性；可视性单独由 TestProjectReaderVisibleCascade
+	// 与 TestReaderLinkFlow 的 cross 段覆盖。否则 read_task_intel 的任务级过滤
+	// 会把它们一起挡掉，测不到原本要测的东西。
 	p, err := pg.CreateProject(db.CreateProjectInput{
 		Name: fmt.Sprintf("%s-%d", name, n%1000000), ObserverEnabled: true, ReaderEnabled: readerOn,
+		ReaderVisible: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,8 +242,12 @@ func TestReaderLinkFlow(t *testing.T) {
 	pid := intelLinkProject(t, pg, "link-p", true)
 	taskA, idA := intelLinkTask(t, s, pg, pid, "link-a")
 	taskB, idB := intelLinkTask(t, s, pg, pid, "link-b")
-	pidC := intelLinkProject(t, pg, "link-c-p", false) // 未开 reader_enabled
+	pidC := intelLinkProject(t, pg, "link-c-p", false) // 跨项目开关关；任务可视性下面单独翻
 	_, idC := intelLinkTask(t, s, pg, pidC, "link-c")
+	// 这一段的被测对象是【任务级可视性】，先显式关掉（helper 建的项目默认可视）。
+	if _, err := pg.Exec(`UPDATE tasks SET reader_visible=false WHERE id=$1`, idC); err != nil {
+		t.Fatal(err)
+	}
 
 	epKey := "get /api/user/{id}"
 	rowsA := []db.TaskIntel{
@@ -313,14 +322,17 @@ func TestReaderLinkFlow(t *testing.T) {
 		}
 	}
 
-	// scope=cross：C 未开 reader_enabled → 不返回；开启后才返回。
+	// scope=cross：C 的任务不可视（reader_visible=false）→ 不返回；开启后才返回。
+	// V16-VIS：闸门是【任务级】reader_visible，不是项目级 reader_enabled——项目
+	// 开关只决定「我要不要去读别人」，「别人能不能读我」由可视性单独控制。
 	out.Candidates = nil
 	callToolJSON(t, "request_reader_links", call, ctx, map[string]any{
 		"surface": "GET /api/user/123", "project_id": pid, "exclude_task_id": idB, "scope": "cross",
 	}, &out)
 	if len(out.Candidates) != 0 {
-		t.Fatalf("C 未开 reader_enabled，cross 不应返回任何候选，got %+v", out.Candidates)
+		t.Fatalf("C 的任务不可视，cross 不应返回任何候选，got %+v", out.Candidates)
 	}
+	// 即便把项目的跨项目开关打开，也不该让任务可见（入向/出向互不替代）。
 	if _, err := pg.Exec(`UPDATE projects SET reader_enabled=true WHERE id=$1`, pidC); err != nil {
 		t.Fatal(err)
 	}
@@ -328,8 +340,18 @@ func TestReaderLinkFlow(t *testing.T) {
 	callToolJSON(t, "request_reader_links", call, ctx, map[string]any{
 		"surface": "GET /api/user/123", "project_id": pid, "exclude_task_id": idB, "scope": "cross",
 	}, &out)
+	if len(out.Candidates) != 0 {
+		t.Fatalf("项目 reader_enabled=true 但任务 reader_visible=false，cross 仍不应返回，got %+v", out.Candidates)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET reader_visible=true WHERE id=$1`, idC); err != nil {
+		t.Fatal(err)
+	}
+	out.Candidates = nil
+	callToolJSON(t, "request_reader_links", call, ctx, map[string]any{
+		"surface": "GET /api/user/123", "project_id": pid, "exclude_task_id": idB, "scope": "cross",
+	}, &out)
 	if len(out.Candidates) != 1 || out.Candidates[0].TaskID != idC {
-		t.Fatalf("C 开启 reader_enabled 后应被 cross 命中，got %+v", out.Candidates)
+		t.Fatalf("C 的任务开启 reader_visible 后应被 cross 命中，got %+v", out.Candidates)
 	}
 
 	// ---------- adopt（阅读者判定相关，暴露给发起方 B 的规划者） ----------
@@ -966,4 +988,80 @@ func TestOverlapEndpointsRestoresCase(t *testing.T) {
 	if got[1] != "POST /api/SSO/Login" {
 		t.Errorf("METHOD /path 大小写未还原: %q", got[1])
 	}
+}
+
+// TestProjectReaderVisibleCascade 守「阅读者可视性」的三条口径（V16-VIS）：
+//  1. 改项目 → 级联改本项目下所有任务；
+//  2. 单个任务可以再覆盖（项目不动）；
+//  3. 在「项目已可视」之后新建的任务，自动继承项目值（不能是默认 false）。
+//
+// 这条容易漏：项目级开关只在 PATCH 时级联，新建任务是另一条路径
+// （db.CreateTaskWithOptions 的 INSERT ... COALESCE(子查询)）。
+func TestProjectReaderVisibleCascade(t *testing.T) {
+	s, pg := newInsightTestPG(t)
+	ctx := context.Background()
+
+	p, err := pg.CreateProject(db.CreateProjectInput{Name: "vis-cascade", ObserverEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := p.ID
+	t.Cleanup(func() { pg.Exec(`DELETE FROM projects WHERE id=$1`, pid) }) //nolint:errcheck // 任务级联删
+
+	if p.ReaderVisible {
+		t.Fatalf("新建项目 reader_visible 默认应为 false")
+	}
+	_, idA := intelLinkTask(t, s, pg, pid, "vis-a")
+	_, idB := intelLinkTask(t, s, pg, pid, "vis-b")
+
+	read := func(id int64) bool {
+		var v bool
+		if err := pg.QueryRow(`SELECT reader_visible FROM tasks WHERE id=$1`, id).Scan(&v); err != nil {
+			t.Fatalf("读 tasks.reader_visible(%d): %v", id, err)
+		}
+		return v
+	}
+	if read(idA) || read(idB) {
+		t.Fatalf("项目不可视时，任务应默认不可视")
+	}
+
+	// 1) 项目开可视 → 级联两个任务。
+	on := true
+	if _, err := pg.UpdateProject(pid, db.UpdateProjectPatch{ReaderVisible: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if !read(idA) || !read(idB) {
+		t.Fatalf("项目开启可视后应级联到所有任务，got a=%v b=%v", read(idA), read(idB))
+	}
+
+	// 2) 单任务覆盖：只关 A，B 不受影响，项目本身也不动。
+	if _, err := pg.SetTaskReaderVisible(idA, false); err != nil {
+		t.Fatal(err)
+	}
+	if read(idA) {
+		t.Fatalf("任务级覆盖失败：A 仍可视")
+	}
+	if !read(idB) {
+		t.Fatalf("关 A 不应影响同项目的 B")
+	}
+	if proj, err := pg.GetProject(pid); err != nil || !proj.ReaderVisible {
+		t.Fatalf("单任务覆盖不应回写项目，got %+v err=%v", proj, err)
+	}
+
+	// 3) 项目已可视时新建的任务必须继承 true（不是 schema 默认 false）。
+	_, idC := intelLinkTask(t, s, pg, pid, "vis-c")
+	if !read(idC) {
+		t.Fatalf("项目可视后新建的任务应继承项目值，got false")
+	}
+
+	// 4) 项目关可视 → 再次级联，把之前的单任务覆盖也一起盖掉（用户口径：
+	//    改项目连带改下面所有任务）。
+	off := false
+	if _, err := pg.UpdateProject(pid, db.UpdateProjectPatch{ReaderVisible: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if read(idA) || read(idB) || read(idC) {
+		t.Fatalf("项目关闭可视后应级联关闭所有任务，got a=%v b=%v c=%v", read(idA), read(idB), read(idC))
+	}
+	_ = ctx
 }

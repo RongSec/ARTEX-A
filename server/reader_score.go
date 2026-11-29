@@ -144,7 +144,6 @@ func mechanicalLinkScore(hits []readerLinkHit) (int, map[string]int) {
 	}
 }
 
-
 // scorePartsText 把分项渲染成一行短文本（审计用，例如
 // "63 分（相同接口3 相似接口12 组件1）"）。
 func scorePartsText(score int, parts map[string]int) string {

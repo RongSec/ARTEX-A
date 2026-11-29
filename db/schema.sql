@@ -1477,6 +1477,15 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS system_name TEXT NOT NULL DEFAULT '';
 -- 时间必须落库——放内存里重启就会把所有运行中任务一次性重跑（20 个任务 20
 -- 轮模型调用），而这恰恰是节流本来要防的事。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reader_last_at TIMESTAMPTZ;
+
+-- V16-VIS：阅读者【可视性】开关（与「是否使用跨项目」彻底分开）。
+--   projects.reader_visible：本项目任务默认对其它项目的阅读者可见
+--   tasks.reader_visible   ：任务级覆盖；改项目开关会级联写一遍（见 db 层）
+-- 默认 false：知识外溢必须是显式选择，不能因为「开了跨项目阅读」顺带把别的
+-- 项目里的任务暴露出去。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS reader_visible BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reader_visible BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_tasks_reader_visible ON tasks(reader_visible) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_projects_alive ON projects(created_at DESC) WHERE status='active';
 DROP TRIGGER IF EXISTS trg_projects_upd ON projects;
 CREATE TRIGGER trg_projects_upd BEFORE UPDATE ON projects

@@ -58,6 +58,9 @@ type Task struct {
 	// 钩子据此建 task 级报告 job；叠加语义：勾了就一定出该任务报告（与项目
 	// 的 auto_report / auto_report_tasks 无关）。
 	AutoReport bool `json:"auto_report"`
+	// ReaderVisible 是任务级的【阅读者可视性】覆盖（默认跟随项目开关；
+	// 改项目会连带写一遍本列）。
+	ReaderVisible bool `json:"reader_visible"`
 }
 
 // ErrTaskProjectNotFound 拒绝把任务挂到不存在的项目 id 上（T05）。
@@ -287,9 +290,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CoverageEnabled: coverageEnabled, AutoReport: opts.AutoReport,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(project_id, name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_report)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11)
-RETURNING id, status, paused, created_at`, opts.ProjectID, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AutoReport).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(project_id, name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_report, reader_visible)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,
+        COALESCE((SELECT reader_visible FROM projects WHERE id=$1), false))
+RETURNING id, status, paused, created_at, reader_visible`, opts.ProjectID, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AutoReport).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt, &t.ReaderVisible); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -405,11 +409,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, project_id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), COALESCE(reader_visible,false), first_run_at, deadline_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.ReaderVisible, &t.FirstRunAt, &t.DeadlineAt); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -971,6 +975,16 @@ FROM tasks WHERE status='running' AND deleted_at IS NULL ORDER BY id`)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// SetTaskReaderVisible 改单个任务的阅读者可视性（任务级覆盖）。
+func (d *DB) SetTaskReaderVisible(taskID int64, visible bool) (int64, error) {
+	res, err := d.Exec(`UPDATE tasks SET reader_visible=$2 WHERE id=$1 AND deleted_at IS NULL`, taskID, visible)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // MarkTaskReaderRun 记一次锚点阅读的时刻（节流依据）。失败只影响下一轮是否

@@ -19,7 +19,8 @@ const (
 // touch lifecycle state, scheduling, or the task's immutable description/goal.
 func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	taskID := r.PathValue("id")
-	if _, ok := s.m.Task(taskID); !ok {
+	running, ok := s.m.Task(taskID)
+	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
@@ -27,6 +28,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Name   *string `json:"name"`
 		Pinned *bool   `json:"pinned"`
+		// ReaderVisible 是任务级【阅读者可视性】覆盖；单独传它不影响 name/pinned。
+		ReaderVisible *bool `json:"reader_visible"`
 	}
 	if err := decode(r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -37,8 +40,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name 或 pinned")
+	if request.Name == nil && request.Pinned == nil && request.ReaderVisible == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned 或 reader_visible")
 		return
 	}
 	if request.Name != nil {
@@ -53,7 +56,23 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})
+	// 可视性单独写：项目开关会级联改它，任务级再覆盖就是「这个任务例外」。
+	// 走 Manager 而不是直接写 pg——taskDTO 读的是内存 lifecycle 快照
+	// （见 manager.SetTaskReaderVisible）。
+	var task *Task
+	var err error
+	if request.ReaderVisible != nil {
+		task, err = s.m.SetTaskReaderVisible(running.ID, *request.ReaderVisible)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if request.Name != nil || request.Pinned != nil {
+		task, err = s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})
+	} else if task == nil {
+		task, _ = s.m.Task(taskID)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

@@ -412,7 +412,7 @@ export const api = {
       constraints: input.constraints ?? [], // 建任务时录入的操作约束（落 task_constraints）
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
+  updateTask: (id: string, input: { name?: string; pinned?: boolean; reader_visible?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -1513,6 +1513,7 @@ export const api = {
     auto_report?: boolean;
     auto_report_tasks?: boolean;
     reader_enabled?: boolean;
+    reader_visible?: boolean;
     task_template_id?: number | null;
     /** 项目默认测试资产文本与凭据行；批量下发时作为默认值带出。 */
     targets?: string;
@@ -1528,6 +1529,7 @@ export const api = {
       auto_report: input.auto_report ?? false,
       auto_report_tasks: input.auto_report_tasks ?? false,
       reader_enabled: input.reader_enabled ?? false,
+      reader_visible: input.reader_visible ?? false,
       task_template_id: input.task_template_id ?? null,
       targets: input.targets ?? "",
       credentials: input.credentials ?? [],
@@ -1547,6 +1549,7 @@ export const api = {
       auto_report?: boolean;
       auto_report_tasks?: boolean;
       reader_enabled?: boolean;
+      reader_visible?: boolean;
       /** 三态同 report_template_id：键缺席=不动、null=清除、数字=绑定。 */
       task_template_id?: number | null;
       /** 整段替换：空串=清空资产；credentials 同理。 */

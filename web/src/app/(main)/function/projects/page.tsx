@@ -177,6 +177,7 @@ function CreateProjectDialog({
   const [concurrency, setConcurrency] = React.useState("2");
   const [observer, setObserver] = React.useState(false);
   const [reader, setReader] = React.useState(false);
+  const [visible, setVisible] = React.useState(false);
   const [autoReport, setAutoReport] = React.useState(false);
   const [autoReportTasks, setAutoReportTasks] = React.useState(false);
   const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
@@ -235,6 +236,7 @@ function CreateProjectDialog({
         auto_report: autoReport,
         auto_report_tasks: autoReportTasks,
         reader_enabled: reader,
+        reader_visible: visible,
         task_template_id: taskTemplateID,
         // 项目默认测试资产：随项目保存，批量下发时作为默认值带出。
         targets: targetRaw,
@@ -401,7 +403,14 @@ function CreateProjectDialog({
               <Switch checked={reader} onCheckedChange={setReader} />
             </label>
             <p className="text-muted-foreground text-xs">
-              本项目参与跨项目串联：允许跨项目阅读者读到本项目的资产重叠与任务图、并把打法 adopt 到本项目正在运行的任务。与项目无关的项目可以关掉，省配额。
+              本项目使用跨项目阅读：允许阅读者去别的项目找可复用打法。只控制「去读别人」，不代表别人能读你。
+            </p>
+            <label className="flex items-center justify-between gap-3 text-sm">
+              <span>阅读者可视性（被其它项目读取）</span>
+              <Switch checked={visible} onCheckedChange={setVisible} />
+            </label>
+            <p className="text-muted-foreground text-xs">
+              开启后本项目的任务可以被其它项目的阅读者读到。改这里会连带修改本项目下所有任务，单个任务可再单独关掉。
             </p>
             <label className="flex items-center justify-between gap-3 text-sm">
               <span>只出一个项目报告（汇总）</span>

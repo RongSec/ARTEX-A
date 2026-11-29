@@ -511,8 +511,45 @@ FROM task_intel WHERE project_id=$1 AND rev>$2 ORDER BY rev LIMIT 500`, projectI
 	return list, watermark, nil
 }
 
-func scanTaskIntelRows(rows *sql.Rows) ([]TaskIntel, error) {
-	var out []TaskIntel
+// IntelSinceVisible 是 IntelSince 的「只看可视任务」版本：语义与之完全相同，
+// 只是额外按 tasks.reader_visible 过滤，丢掉不可视任务的行情。
+//
+// V16-VIS：阅读者可视性（tasks.reader_visible）是「别人能不能读我」的开关，
+// 与项目的 reader_enabled（我要不要去读别人）无关。阅读者的跨项目输入面
+// （read_task_intel）必须按它过滤，否则把某个任务关掉之后，它的接口/凭据
+// 仍然会从这个口子流出去，开关就形同虚设。
+//
+// 注意：task_intel 已有 project_id 列，这里仍回查 tasks 取 reader_visible
+// ——不冗余，因为开关是任务级的，且项目级改动只级联写任务列，不回头改
+// task_intel（情报行是历史事实，不该因为开关变化被重写）。
+func (d *DB) IntelSinceVisible(ctx context.Context, projectID, afterRev int64) ([]TaskIntel, int64, error) {
+	if projectID <= 0 {
+		return nil, afterRev, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+taskIntelCols+`
+FROM task_intel
+WHERE project_id=$1 AND rev>$2
+  AND task_id IN (SELECT id FROM tasks
+                  WHERE project_id=$1 AND deleted_at IS NULL AND reader_visible = TRUE)
+ORDER BY rev LIMIT 500`, projectID, afterRev)
+	if err != nil {
+		return nil, afterRev, err
+	}
+	defer rows.Close()
+	list, err := scanTaskIntelRows(rows)
+	if err != nil {
+		return nil, afterRev, err
+	}
+	watermark := afterRev
+	for _, r := range list {
+		if r.Rev > watermark {
+			watermark = r.Rev
+		}
+	}
+	return list, watermark, nil
+}
+
+func scanTaskIntelRows(rows *sql.Rows) ([]TaskIntel, error) {	var out []TaskIntel
 	for rows.Next() {
 		var r TaskIntel
 		var detail []byte

@@ -1,15 +1,17 @@
 package server
 
-// 阅读者的【锚点】模型（V14-ANCHOR → V15-SCOPE）。
+// 阅读者的【锚点】模型（V14-ANCHOR → V15-SCOPE → V16-VIS）。
 //
 // 一个阅读者、两种范围、同一套流程：
 //   - 每 10 分钟（按任务节流）对一个正在运行的任务做一次锚点阅读；
 //   - 输入是这个任务【当前全部】情报（接口/凭据/组件/资产），不是增量——
 //     增量模型要求每轮新证据，但「A 任务新加的一个接口可能和 B 任务三个月前
 //     测过的接口撞上」，只看增量会一直漏；
-//   - 比对范围：同项目全部任务（要求本项目 observer_enabled）+ 其它开启
-//     reader_enabled 的项目；另外把「本任务采纳过的来源任务」的情报也并进
-//     比对输入（它们在别的项目、没开开关，也要能贡献可复用面）；
+//   - 比对范围（出向，由本项目开关决定）：同项目全部任务（observer_enabled）
+//     + 其它项目（reader_enabled）；对方任务能不能被我读，另由【任务的
+//     reader_visible】决定（入向，与项目 reader_enabled 无关）；
+//     另外把「本任务采纳过的来源任务」的情报也并进比对输入（它们在别的项目、
+//     没开开关，也要能贡献可复用面）；
 //   - 机械打分（reader_score.go）先筛：同项目 ≥55、跨项目 ≥70 进候选；
 //   - 有候选才起一轮阅读者，消息里直接给 task_id 与候选清单。模型只负责读
 //     图、判分、写 hint（≥60 同项目 / ≥75 跨项目，见提示词）。
@@ -126,8 +128,9 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 	var scopes []string
 	// 两个视角是独立的开关（用户口径：视角不同，不是同一件事）：
 	//   - 跨任务（observer_enabled）：本项目内任务互相比对；
-	//   - 跨项目（reader_enabled）  ：本项目参与跨项目比对——既包括「我去读别人的」，
-	//     也包括「别人能读我的」（SQL 侧同样要求目标项目 reader_enabled）。
+	//   - 跨项目（reader_enabled）  ：本项目去读别人的任务；
+	//   反过来「别人能不能读我」由任务级 reader_visible 决定（V16-VIS，
+	//   项目改动会级联写任务列），SQL 侧已经按它过滤。
 	obsOn, ownCrossOn := s.projectReaderSwitches(ctx, rt.ProjectID)
 	if obsOn {
 		if q, qerr := s.queryReaderLinks(ctx, rt.ProjectID, rt.ID, keys, false, readerLinkDefaultLimit); qerr == nil {
