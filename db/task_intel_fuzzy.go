@@ -357,19 +357,35 @@ LIMIT 3000`
 			m.SourceID = &v
 		}
 		best := 0.0
+		sameBase := false
 		for _, qp := range queries {
 			if s := FuzzyPathScore(qp.path, m.MatchKey); s > best {
 				best = s
 			}
+			// 同 base（/neikong/user 与 /neikong/login）的路径相似度天然很低
+			// （段级 Jaccard 只有 1/3），不能拿 0.6 去卡它——它是另一档信号，
+			// 由上层按「相同 base」给分。这里只负责把它放进来。
+			if b1, _, g1 := SplitPathBase(qp.path); !g1 && b1 != "" {
+				if b2, _, g2 := SplitPathBase(m.MatchKey); !g2 && b1 == b2 {
+					sameBase = true
+				}
+			}
 		}
-		if best < minScore {
+		if best < minScore && !sameBase {
 			continue
 		}
 		m.MatchScore = best
-		if best >= 0.999 {
+		switch {
+		case best >= 0.999:
 			m.MatchKind = "exact"
-		} else {
+		case best >= minScore:
 			m.MatchKind = "fuzzy"
+		default:
+			// 相似度不够但同 base：标记成 base，让上层按「相同 base」记分。
+			m.MatchKind = "base"
+			if m.MatchScore <= 0 {
+				m.MatchScore = 0.4
+			}
 		}
 		out = append(out, m)
 	}
