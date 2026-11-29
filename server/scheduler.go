@@ -250,6 +250,15 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 	// 节点），比对结果必然与上轮相同，不必起 run。反过来，情报行被 ticker 补
 	// 富了（purpose/params 变详细）rev 也会涨——那正是需要复核的时机。
 	lastRev, _ := strconv.ParseInt(sc.mustState(schedKeyLastIntelRev), 10, 64)
+	if lastRev == 0 {
+		// 首次启用（升级后第一次 tick）：只把水位抬到当前最大值，不回放历史情报。
+		// 否则会把整张情报表当成「本轮新增」喂给每个运行中任务，一次性判出
+		// 一批基于旧证据的 hint——正是用户说的「以前挂过的 Hint 不该再挂」。
+		if _, wm, werr := sc.pg.IntelSinceAll(sc.s.ctx, 0); werr == nil && wm > 0 {
+			_ = sc.pg.SetSchedState(schedKeyLastIntelRev, strconv.FormatInt(wm, 10))
+		}
+		return
+	}
 	rows, intelWM, err := sc.pg.IntelSinceAll(sc.s.ctx, lastRev)
 	if err != nil {
 		return
