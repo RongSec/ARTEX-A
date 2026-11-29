@@ -250,7 +250,7 @@ func (sc *Scheduler) fireProjectGraph(triggers []*db.AgentTrigger) {
 	// 节点），比对结果必然与上轮相同，不必起 run。反过来，情报行被 ticker 补
 	// 富了（purpose/params 变详细）rev 也会涨——那正是需要复核的时机。
 	lastRev, _ := strconv.ParseInt(sc.mustState(schedKeyLastIntelRev), 10, 64)
-	rows, intelWM, err := sc.pg.IntelSinceAll(lastRev)
+	rows, intelWM, err := sc.pg.IntelSinceAll(sc.s.ctx, lastRev)
 	if err != nil {
 		return
 	}
