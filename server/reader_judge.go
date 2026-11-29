@@ -348,7 +348,7 @@ func normalizeJudgeChains(in []db.ReaderChain, n int) []db.ReaderChain {
 func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 	return wrTool("judge_related_tasks",
 		"阅读者专用：一次判定多个候选，每个候选一个【独立上下文】（发起方摘要 + 该候选摘要），互不影响。"+
-			"返回每个候选的 score(0-100)/reason/overlap/chains；score≥40 的用 adopt_related_task 采纳（把 chains/overlap 原样带上），<40 用 dismiss_related_task。"+
+			"返回每个候选的 score(0-100)/reason/overlap/chains，以及 scope/threshold（同项目 60、跨项目 75）；达到该候选 threshold 的用 adopt_related_task 采纳（把 chains/overlap 原样带上），低于的用 dismiss_related_task。"+
 			"这比逐个 read_task_graph 省很多上下文：不要再用 read_task_graph 读全部候选；只有某个候选判官说「证据不足」、且你确实需要补证时，才单独读那一张图。",
 		objSchema(map[string]any{
 			"task_id":       strParam("发起方任务 id（本轮图变更消息里的 task_id）"),
@@ -409,7 +409,7 @@ func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 			return jsonResult(map[string]any{
 				"task_id":  taskID,
 				"verdicts": verdicts,
-				"note": fmt.Sprintf("每个候选独立判定（%d/%d 成功）。score≥40 → adopt_related_task 并带上 chains/overlap；<40 → dismiss_related_task；error 项可单独 read_task_graph 补证。",
+				"note": fmt.Sprintf("每个候选独立判定（%d/%d 成功）。score ≥ verdicts[].threshold（同项目 60 / 跨项目 75）→ adopt_related_task 并带上 chains/overlap；低于门槛 → dismiss_related_task；error 项可单独 read_task_graph 补证。",
 					ok, len(verdicts)),
 			})
 		})

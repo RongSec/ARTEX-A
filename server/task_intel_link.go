@@ -606,7 +606,7 @@ func (s *Server) toolAdoptRelatedTask() actool.CoreTool {
 			"task_id":         strParam("发起方任务 id：本轮图变更消息里的 task_id（要被暴露情报、被唤醒规划者的任务）"),
 			"related_task_id": strParam("被勾连任务 id：情报来源任务（读到的旧任务）"),
 			"reason":          strParam("判定相关的理由：必须写「读到了什么」（如两边都有未授权 /api/user/{id} 且旧任务已验证越权），不能只写「键相同」"),
-			"relevance_score": map[string]any{"type": "integer", "description": "必填：读完两边完整图后的相关性评分 1-100（≥60 strong / 40-59 medium / <40 不采纳）。没有分数就不许采纳——档位兜底会把分数写成固定值，审计会失真"},
+			"relevance_score": map[string]any{"type": "integer", "description": "必填：读完两边完整图后的相关性评分 1-100（采纳门槛：同项目 ≥60、跨项目 ≥75，见判定结果的 scope/threshold）。没有分数就不许采纳——档位兜底会把分数写成固定值，审计会失真"},
 			"chains": map[string]any{"type": "array", "description": "读到并确认可迁移的利用链摘要（最多 6 条）。规划者靠它判断值不值得迁移，不靠原始边 id", "items": objSchema(map[string]any{
 				"entry":    strParam("入口，如 GET /api/sso/userinfo"),
 				"steps":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "中间结论，2-4 条短句"},
@@ -655,7 +655,7 @@ func (s *Server) toolAdoptRelatedTask() actool.CoreTool {
 				score = 100
 			}
 			if score < 40 {
-				return actool.Errorf(fmt.Sprintf("relevance_score=%d 低于暴露门槛（medium=40）：不要 adopt。请用 dismiss_related_task 并写明「还缺什么证据」", score)), nil
+				return actool.Errorf(fmt.Sprintf("relevance_score=%d 低于最低门槛（40）：同项目要 ≥60、跨项目要 ≥75：不要 adopt。请用 dismiss_related_task 并写明「还缺什么证据」", score)), nil
 			}
 			relStrength := "medium"
 			if score >= 60 {
