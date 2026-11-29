@@ -25,6 +25,10 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { purgeTestProject(m, proj.ID) })
+	// 阅读者受项目开关控制（默认都关）：跨任务要比对，必须打开 observer_enabled。
+	if _, err := m.pg.Exec(`UPDATE projects SET observer_enabled=true WHERE id=$1`, proj.ID); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM projects WHERE id=$1`, proj.ID) })
 
 	running, err := m.CreateTaskWithOptions("anchor-running", "anchor goal", db.TaskCreateOptions{ProjectID: &proj.ID})
