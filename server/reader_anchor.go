@@ -166,6 +166,17 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 	}, true
 }
 
+// adoptedSourceIDs 返回本任务 adopt 过的来源任务 id（只取 out 方向）。
+// 用 db.AdoptedRelatedTaskIDs 这一条只读 id 的 SQL，不套 ReaderRefs
+// （那是给规划者的富视图，每条 ref 还要算重合接口与五类计数）。
+func (s *Server) adoptedSourceIDs(ctx context.Context, taskID int64) []int64 {
+	ids, err := s.m.pg.AdoptedRelatedTaskIDs(ctx, taskID)
+	if err != nil {
+		return nil
+	}
+	return ids
+}
+
 // projectObserverEnabled 读项目的【跨任务视角】开关（observer_enabled）。
 // 读不到项目（任务没挂项目）时按关闭处理：没有项目就没有跨任务可比。
 func (s *Server) projectObserverEnabled(ctx context.Context, projectID int64) bool {
