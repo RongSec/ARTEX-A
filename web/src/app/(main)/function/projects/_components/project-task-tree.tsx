@@ -35,6 +35,16 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -46,9 +56,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
 import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
 import { api } from "@/lib/api";
-import type { ProjectWithStats, Task, TaskStatus } from "@/lib/types";
+import type { DeleteTaskOptions, ProjectWithStats, Task, TaskStatus } from "@/lib/types";
 
 const STATUS_LABEL: Record<string, string> = {
   pending: "待启动",
@@ -227,7 +238,12 @@ export function ProjectTaskTree({
     try {
       if (p.status === "paused") {
         const r = await api.resumeProject(p.id);
-        toast.success(`已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务`);
+        const kept = r.still_paused ?? 0;
+        toast.success(
+          kept > 0
+            ? `已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务；另有 ${kept} 个超出并发额度（${r.concurrency ?? p.concurrency}）仍暂停，额度空出后再点一次「继续项目」`
+            : `已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务`,
+        );
       } else {
         const r = await api.pauseProject(p.id);
         toast.success(`已暂停「${p.name}」，连带暂停 ${r.paused ?? 0} 个任务`);
@@ -264,6 +280,35 @@ export function ProjectTaskTree({
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
       throw e;
+    }
+  }
+
+  // 未分组任务批量删除：这一组不是真项目（project_id 为空），没有项目行可挂
+  // 「删除」——单任务删除要展开分组逐个点，清理一次性残留（测试任务、被删项目
+  // 遗留的任务）时太费劲。选项复用 DeleteOptionFields，与单任务删除同口径。
+  const [orphanOpen, setOrphanOpen] = React.useState(false);
+  const [orphanDeleting, setOrphanDeleting] = React.useState(false);
+  const [orphanOptions, setOrphanOptions] = React.useState<DeleteTaskOptions>(emptyDeleteOptions);
+
+  async function deleteOrphanTasks(ids: string[]) {
+    setOrphanDeleting(true);
+    let ok = 0;
+    const failed: string[] = [];
+    try {
+      for (const id of ids) {
+        try {
+          await api.deleteTask(id, orphanOptions);
+          ok++;
+        } catch {
+          failed.push(id);
+        }
+      }
+      if (ok > 0) toast.success(`已删除 ${ok} 个未分组任务`);
+      if (failed.length > 0) toast.error(`${failed.length} 个删除失败：${failed.join("、")}（可能在运行或已被删除）`);
+      setOrphanOpen(false);
+      onRefresh();
+    } finally {
+      setOrphanDeleting(false);
     }
   }
 
@@ -474,7 +519,69 @@ export function ProjectTaskTree({
                           </DropdownMenu>
                         </div>
                       ) : (
-                        <span />
+                        <div className="flex items-center justify-end gap-1">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                aria-label="未分组任务操作"
+                                disabled={list.length === 0 || orphanDeleting}
+                              >
+                                <MoreHorizontalIcon />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem
+                                variant="destructive"
+                                disabled={list.length === 0}
+                                onSelect={() => {
+                                  setOrphanOptions(emptyDeleteOptions());
+                                  setOrphanOpen(true);
+                                }}
+                              >
+                                <Trash2Icon /> 删除全部未分组任务（{list.length}）
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                          <AlertDialog
+                            open={orphanOpen}
+                            onOpenChange={(next) => {
+                              if (!orphanDeleting) setOrphanOpen(next);
+                            }}
+                          >
+                            <AlertDialogContent>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>
+                                  确认删除全部 {list.length} 个未分组任务？
+                                </AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  未分组任务是没有项目归属的任务（被删除/归档项目的遗留、临时任务等）。
+                                  删除后执行记录与探索链路不可恢复，仍在运行的任务需要先暂停。
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <DeleteOptionFields
+                                idPrefix="orphans"
+                                options={orphanOptions}
+                                onOptionsChange={setOrphanOptions}
+                                disabled={orphanDeleting}
+                              />
+                              <AlertDialogFooter>
+                                <AlertDialogCancel disabled={orphanDeleting}>取消</AlertDialogCancel>
+                                <AlertDialogAction
+                                  variant="destructive"
+                                  disabled={orphanDeleting}
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    void deleteOrphanTasks(list.map((t) => t.id));
+                                  }}
+                                >
+                                  {orphanDeleting ? "删除中…" : `删除 ${list.length} 个任务`}
+                                </AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
+                        </div>
                       )}
                     </TableCell>
                   </TableRow>

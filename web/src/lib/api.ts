@@ -1561,8 +1561,12 @@ export const api = {
   // 由项目暂停的任务，排队中的批量任务回到 dispatcher 队列。
   pauseProject: (id: number | string) =>
     post<{ ok: boolean; status: string; paused: number }>(`/projects/${id}/pause`, {}),
+  // still_paused：因超出项目并发额度没被恢复、仍保持「项目暂停」标记的任务数。
   resumeProject: (id: number | string) =>
-    post<{ ok: boolean; status: string; resumed: number }>(`/projects/${id}/resume`, {}),
+    post<{ ok: boolean; status: string; resumed: number; still_paused?: number; concurrency?: number }>(
+      `/projects/${id}/resume`,
+      {},
+    ),
   // deleteProject 删项目。带 options 时：五个清理开关作用于旗下任务，
   // delete_tasks=true 表示连任务一起删（否则任务保留、FK SET NULL 变未分组）。
   deleteProject: (id: number | string, options?: DeleteTaskOptions & { delete_tasks?: boolean }) =>

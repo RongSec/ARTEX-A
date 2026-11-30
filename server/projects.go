@@ -291,6 +291,12 @@ func (s *Server) projectsPause(w http.ResponseWriter, r *http.Request) {
 // projectsResume 继续项目：状态置 active，只恢复「因项目暂停而暂停」的任务；
 // 用户此前手动暂停的任务保持暂停。排队中的批量任务留在队列，dispatcher 下一
 // tick 按项目额度继续放行。
+//
+// V16-CONC：恢复也吃项目额度。原先这里无脑逐个 applyTaskControl("resume")，
+// 而 resume 走的是原版通道（只认全局并发上限，不认 projects.concurrency）——
+// 项目暂停时若有 N 个任务在跑，恢复就把 N 个一起放起来，N 大于当前并发额度时
+// 就出现「并发设置没生效」。现在按额度只恢复前 budget 个，其余保持暂停并如实
+// 回报，等额度空出来再点一次「继续项目」。
 func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 	pid, ok := projectIDParam(w, r)
 	if !ok {
@@ -323,11 +329,22 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	resumed := 0
+	// 额度 = 项目并发 − 当前已占槽（与 dispatcher 同口径：内存 handle + engine 实况）。
+	budget := p.Concurrency - s.projectOccupiedSlots(pid)
+	if budget < 0 {
+		budget = 0
+	}
+	resumed, kept := 0, 0
 	for _, id := range ids {
 		t, ok := s.m.Task(strconv.FormatInt(id, 10))
 		if !ok {
 			_ = s.m.PG().ClearTaskPausedByProject(id)
+			continue
+		}
+		if budget <= 0 {
+			// 额度用完：保持暂停，且**保留** paused_by=project 标记——下次点
+			// 「继续项目」还能把这批捡起来（清标记等于把它降级成手动暂停）。
+			kept++
 			continue
 		}
 		if _, err := s.applyTaskControl(t, "resume"); err != nil {
@@ -335,10 +352,32 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		_ = s.m.PG().ClearTaskPausedByProject(id)
+		budget--
 		resumed++
 	}
-	log.Printf("[project-resume] project %d 已继续，恢复 %d 个任务", pid, resumed)
-	writeJSON(w, 200, map[string]any{"ok": true, "status": "active", "resumed": resumed})
+	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个超出并发额度(%d)保持暂停",
+		pid, resumed, kept, p.Concurrency)
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "status": "active", "resumed": resumed, "still_paused": kept,
+		"concurrency": p.Concurrency,
+	})
+}
+
+// projectOccupiedSlots 数一个项目当前占并发槽的任务数（与 projectDispatcher
+// 的 projRunning 同口径：queued/paused/终态不计，engine 在跑或正在等模型才算）。
+// 不加 concMu：这里只用于「恢复多少个」的预算估算，真正的准入仍由
+// dispatcher / admitTaskWhen 在锁内逐条判定，估多了也不会超发。
+func (s *Server) projectOccupiedSlots(projectID int64) int {
+	if projectID <= 0 {
+		return 0
+	}
+	n := 0
+	for _, t := range s.m.List() {
+		if t.ProjectID != nil && *t.ProjectID == projectID && s.occupiesConcurrencySlot(t) {
+			n++
+		}
+	}
+	return n
 }
 
 // projectsList 返回项目列表（?status=active|archived|paused 过滤；默认全部）。
