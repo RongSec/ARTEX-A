@@ -2427,6 +2427,9 @@ export interface HostInstallJob {
 
 
 // ---- LLM 性能指标（仪表盘卡片）----
+/** LLM 指标卡支持的时间窗口（服务端固定切 12 个桶画折线）。 */
+export type LLMMetricsWindow = "15m" | "1h" | "6h" | "24h" | "3d" | "7d";
+
 export interface LLMWindowMetrics {
   window_seconds: number;
   requests: number;

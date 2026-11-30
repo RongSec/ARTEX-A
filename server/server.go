@@ -60,7 +60,6 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
-
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -1897,6 +1896,34 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 	return "", "", 0, false
 }
 
+// seedAssetKind 决定任务创建时把目标登记成哪种资产——这是「最小范围」的第一道闸。
+//
+//	用户写的是 URL（带 scheme）→ service，value 保留完整 URL（含端口/路径）
+//	裸 IP                        → ip
+//	裸域名/主机名                → service（http/https）或 root_domain
+//
+// 老实现只按 host 判断：host 是 IP 就 UpsertIP，于是 https://140.207.94.177/path
+// 被降级成「这台机器的 IP」——授权边界被放大，展示出来也和用户填的对不上。
+func seedAssetKind(text, scheme, host, fallbackURL string) (kind, value string) {
+	// 注意不能对整个 text 调 url.Parse：seed 文本是「描述 + 目标」的拼接，
+	// 前面有中文，整串 parse 必然失败，一失败就退化成 ip —— 这正是线上把
+	// https://127.0.0.1:9/probe 登记成 ip 的原因。要从文本里抠出那条 URL。
+	if m := reURL.FindString(strings.TrimSpace(text)); m != "" {
+		// 正则按「非空白/引号」收尾，句子里的中文标点会被带进来，去掉。
+		m = strings.TrimRight(m, ",.;:!?，。；：！？、）)】」』")
+		if pu, err := url.Parse(m); err == nil && pu.Hostname() != "" {
+			return "service", m
+		}
+	}
+	if net.ParseIP(host) != nil {
+		return "ip", host
+	}
+	if scheme == "http" || scheme == "https" {
+		return "service", fallbackURL
+	}
+	return "root_domain", host
+}
+
 func portOr(s string, d int) int {
 	if n, err := strconv.Atoi(s); err == nil && n > 0 {
 		return n
@@ -1951,15 +1978,18 @@ func (s *Server) seedWithAuth(t *Task, text string, auth []map[string]any) {
 	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
 		u += ":" + strconv.Itoa(port)
 	}
+	kind, value := seedAssetKind(text, scheme, host, u)
+	u = value
 	var rootID int64
 	if as := s.m.Assets(); as != nil {
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, Auth: auth, TaskID: taskID})
-		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, Auth: auth, TaskID: taskID})
-		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, Auth: auth, TaskID: taskID})
+		switch kind {
+		case "service":
+			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: value, Auth: auth, TaskID: taskID})
+		case "ip":
+			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: value, Auth: auth, TaskID: taskID})
+		default:
+			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: value, Auth: auth, TaskID: taskID})
 		}
 		if rootID > 0 {
 			_ = as.SetTaskAssetSource(taskID, rootID, "task", "由任务描述或目标初始化", nil)

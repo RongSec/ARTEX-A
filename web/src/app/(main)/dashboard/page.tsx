@@ -30,6 +30,7 @@ import type {
   Finding,
   InterceptPending,
   LLMMetrics,
+  LLMMetricsWindow,
   LLMProfile,
   MCPServer,
   Settings,
@@ -50,6 +51,9 @@ const dailyTrendConfig = {
   output: { label: "输出", color: "hsl(263 70% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
+
+// 折线图的时间窗口。15m 看排障现场，7d 看趋势；都是固定 12 个点。
+const PERF_WINDOWS: LLMMetricsWindow[] = ["15m", "1h", "6h", "24h", "3d", "7d"];
 
 // 生成速率（左轴 tok/s）与平均延迟（右轴 秒）双线
 const perfLineConfig = {
@@ -163,7 +167,7 @@ export default function DashboardPage() {
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
   // LLM 性能指标（失败率/延迟分位/吞吐/按模型）：独立于 token 卡片的取数，
   // 窗口切换只重拉这一块，不动其它卡片。
-  const [perfWindow, setPerfWindow] = React.useState<"1h" | "6h" | "24h">("1h");
+  const [perfWindow, setPerfWindow] = React.useState<LLMMetricsWindow>("1h");
   const [perf, setPerf] = React.useState<LLMMetrics | null>(null);
 
   // The task list is the most expensive dashboard source. Poll it independently
@@ -900,22 +904,26 @@ export default function DashboardPage() {
               {perf ? ` · ${perf.summary.requests} 次调用` : ""}
             </span>
           </div>
-          <div className="flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
-            {(["1h", "6h", "24h"] as const).map((w) => (
-              <button
-                type="button"
-                key={w}
-                onClick={() => setPerfWindow(w)}
-                className={cn(
-                  "rounded px-2 py-0.5 text-[9px] font-medium transition-colors",
-                  perfWindow === w
-                    ? "bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {w}
-              </button>
-            ))}
+          {/* 时间窗口：折线图的横轴范围由它决定，服务端按窗口切 12 个桶 */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-[10px] text-muted-foreground">时间范围</span>
+            <div className="flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
+              {PERF_WINDOWS.map((w) => (
+                <button
+                  type="button"
+                  key={w}
+                  onClick={() => setPerfWindow(w)}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-[10px] font-medium transition-colors",
+                    perfWindow === w
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {w}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

@@ -362,6 +362,10 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 			if err == nil && offset < total {
 				assets, err = as.QueryByCompany(companyID, typ, limit, offset)
 			}
+		case taskID > 0 && q.Get("declared") == "1":
+			// 「测试资产」卡片：只认任务创建时登记 + 人工新增（source=task/manual）。
+			// agent 运行期扫到的资产属于情报，不进授权边界；要看全量用 task_id 不带 declared。
+			assets, total, err = as.QueryDeclaredTaskAssets(taskID, typ, limit, offset)
 		case taskID > 0:
 			total, err = as.CountByTask(taskID, typ)
 			if err == nil && offset < total {
@@ -571,7 +575,9 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if req.TaskID > 0 {
-			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "通过资产 API 登记", nil)
+			// 这个接口只有「测试资产」卡片在用（人工新增一行）。标记成 manual 而不是
+			// api：测试资产的读取白名单是 task/manual，标错会导致人工加的行保存后消失。
+			_ = as.SetTaskAssetSource(req.TaskID, id, "manual", "用户在测试资产页手工新增", nil)
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}

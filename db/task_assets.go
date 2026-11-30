@@ -107,7 +107,10 @@ WHERE task.id=$1 AND task.deleted_at IS NULL
 ON CONFLICT (task_id, asset_id) DO UPDATE
 SET source=EXCLUDED.source,
     source_summary=EXCLUDED.source_summary,
-    source_node_id=COALESCE(EXCLUDED.source_node_id, task_asset_links.source_node_id)`
+    source_node_id=COALESCE(EXCLUDED.source_node_id, task_asset_links.source_node_id)
+-- 测试资产（任务创建时登记 / 人工新增）的来源不许被 agent 覆盖：一旦被改成
+-- 'agent'，它就会从「测试资产」卡片里消失，等于 agent 改动了授权边界。
+WHERE task_asset_links.source NOT IN ('task', 'manual')`
 	var result sql.Result
 	if s.tx != nil {
 		result, err = s.tx.Exec(query, taskID, assetID, source, summary, sourceNodeID)
@@ -122,7 +125,22 @@ SET source=EXCLUDED.source,
 		return err
 	}
 	if rows == 0 {
-		return fmt.Errorf("%w: task or asset association does not exist", ErrTaskAssetInvalid)
+		// 0 行有两种可能：关联不存在，或者关联是 task/manual（被上面那条 WHERE
+		// 挡住了 = 我们故意不改）。后者是正常情况，不能当错误抛给 agent。
+		var exists bool
+		q := `SELECT EXISTS(SELECT 1 FROM task_asset_links WHERE task_id=$1 AND asset_id=$2)`
+		if s.tx != nil {
+			err = s.tx.QueryRow(q, taskID, assetID).Scan(&exists)
+		} else {
+			err = s.db.QueryRow(q, taskID, assetID).Scan(&exists)
+		}
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: task or asset association does not exist", ErrTaskAssetInvalid)
+		}
+		return nil
 	}
 	return nil
 }

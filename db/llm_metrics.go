@@ -147,12 +147,34 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, since)
 		return nil, err
 	}
 
-	// 时间序列：窗口切 12 桶（1h→5min，6h→30min，24h→2h），供折线图看趋势。
-	// 桶按 epoch 对齐（不是按字符串 HH:MM 排序，跨天也不会乱）。
-	bucket := windowSec / 12
-	if bucket < 300 {
+	// 时间序列：窗口固定切 12 桶（15m→75s，1h→5min，6h→30min，24h→2h，
+	// 3d→6h，7d→14h），供折线图看趋势。桶按 epoch 对齐（不是按字符串 HH:MM
+	// 排序，跨天也不会乱）。
+	// 桶宽取整秒的「整日子倍数」（75s/5m/30m/2h/6h/14h），不要用 windowSec/12
+	// 算出来的零头：跟 epoch 对齐时零头每秒漂 1 秒，几十年下来能漂掉几小时，
+	// 最后一个桶就会显示成好几小时前（实测 7d 窗口末尾显示 10:00，实际 20:00）。
+	bucket := 300
+	switch {
+	case windowSec <= 15*60:
+		bucket = 75
+	case windowSec <= 3600:
 		bucket = 300
+	case windowSec <= 6*3600:
+		bucket = 1800
+	case windowSec <= 24*3600:
+		bucket = 7200
+	case windowSec <= 3*24*3600:
+		bucket = 21600
+	default:
+		bucket = 50400
 	}
+	// 桶按「当前时刻」往回对齐：最后一个桶必须是**正在发生的这一段**。
+	// 若按 since 往后排（since 对不齐桶边界），最后几个小时的流量会掉出 12 个
+	// 格子之外，图看起来像几小时前就停了。
+	bucketSec := int64(bucket)
+	endEpoch := (time.Now().Unix() / bucketSec) * bucketSec
+	startEpoch := endEpoch - 11*bucketSec
+	seriesSince := time.Unix(startEpoch, 0)
 	srows, err := d.QueryContext(ctx, `
 SELECT (floor(extract(epoch from ts)/$2)*$2)::bigint AS b,
        count(*),
@@ -162,7 +184,7 @@ SELECT (floor(extract(epoch from ts)/$2)*$2)::bigint AS b,
        COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
        COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
 FROM llm_records WHERE ts >= $1
-GROUP BY 1 ORDER BY 1`, since, bucket)
+GROUP BY 1 ORDER BY 1`, seriesSince, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics series: %w", err)
 	}
@@ -187,12 +209,15 @@ GROUP BY 1 ORDER BY 1`, since, bucket)
 	}
 	// 补齐完整 12 个桶（空桶补 0）：只画有数据的点，等于在两个有流量的时刻之间
 	// 假装连续，曲线会骗人。空桶必须是 0，不是缺失。
-	bucketSec := int64(bucket)
-	startEpoch := (since.Unix() / bucketSec) * bucketSec
 	perMin := float64(bucket) / 60
+	// 跨天的窗口只显示 HH:MM 会分不清是哪天（3d/7d 尤其明显），带上月日。
+	layout := "15:04"
+	if windowSec >= 24*3600 {
+		layout = "01-02 15:04"
+	}
 	for i := int64(0); i < 12; i++ {
 		epoch := startEpoch + i*bucketSec
-		p := LLMTimePoint{TS: time.Unix(epoch, 0).Format("15:04")}
+		p := LLMTimePoint{TS: time.Unix(epoch, 0).Format(layout)}
 		if a := aggs[epoch]; a != nil && a.requests > 0 {
 			p.Requests, p.Errors, p.Tokens = a.requests, a.errs, a.tokens
 			p.OutputTokens = a.outTokens

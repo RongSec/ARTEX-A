@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.55] - 2026-11-30
+
+### 变更
+
+- **测试资产回归「授权边界」语义**：卡片只取任务**创建时登记**（source=task）与
+  **人工新增**（source=manual）的资产；agent 运行期 `insert_assets` 扫到的域名/服务/
+  接口属于情报，不再出现在这张表里（去「资产」tab 看）。新增
+  `GET /api/assets?task_id=&declared=1`。
+- **LLM 折线图可调时间范围**：15m / 1h / 6h / 24h / 3d / 7d，六个窗口都固定切 12 个桶。
+- 卡片副标题改成「创建任务时登记，之后只有人工能改；执行者用 list_assets 读取」。
+
+### 修复
+
+- **URL 被降级成 IP（最小范围的真凶）**：`seedWithAuth` 建任务时只按 host 判断，
+  host 是 IP 就走 `UpsertIP`，于是 `https://140.207.94.177/path` 变成了「这个 IP」。
+  抽出 `seedAssetKind`：带 scheme 的 URL 一律登记 `service` 且值保留完整 URL，
+  裸 IP 才登记 `ip`。附单测 `TestSeedAssetKind`。
+- **测试资产被 agent 改来源**：`SetTaskAssetSource` 原来会把 task/manual 覆盖成
+  agent，导致创建时的目标从卡片里消失；现在 `WHERE source NOT IN ('task','manual')`
+  挡住，且 0 行不再误报错。
+- **人工新增的测试资产保存后消失**：`POST /api/assets` 把来源标成 `api`，不在读取
+  白名单里；改标 `manual`。
+- **资产展示丢 URL**：service 的 `ip` 是 URL 解析出的宿主机，卡片原来优先显示 ip；
+  改为 service/endpoint 优先显示完整 URL。
+- **agent 把 IP 当域名登记**：`insert_assets` 对 root_domain/subdomain 增加校验，
+  IP 或含 `://` 的值直接拒绝并提示应登记成 ip / service。
+
 ## [v0.3.16-hs.54] - 2026-11-30
 
 ### 变更

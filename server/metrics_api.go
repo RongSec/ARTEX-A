@@ -40,10 +40,14 @@ func (s *Server) activityGlobal(w http.ResponseWriter, r *http.Request, limit in
 }
 
 // llmMetricsWindows 是卡片支持的窗口（前端切换用，服务端按名字映射时长）。
+// 15m 看当下排障，7d 看趋势；窗口越长时间桶越粗（固定切 12 格）。
 var llmMetricsWindows = map[string]time.Duration{
+	"15m": 15 * time.Minute,
 	"1h":  time.Hour,
 	"6h":  6 * time.Hour,
 	"24h": 24 * time.Hour,
+	"3d":  72 * time.Hour,
+	"7d":  7 * 24 * time.Hour,
 }
 
 // llmMetrics 返回一个窗口内的 LLM 性能指标。

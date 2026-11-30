@@ -65,6 +65,7 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  LLMMetricsWindow,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -631,10 +632,12 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
-  // task-scoped view of the same endpoint — server-side paginated like `assets`
-  taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
+  // task-scoped view of the same endpoint — server-side paginated like `assets`.
+  // declared=true 只取「测试资产」：任务创建时登记 + 人工新增（source=task/manual），
+  // agent 运行期扫到的情报不进来。
+  taskAssets: (taskId: string, type = "", limit = 50, offset = 0, declared = false) =>
     get<{ count: number; total: number; assets: Asset[] }>(
-      `/assets?task_id=${encodeURIComponent(taskId)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
+      `/assets?task_id=${encodeURIComponent(taskId)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}${declared ? "&declared=1" : ""}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
   // DSL search scoped to a task — the backend forces the task_id filter, so it
   // always stays within that task's assets (same DSL grammar as `searchAssets`).
@@ -898,7 +901,8 @@ export const api = {
   },
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
   // 仪表盘 LLM 指标：window = 1h | 6h | 24h
-  llmMetrics: (window: "1h" | "6h" | "24h") =>
+  // 窗口：15m 看排障现场，1h/6h 看当天，24h/3d/7d 看趋势（服务端固定切 12 个桶）。
+  llmMetrics: (window: LLMMetricsWindow) =>
     get<{ window: string; metrics: import("./types").LLMMetrics }>(`/llm/metrics?window=${window}`),
   // Reverse-paginated session history. session = "main" | "plan" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.

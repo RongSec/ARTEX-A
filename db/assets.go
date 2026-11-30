@@ -1227,6 +1227,62 @@ FROM assets WHERE $1 = ANY(task_ids)`
 	return assets, nil
 }
 
+// DeclaredTaskAssetSources 是「测试资产」的来源白名单。
+//
+// 语义（用户口径）：测试资产 = 任务创建时登记的目标（source='task'，由
+// 任务目标/描述/资产输入框初始化）+ 人工在页面上加的（source='manual'）。
+// Agent 运行期通过 insert_assets 扫到的资产属于情报，不属于授权边界：它们
+// 落在 source='agent'，自动关联的落 'system'，都不该出现在这张表里。
+var DeclaredTaskAssetSources = []string{"task", "manual"}
+
+// QueryDeclaredTaskAssets 只取测试资产生（source in task/manual）。
+// 与 QueryByTask 的区别仅在来源过滤：那条路是「任务相关的全部资产」，用于
+// 资产 tab / 覆盖度；这条给「测试资产」卡片，只认创建时与人工录入。
+func (s *AssetStore) QueryDeclaredTaskAssets(taskID int64, typ string, limit, offset int) ([]*Asset, int, error) {
+	q := `SELECT id, type, company_id, array_to_json(task_ids)::text,
+       COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
+       COALESCE(c_segment::text,''), port,
+       COALESCE(icp,''), array_to_json(bound_domains)::text, array_to_json(open_ports)::text, COALESCE(record_type,''),
+       array_to_json(record_value)::text, COALESCE(bundle_id,''), COALESCE(app_name,''),
+       COALESCE(category,''), COALESCE(app_description,''), COALESCE(app_icp,''),
+       COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
+       COALESCE(favicon_mmh3,''), status_code, content_length,
+       COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
+       COALESCE(method,''), array_to_json(params)::text, extra, last_seen::text
+FROM assets a
+JOIN task_asset_links l ON l.asset_id=a.id AND l.task_id=$1
+WHERE l.source = ANY($2::text[])`
+	args := []any{taskID, DeclaredTaskAssetSources}
+	if typ != "" {
+		args = append(args, typ)
+		q += fmt.Sprintf(` AND a.type = $%d`, len(args))
+	}
+	rows, err := s.db.Query(q+pageClause(&args, limit, offset), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	assets, err := scanAssets(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
+		return nil, 0, err
+	}
+	var total int
+	cq := `SELECT count(*) FROM task_asset_links l JOIN assets a ON a.id=l.asset_id
+WHERE l.task_id=$1 AND l.source = ANY($2::text[])`
+	cargs := []any{taskID, DeclaredTaskAssetSources}
+	if typ != "" {
+		cargs = append(cargs, typ)
+		cq += ` AND a.type = $3`
+	}
+	if err := s.db.QueryRow(cq, cargs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return assets, total, nil
+}
+
 func (s *AssetStore) CountByTask(taskID int64, typ string) (int, error) {
 	q := `SELECT count(*) FROM assets WHERE $1 = ANY(task_ids)`
 	args := []any{taskID}

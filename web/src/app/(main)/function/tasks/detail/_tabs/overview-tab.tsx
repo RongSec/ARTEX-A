@@ -1081,6 +1081,9 @@ type TaskAssetRow = {
 
 // assetTarget 取资产的展示值：IP 优先，其次 URL、域名。
 function assetTarget(a: Asset): string {
+  // service 的 ip 是 URL 解析出来的宿主机，填的是 IP 时优先显示 URL ——
+  // 「https://140.207.94.177」被显示成「140.207.94.177」就是最小范围丢失的观感来源。
+  if ((a.type === "service" || a.type === "endpoint") && a.url) return a.url;
   return a.ip || a.url || a.domain || a.root_domain || "";
 }
 
@@ -1107,11 +1110,11 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const r = await api.taskAssets(taskId, "", 200, 0);
+      // declared=1：只取任务创建时登记 + 人工新增的资产。测试资产是授权边界，
+      // 不是情报仓库——agent 运行期扫到的域名/接口不在这张表里（它们去资产 tab）。
+      const r = await api.taskAssets(taskId, "", 200, 0, true);
       const list = (r.assets ?? [])
-        // 接口（type=endpoint）不是「测试资产」：它是我打过的路径，属于情报/流量，
-        // 不是授权目标。历史上 agent 会把扫到的每个接口都 insert_assets 进来，
-        // 结果这张表全是 URL。这里只列目标实体（域名/IP/服务/应用）。
+        // 兜底：接口（endpoint）永远不算测试资产。
         .filter((a) => a.type !== "endpoint")
         .map((a) => {
           const auth = (a.auth ?? [])[0] ?? {};
@@ -1193,7 +1196,9 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <TargetIcon className="size-4 text-emerald-500" /> 测试资产
-          <span className="text-muted-foreground text-xs font-normal">（本任务的资产与凭据，执行者用 list_assets 读取）</span>
+          <span className="text-muted-foreground text-xs font-normal">
+            （创建任务时登记，之后只有人工能改；执行者用 list_assets 读取）
+          </span>
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">

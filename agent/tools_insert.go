@@ -253,6 +253,27 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				var id int64
 				var err error
 
+				// 域名类资产不接受 IP / URL：模型偶尔把 140.207.94.177 当 subdomain、
+				// 把 https://… 当 root_domain 塞进来，库里就多出一堆假域名。
+				if typ == "root_domain" || typ == "subdomain" {
+					d := strings.TrimSpace(item.Domain)
+					if d == "" {
+						errs = append(errs, errEntry{Index: i, Error: typ + " 缺少 domain"})
+						continue
+					}
+					if net.ParseIP(d) != nil || strings.Contains(d, "://") {
+						target := "ip"
+						if strings.Contains(d, "://") {
+							target = "service（url 传完整 URL）"
+						}
+						errs = append(errs, errEntry{
+							Index: i,
+							Error: fmt.Sprintf("%s 无效：%q 不是域名，应登记为 %s", typ, d, target),
+						})
+						continue
+					}
+				}
+
 				switch typ {
 				case "root_domain":
 					id, err = t.as.UpsertRootDomain(db.UpsertRootDomainReq{
