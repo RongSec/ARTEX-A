@@ -13,6 +13,20 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// declaredAssetKey 是「同一个资产」的比对键：类型 + 该类型的主键值。
+// 用于判断 agent 这次 upsert 会不会碰到人工维护的测试资产。
+func declaredAssetKey(typ, ip, url, domain string) string {
+	switch typ {
+	case "ip":
+		return "ip|" + strings.TrimSpace(ip)
+	case "service", "endpoint":
+		return "service|" + strings.TrimRight(strings.TrimSpace(url), "/")
+	case "root_domain", "subdomain":
+		return "domain|" + strings.ToLower(strings.TrimSpace(domain))
+	}
+	return typ + "|"
+}
+
 // assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
 // URL 的 host 会拆出归类，使「只带 URL」的服务/端点资产也能被 域名/IP 规则命中。
 func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string) {
@@ -227,6 +241,22 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 
+			// 「测试资产」是人工维护的授权边界：任务创建时登记 + 人工新增的资产，
+			// agent 只能读、不能改（含追加凭据）。这里先把它们的 key 取出来，
+			// 后面 upsert 时对这些资产不传 auth —— Upsert 的 auth 是合并语义，
+			// 一旦传了就等于 agent 往人工填的账号密码里塞东西。
+			declared := map[string]bool{}
+			if taskID > 0 {
+				if list, _, derr := t.as.QueryDeclaredTaskAssets(taskID, "", 500, 0); derr == nil {
+					for _, as := range list {
+						declared[declaredAssetKey(as.Type, as.IP, as.URL, as.Domain)] = true
+					}
+				}
+			}
+			isDeclared := func(typ string, it assetInputItem) bool {
+				return declared[declaredAssetKey(typ, it.IP, it.URL, it.Domain)]
+			}
+
 			// 资产闸门规则一次性载入；读取失败则跳过判定（不阻断插入）。
 			// 拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
 			blockRules, _ := t.as.ListAssetInterceptRules()
@@ -311,6 +341,12 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					})
 
 				case "service":
+					// 测试资产（人工维护）只读：auth 不跟，避免 agent 往人工填的
+					// 账号密码里合并条目。其余字段（技术栈/标题）照常丰富。
+					auth := item.Auth
+					if isDeclared(typ, item) {
+						auth = nil
+					}
 					// distinguish HTTP vs other by presence of url
 					if item.URL != "" {
 						// agent may send "ip" or "service_ip" for the enrichment IP; accept both
@@ -325,7 +361,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							ContentLength: item.ContentLength,
 							PageTitle:     item.PageTitle,
 							FaviconMMH3:   item.FaviconMMH3,
-							Auth:          item.Auth,
+							Auth:          auth,
 							IP:            svcIP,
 							TaskID:        taskID,
 						})
@@ -335,7 +371,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							IP:          item.IP,
 							Port:        item.Port,
 							ServiceName: item.ServiceName,
-							Auth:        item.Auth,
+							Auth:        auth,
 							TaskID:      taskID,
 						})
 					}
