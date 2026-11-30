@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.56] - 2026-11-30
+
+### 修复
+
+- **agent 仍能给测试资产追加凭据**：`insert_assets` 对 service 类型带 `auth`，
+  Upsert 是合并语义，等于 agent 往人工填的账号密码里塞条目。现在先取该任务的
+  测试资产 key 集合（`QueryDeclaredTaskAssets`），命中时不传 `auth`——人工维护
+  的部分对 agent 只读。技术栈/标题等描述字段照常丰富。
+
 ## [v0.3.16-hs.55] - 2026-11-30
 
 ### 变更
