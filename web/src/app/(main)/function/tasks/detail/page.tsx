@@ -414,7 +414,7 @@ function TaskDetailInner() {
             </TooltipTrigger>
             <TooltipContent>
               {task.reader_visible
-                ? "阅读者可见：其它项目的阅读者可以把本任务当参考（命中后给本任务挂 hint）"
+                ? "阅读者可见：其它项目的阅读者可以把本任务当参考；采纳后的 hint 挂在它们自己正在跑的任务上，不落在本任务"
                 : "阅读者不可见：其它项目的阅读者看不到本任务；本项目内跨任务阅读不受影响"}
             </TooltipContent>
           </Tooltip>

@@ -410,7 +410,8 @@ function CreateProjectDialog({
               <Switch checked={visible} onCheckedChange={setVisible} />
             </label>
             <p className="text-muted-foreground text-xs">
-              开启后本项目的任务可以被其它项目的阅读者读到。改这里会连带修改本项目下所有任务，单个任务可再单独关掉。
+              开启后本项目的任务可以被其它项目的阅读者当参考（它们把可复用打法采纳到自己正在跑的任务上）。
+              改这里会连带修改本项目下所有任务，单个任务可再单独关掉。
             </p>
             <label className="flex items-center justify-between gap-3 text-sm">
               <span>只出一个项目报告（汇总）</span>
