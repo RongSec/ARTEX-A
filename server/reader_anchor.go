@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,6 +80,12 @@ func (s *Server) buildReaderAnchors(ctx context.Context, now time.Time) ([]reade
 	}
 	var out []readerAnchor
 	for _, rt := range running {
+		// DB 只能给出「已准入、没排队、没暂停、非终态」的候选，里面还混着
+		// 重启前「已认领未准入」和崩溃残留的行；真给它们起阅读者只是白烧一轮
+		// 模型，所以再按 engine 实况确认一次。
+		if !s.taskLive(rt.ID) {
+			continue
+		}
 		// 10 分钟节流：还没到窗口就跳过，不查库、不比对。
 		if rt.LastReaderAt.Valid && now.Sub(rt.LastReaderAt.Time) < readerAnchorInterval {
 			continue
@@ -181,6 +188,27 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 		TaskID: rt.ID, ProjectID: rt.ProjectID, TaskName: rt.Name,
 		Surface: keys, LinkedIDs: linkedHit, Cands: need, Scopes: scopes,
 	}, true
+}
+
+// taskLive 判断任务是不是真的在跑：engine 已启动，或它正占着并发槽。
+//
+// 为什么需要这一步：`RunningTaskRefs` 的 SQL 只能按库里的状态挑候选（非终态 +
+// 没排队 + 没暂停），服务重启后遗留的「已认领未准入」行、崩溃残留行都长这样，
+// 但它们没有引擎在跑。给它们起锚点阅读＝白烧一轮模型、还白白占掉 tick 配额
+// （一轮最多 3 个锚点）。engine 不可用（测试里手工构造的 Server）时按存活处理，
+// 保持旧行为。
+func (s *Server) taskLive(taskID int64) bool {
+	if s == nil || s.engine == nil {
+		return true
+	}
+	id := strconv.FormatInt(taskID, 10)
+	if s.engine.Started(id) {
+		return true
+	}
+	if t, ok := s.m.Task(id); ok && t != nil {
+		return s.occupiesConcurrencySlot(t)
+	}
+	return false
 }
 
 // adoptedSourceIDs 返回本任务 adopt 过的来源任务 id（只取 out 方向）。

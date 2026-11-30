@@ -953,15 +953,27 @@ type RunningTaskRef struct {
 	LastReaderAt sql.NullTime
 }
 
-// RunningTaskRefs 返回所有正在运行（status='running'、未删除）的任务。
+// RunningTaskRefs 返回「已准入、正在跑」的任务候选（未删除、非终态、未排队、未暂停）。
 //
 // 为什么查库而不是用 Manager 的内存表：暂停、排队、刚唤醒、刚好在两次唤醒之间
 // 的任务在内存表里是缺的，而「给当前任务挂 Hint」必须覆盖这类边界状态——挂不上
 // 等于这一轮白判。
+//
+// 为什么不再用 status='running'：批量下发（queue_mode='project_batch'）的任务
+// 准入时跑 ApplyTaskAdmission(..., status, status, ...)，DB status 停在 'created'
+// 直到跑完才翻 done —— 全程没有 'running' 这一站（V16 实测：4 个任务在跑，库里
+// status='running' 的行数是 0）。按 status 过滤会让锚点阅读者永远拿不到锚点，
+// 阅读者整个功能静默失效。改成「非终态 + 没排队 + 没暂停」，再由调用方用
+// engine 实况确认（见 server.buildReaderAnchors 的 taskLive）。
 func (d *DB) RunningTaskRefs(ctx context.Context) ([]RunningTaskRef, error) {
 	rows, err := d.QueryContext(ctx, `
 SELECT id, COALESCE(project_id,0), COALESCE(NULLIF(name,''), description), reader_last_at
-FROM tasks WHERE status='running' AND deleted_at IS NULL ORDER BY id`)
+FROM tasks
+WHERE deleted_at IS NULL
+  AND status NOT IN ('done','failed','timeout')
+  AND queued = false
+  AND paused = false
+ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

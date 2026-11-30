@@ -1145,3 +1145,42 @@ func TestBackfillReaderVisibleV16(t *testing.T) {
 	}
 	_ = ctx
 }
+
+// TestRunningTaskRefsAdmittedCreated 守一个会让阅读者整体静默失效的坑：
+// 批量任务（queue_mode='project_batch'）准入时 ApplyTaskAdmission 传的是
+// 当前 status，DB 里全程停在 'created'，跑完才翻 done——没有 'running' 这一站。
+// 锚点候选若按 status='running' 过滤，就永远拿不到锚点（V16 实测：4 个任务在跑、
+// status='running' 的行数 0，阅读者一次都没触发）。
+func TestRunningTaskRefsAdmittedCreated(t *testing.T) {
+	s, pg := newInsightTestPG(t)
+	ctx := context.Background()
+	pid := intelLinkProject(t, pg, "running-refs", true)
+	_, live := intelLinkTask(t, s, pg, pid, "live")
+	_, queued := intelLinkTask(t, s, pg, pid, "queued")
+	if _, err := pg.Exec(`UPDATE tasks SET queued=true, queue_mode='project_batch' WHERE id=$1`, queued); err != nil {
+		t.Fatal(err)
+	}
+	// 确认前提：这条「在跑」的任务，库里状态确实是 created（不是 running）。
+	var st string
+	if err := pg.QueryRow(`SELECT status FROM tasks WHERE id=$1`, live).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "created" {
+		t.Fatalf("测试前提不成立：status=%q（预期 created）", st)
+	}
+
+	refs, err := pg.RunningTaskRefs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int64]bool{}
+	for _, r := range refs {
+		seen[r.ID] = true
+	}
+	if !seen[live] {
+		t.Fatalf("已准入未终态的任务(%d)必须进锚点候选，got %+v", live, refs)
+	}
+	if seen[queued] {
+		t.Fatalf("排队中的任务(%d)不应进锚点候选", queued)
+	}
+}

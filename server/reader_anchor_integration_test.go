@@ -40,8 +40,10 @@ func TestBuildReaderAnchorsFromIntelDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	runningID, sourceID := mustTaskID(t, running.ID), mustTaskID(t, source.ID)
-	// 只有 running 的任务才是锚点；source 保持 created（它是「旧任务」）。
-	if _, err := m.pg.Exec(`UPDATE tasks SET status='running' WHERE id=$1`, runningID); err != nil {
+	// V16：锚点不再看 status='running'（批量任务在跑时库里仍是 created），而是
+	// 「非终态 + 没排队 + 没暂停 + engine 在跑」。这里把 source 置成 done 来模拟
+	// 「三个月前测完的旧任务」——它只能当候选，不能当锚点。
+	if _, err := m.pg.Exec(`UPDATE tasks SET status='done' WHERE id=$1`, sourceID); err != nil {
 		t.Fatal(err)
 	}
 
