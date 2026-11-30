@@ -1,11 +1,15 @@
 package server
 
 // T06 批量下发：POST /api/projects/{id}/batch-tasks。
+//
 // 拆行（handler 层）→ 逐行走现成建任务内部逻辑（CreateTaskWithOptions 带
-// ProjectID）→ 建后**不调 launchTask**，改 EnqueueTaskProjectBatch 落
-// queued=true ∧ queue_mode='project_batch' → 任务停在「待项目调度」，由
-// T07 projectDispatcher 按项目额度认领放行。不造第二套等待态：等待态就是
-// 原版队列三元组（queued/queued_at/queue_mode），只是 mode 值换了消费方。
+// ProjectID）→ 建后**不调 launchTask**，改 EnqueueTask(bootstrap) 落
+// queued=true + queue_mode='bootstrap'，任务停在原生队列里；放行由
+// reconcileConcurrency 统一负责（项目并发额度在它内部按项目判）。
+//
+// V17 之前这里写的是 queue_mode='project_batch' + 独立 dispatcher 认领，等于
+// 另起一条调度轨道——两套口径对不上（任务在跑、DB status 还是 created，
+// 阅读者因此瞎了一阵）。现在批量任务就是普通任务，只有一条准入路径。
 
 import (
 	"encoding/json"
@@ -166,7 +170,9 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		if req.Common.SeedFirstIntent != nil && *req.Common.SeedFirstIntent {
 			s.seedFirstIntent(t)
 		}
-		if err := s.m.EnqueueTaskProjectBatch(t.ID); err != nil {
+		// V17：批量任务就是普通任务，入队走原生 EnqueueTask（bootstrap=首轮拆解），
+		// 放行交给 reconcileConcurrency（它在项目额度内按 FIFO 补位）。
+		if err := s.m.EnqueueTask(t.ID, "bootstrap"); err != nil {
 			failed = append(failed, target)
 			continue
 		}

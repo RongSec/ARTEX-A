@@ -676,6 +676,9 @@ export interface ChatAttachment {
 
 export interface Activity {
   seq: number;
+  /** 全局活动流（不限任务）才带：这条活动属于哪个任务，用于点击跳转。 */
+  task_id?: number;
+  task_name?: string;
   intent_id?: string;
   worker: string; // session owner: planner | mainagent | work#1 ...
   ts: string;
@@ -2420,4 +2423,42 @@ export interface HostInstallJob {
   started_at: string;
   finished_at?: string;
   error?: string;
+}
+
+
+// ---- LLM 性能指标（仪表盘卡片）----
+export interface LLMWindowMetrics {
+  window_seconds: number;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  tokens_per_min: number;
+  requests_per_min: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  latency_p50_ms: number;
+  latency_p95_ms: number;
+  latency_max_ms: number;
+}
+
+export interface LLMModelMetrics {
+  model: string;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  tokens: number;
+  latency_p95_ms: number;
+}
+
+export interface LLMErrorBucket {
+  message: string;
+  count: number;
+}
+
+export interface LLMMetrics {
+  summary: LLMWindowMetrics;
+  by_model: LLMModelMetrics[];
+  top_errors: LLMErrorBucket[];
 }

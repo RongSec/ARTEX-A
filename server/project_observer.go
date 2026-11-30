@@ -798,6 +798,7 @@ func (s *Server) seedProjectTools() {
 	s.upgradeReaderPromptV15()
 	s.reconcileReaderTriggerV15()
 	s.backfillReaderVisibleV16()
+	s.adoptOrphanTasksV17()
 
 	// V4 安全面：只读总结型 agent 剥离执行底座（tool_base='none'，装配层不再注入
 	// DefaultTools，见 agent/chat.go chatBaseTools——reader 触发会话实测 21 次
@@ -929,6 +930,32 @@ const readerVisibleBackfillFlag = "reader_visible_backfill_v16"
 //
 // 只回填一次（flag 管住），并且以项目为准：项目 reader_enabled=true → 项目与
 // 其下所有任务 reader_visible=true。全新库没有存量行，这一步是空转。
+// adoptOrphanTasksV17 把没有项目归属的历史任务收养到「未分类」项目（V17）。
+//
+// 用户口径：项目只是任务的集合和下发层，任务必须挂在项目上——「未分组」不是
+// 一种状态，就是一个普通项目。落地方式：启动时把 project_id IS NULL 的行写进
+// 未分类项目，项目视图里它就是一行普通项目，增删改查同一套动作，不再需要任何
+// 特殊分支。Run 一次即可，新建任务的入口本来就会落 EnsureUncategorizedProject。
+func (s *Server) adoptOrphanTasksV17() {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	p, err := pg.EnsureUncategorizedProject()
+	if err != nil || p == nil {
+		log.Printf("[projects] 未分类项目不可用，跳过孤儿任务收养: %v", err)
+		return
+	}
+	n, err := pg.AdoptOrphanTasks(p.ID)
+	if err != nil {
+		log.Printf("[projects] 收养未分组任务失败: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[projects] 已把 %d 个无项目任务归入「%s」(%d)", n, p.Name, p.ID)
+	}
+}
+
 func (s *Server) backfillReaderVisibleV16() {
 	pg := s.m.pg
 	if pg == nil {

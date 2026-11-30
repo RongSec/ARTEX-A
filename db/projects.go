@@ -381,8 +381,8 @@ func derefBool(b *bool) bool { return b != nil && *b }
 // 后投影会按新项目重建，情报表也会在新任务收官时重抽。
 //
 // tasks.project_id 的 FK 是 ON DELETE SET NULL：默认任务保留、归属自动摘除。
-// 其 queued 的 project_batch 任务由此变为 project_id IS NULL，dispatcher 与
-// reconcile（跳过 project_batch）都认不到它，停在队列里等待人工处置。
+// 摘下来的排队任务下次启动会被「未分类」项目收养（见 AdoptOrphanTasks），
+// 不会变成谁都认不到的孤儿行。
 func (d *DB) DeleteProject(id int64) error {
 	_, err := d.DeleteProjectWithReports(id, false)
 	return err
@@ -505,73 +505,6 @@ ORDER BY id`, projectID)
 	return out, rows.Err()
 }
 
-// ProjectBatchQueuedCount 返回某项目当前排队等待项目调度的批量任务数
-// （dispatcher 计算本 tick 放行量的分子；条件与 PendingBatchProjectIDs/
-// ProjectBatchHeadID 一致，三者对「什么算批量排队行」的口径必须同步改）。
-func (d *DB) ProjectBatchQueuedCount(projectID int64) (int, error) {
-	var n int
-	err := d.QueryRow(`SELECT count(*) FROM tasks
-WHERE project_id=$1 AND deleted_at IS NULL AND queued=true AND paused=false
-  AND queue_mode='project_batch' AND status NOT IN ('done','failed','timeout')`, projectID).Scan(&n)
-	return n, err
-}
-
-// PendingBatchProjectIDs 返回「有排队中的批量任务、且项目 active」的项目 id
-// 集（dispatcher 每 tick 的遍历入口；量小——项目是人工建的分组单位）。
-// 归档项目不出现在这里：其排队任务停在队列等人工处置，dispatcher 不认领。
-func (d *DB) PendingBatchProjectIDs() ([]int64, error) {
-	rows, err := d.Query(`SELECT DISTINCT t.project_id FROM tasks t
-JOIN projects p ON p.id = t.project_id
-WHERE t.deleted_at IS NULL AND t.queued=true AND t.paused=false
-  AND t.queue_mode='project_batch'
-  AND t.status NOT IN ('done','failed','timeout')
-  AND p.status='active'
-ORDER BY t.project_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
-}
-
-// ProjectBatchHeadID 用一条条件 UPDATE 原子认领该项目批量队列的队首
-// （queued_at ASC，NULLS LAST 兜旧行；同秒并列按 id 稳定）：把 queued 翻成
-// false、queue_mode 改写为 bootstrap、清 queued_at，RETURNING id。
-// 认领条件里带项目 active 谓词：pending 扫描与实际认领之间项目可能被人
-// 归档，条件 UPDATE 把 TOCTOU 窗口压没。
-//
-// 为什么要「认领」而不是「读队首再放行」：等待态若保持 queued=true，原版
-// reconcileConcurrency 的盲补循环会在下个 tick 把它按普通排队行捞走（绕过
-// 项目闸）。两道保险：①reconcile 收集循环显式跳过 queue_mode='project_batch'
-// （server/goals.go）；②Step 在 concMu 内做本条原子 UPDATE——「检查项目额度
-// + 认领队首」压进一个不交错的动作，认领后 queued=false，谁都当它是普通
-// bootstrap 行。返回 0 表示该项目无可认领任务。
-func (d *DB) ProjectBatchHeadID(projectID int64) (int64, error) {
-	var id int64
-	err := d.QueryRow(`UPDATE tasks SET queued=false, queue_mode='bootstrap', queued_at=NULL
-WHERE id = (
-	SELECT id FROM tasks
-	WHERE project_id=$1 AND deleted_at IS NULL AND queued=true AND paused=false
-	  AND queue_mode='project_batch' AND status NOT IN ('done','failed','timeout')
-	  AND EXISTS (SELECT 1 FROM projects p WHERE p.id=$1 AND p.status='active')
-	ORDER BY queued_at ASC NULLS LAST, id ASC
-	LIMIT 1
-)
-RETURNING id`, projectID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return id, err
-}
-
 // ---------- 未分类项目（创建任务必须归属项目） ----------
 
 // UncategorizedProjectName 是「创建任务时没选项目」的兜底归属项目名。
@@ -634,4 +567,25 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
 		return nil, err
 	}
 	return p, nil
+}
+
+// AdoptOrphanTasks 把没有项目归属的任务收养到一个具体项目下（V17）。
+//
+// 用户口径：项目只是任务的集合与下发层，任务必须挂在项目上——所以不存在
+// 「未分组」这种特殊状态，project_id 为空的行直接归到「未分类」项目里，
+// 于是项目视图里它就是一行普通项目，增删改查走同一套动作。
+//
+// 返回被收养的行数。只在启动时调用一次（新建任务的三条入口本来就会落到
+// EnsureUncategorizedProject，不会产生新的孤儿行）。
+func (d *DB) AdoptOrphanTasks(projectID int64) (int64, error) {
+	if projectID <= 0 {
+		return 0, nil
+	}
+	res, err := d.Exec(`UPDATE tasks SET project_id=$1
+WHERE project_id IS NULL AND deleted_at IS NULL`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

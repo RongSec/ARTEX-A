@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -110,44 +109,6 @@ func (m *Manager) AttachTaskProject(id string, projectID *int64) (changed []int6
 		changed = append(changed, newPID)
 	}
 	return changed, nil
-}
-
-// EnqueueTaskProjectBatch 是批量下发专用入队（T06）：持久层写
-// queued=true + queue_mode='project_batch'，并同步内存 handle 的 FIFO 排序键。
-// queue_mode 列无 CHECK（schema.sql:517 实测），自定义值直接可用；原版
-// EnqueueTask/ApplyTaskAdmission 只认 bootstrap/resume（传别的会报错或被
-// CASE 吞成 resume），故独立小函数、不复用不改它们（零回归）。
-// 消费方是 projectDispatcher.Step（T07）；原版 reconcileConcurrency 把这行
-// 当普通排队行看待，但 dispatcher 在同 tick 的 concMu 临界区内抢先「认领+
-// 准入」，认领后 queued=false，reconcile 再也看不到它——项目闸由此成立。
-func (m *Manager) EnqueueTaskProjectBatch(id string) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	res, err := m.pg.Exec(`UPDATE tasks
-		SET queued=true, queued_at=now(), queue_mode='project_batch'
-		WHERE id=$1 AND deleted_at IS NULL`, n)
-	if err != nil {
-		return err
-	}
-	if k, _ := res.RowsAffected(); k == 0 {
-		return errors.New("task is unavailable for enqueue")
-	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		// queued_at 语义是「刚写 now()」——内存排序键直接取当前时刻 unix nano，
-		// 与 DB 值误差微秒级；同批任务的 FIFO 先后由写入顺序保证，稳定可用。
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Queued = true
-			state.QueueMode = "project_batch"
-			state.QueuedAt = time.Now().UnixNano()
-		})
-	}
-	m.mu.Unlock()
-	return nil
 }
 
 // --- HTTP handlers ---
@@ -363,8 +324,8 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// projectOccupiedSlots 数一个项目当前占并发槽的任务数（与 projectDispatcher
-// 的 projRunning 同口径：queued/paused/终态不计，engine 在跑或正在等模型才算）。
+// projectOccupiedSlots 数一个项目当前占并发槽的任务数（与 reconcileConcurrency
+// 的占地口径同源：queued/paused/终态不计，engine 在跑或正在等模型才算）。
 // 不加 concMu：这里只用于「恢复多少个」的预算估算，真正的准入仍由
 // dispatcher / admitTaskWhen 在锁内逐条判定，估多了也不会超发。
 func (s *Server) projectOccupiedSlots(projectID int64) int {

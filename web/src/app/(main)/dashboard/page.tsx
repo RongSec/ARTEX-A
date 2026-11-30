@@ -9,6 +9,7 @@ import {
   ArrowUpRightIcon,
   BugIcon,
   ClockIcon,
+  GaugeIcon,
   NetworkIcon,
   ShieldCheckIcon,
   TargetIcon,
@@ -28,6 +29,7 @@ import type {
   ConvTokenSummary,
   Finding,
   InterceptPending,
+  LLMMetrics,
   LLMProfile,
   MCPServer,
   Settings,
@@ -147,6 +149,10 @@ export default function DashboardPage() {
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  // LLM 性能指标（失败率/延迟分位/吞吐/按模型）：独立于 token 卡片的取数，
+  // 窗口切换只重拉这一块，不动其它卡片。
+  const [perfWindow, setPerfWindow] = React.useState<"1h" | "6h" | "24h">("1h");
+  const [perf, setPerf] = React.useState<LLMMetrics | null>(null);
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
@@ -282,6 +288,20 @@ export default function DashboardPage() {
     () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
     [findings],
   );
+
+  // LLM 性能指标：跟着窗口走；失败静默（仪表盘不该因为一个聚合接口挂掉而空白）。
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .llmMetrics(perfWindow)
+      .then((r) => {
+        if (alive) setPerf(r.metrics);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [perfWindow]);
 
   const recentActivity = React.useMemo(
     () =>
@@ -844,6 +864,128 @@ export default function DashboardPage() {
         </div>
       </Card>
 
+      {/* ── LLM 性能条：失败率/吞吐/延迟分位 + 错误 Top + 按模型 ── */}
+      <Card className="p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold">
+            <GaugeIcon className="size-3.5 text-muted-foreground" />
+            LLM 性能
+            <span className="text-[10px] font-normal text-muted-foreground">
+              最近 {perfWindow}
+              {perf ? ` · ${perf.summary.requests} 次调用` : ""}
+            </span>
+          </div>
+          <div className="flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
+            {(["1h", "6h", "24h"] as const).map((w) => (
+              <button
+                type="button"
+                key={w}
+                onClick={() => setPerfWindow(w)}
+                className={cn(
+                  "rounded px-2 py-0.5 text-[9px] font-medium transition-colors",
+                  perfWindow === w
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {w}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {!perf || perf.summary.requests === 0 ? (
+          <div className="py-3 text-center text-xs text-muted-foreground">该窗口内没有模型调用</div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[
+                {
+                  label: "吞吐",
+                  value: `${Math.round(perf.summary.tokens_per_min)} tok/min`,
+                  sub: `${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
+                  tone: "text-blue-400",
+                },
+                {
+                  label: "失败率",
+                  value: `${(perf.summary.error_rate * 100).toFixed(1)}%`,
+                  sub: `${perf.summary.errors}/${perf.summary.requests} 失败`,
+                  tone:
+                    perf.summary.error_rate > 0.1
+                      ? "text-destructive"
+                      : perf.summary.error_rate > 0.02
+                        ? "text-amber-400"
+                        : "text-emerald-400",
+                },
+                {
+                  label: "延迟 P50",
+                  value: `${perf.summary.latency_p50_ms} ms`,
+                  sub: `最大 ${perf.summary.latency_max_ms} ms`,
+                  tone: "text-foreground",
+                },
+                {
+                  label: "延迟 P95",
+                  value: `${perf.summary.latency_p95_ms} ms`,
+                  sub: perf.summary.latency_p95_ms > 60_000 ? "长尾偏高" : "正常",
+                  tone: perf.summary.latency_p95_ms > 60_000 ? "text-amber-400" : "text-emerald-400",
+                },
+              ].map((it) => (
+                <div key={it.label} className="rounded-lg border bg-muted/20 px-3 py-2">
+                  <div className="text-[10px] text-muted-foreground">{it.label}</div>
+                  <div className={cn("mt-0.5 text-lg font-semibold tabular-nums", it.tone)}>{it.value}</div>
+                  <div className="text-[9px] text-muted-foreground">{it.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div>
+                <div className="mb-1 text-[10px] font-medium text-muted-foreground">按模型</div>
+                <div className="divide-y rounded-lg border">
+                  {perf.by_model.slice(0, 5).map((m) => (
+                    <div key={m.model} className="flex items-center justify-between gap-2 px-2 py-1.5 text-[10px]">
+                      <span className="truncate font-mono">{m.model}</span>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {m.requests} 次 · P95 {m.latency_p95_ms}ms ·{" "}
+                        <span
+                          className={cn(
+                            m.error_rate > 0.1
+                              ? "text-destructive"
+                              : m.error_rate > 0.02
+                                ? "text-amber-400"
+                                : "text-emerald-400",
+                          )}
+                        >
+                          {(m.error_rate * 100).toFixed(1)}%
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-medium text-muted-foreground">错误 Top</div>
+                <div className="divide-y rounded-lg border">
+                  {perf.top_errors.length === 0 ? (
+                    <div className="px-2 py-2 text-[10px] text-muted-foreground">无失败调用</div>
+                  ) : (
+                    perf.top_errors.slice(0, 5).map((e, i) => (
+                      <div key={i} className="flex items-start justify-between gap-2 px-2 py-1.5 text-[10px]">
+                        <span className="min-w-0 flex-1 break-all text-muted-foreground">{e.message}</span>
+                        <span className="shrink-0 font-semibold tabular-nums">{e.count}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+            <p className="mt-2 text-[9px] text-muted-foreground">
+              首字耗时（TTFT）当前没有采集：llm_records 只记整次调用耗时，要看需要先在采集侧加列。
+            </p>
+          </>
+        )}
+      </Card>
+
       {/* ── Row 3: 活动流 | 发现 ── */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         {/* 活动流 */}
@@ -858,7 +1000,8 @@ export default function DashboardPage() {
                 {activity.filter((a) => a.kind !== "usage").length} 条事件
               </span>
               <Link
-                href="/function/tasks"
+                href="/function/projects"
+                prefetch={false}
                 className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
               >
                 查看任务 <ArrowUpRightIcon className="size-3" />
@@ -882,8 +1025,9 @@ export default function DashboardPage() {
             {recentActivity.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground">暂无活动记录</div>
             ) : (
-              recentActivity.map((a) => (
-                <div key={a.seq} className="flex gap-2.5 py-2">
+              recentActivity.map((a) => {
+                const row = (
+                  <div className="flex gap-2.5 py-2">
                   <span
                     className={cn(
                       "shrink-0 self-start rounded border px-1.5 py-0.5 font-mono text-[9px]",
@@ -894,6 +1038,11 @@ export default function DashboardPage() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[11px] font-medium">{kindLabel(a)}</div>
+                    {a.task_name ? (
+                      <div className="text-[9px] text-muted-foreground/80">
+                        #{a.task_id} {a.task_name}
+                      </div>
+                    ) : null}
                     <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{a.summary}</div>
                   </div>
                   <div className="shrink-0 text-right">
@@ -902,8 +1051,23 @@ export default function DashboardPage() {
                     </Badge>
                     <div className="mt-0.5 text-[9px] tabular-nums text-muted-foreground">{fmtRel(a.ts)}</div>
                   </div>
-                </div>
-              ))
+                  </div>
+                );
+                // 全局流带 task_id：整行可点，直接进那个任务的详情（否则只是展示）。
+                return a.task_id ? (
+                  <Link
+                    key={a.seq}
+                    href={`/function/tasks/detail?id=${a.task_id}`}
+                    prefetch={false}
+                    className="block rounded transition-colors hover:bg-muted/30"
+                    title={a.task_name ? `打开任务 #${a.task_id} ${a.task_name}` : `打开任务 #${a.task_id}`}
+                  >
+                    {row}
+                  </Link>
+                ) : (
+                  <React.Fragment key={a.seq}>{row}</React.Fragment>
+                );
+              })
             )}
           </div>
         </Card>

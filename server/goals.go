@@ -280,6 +280,13 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	s.engine.startDeadlineCoordinator(s.ctx, t)
 }
 
+// queuedTask 是准入循环里的一条排队行（task 句柄 + 当时的状态快照）。
+// 提成包级类型是为了让 projectAdmissionBudget 也能用同一份快照。
+type queuedTask struct {
+	task      *Task
+	lifecycle taskLifecycleState
+}
+
 func (s *Server) reconcileConcurrency() {
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
@@ -308,18 +315,12 @@ func (s *Server) reconcileConcurrency() {
 		}
 	}
 
-	type queuedTask struct {
-		task      *Task
-		lifecycle taskLifecycleState
-	}
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		// project_batch 行跳过（artex-hs T07）：批量下发的排队任务由
-		// projectDispatcher 在二道闸门（项目额度+active 项目）下认领放行，
-		// 盲补会绕穿项目并发额。该 queue_mode 只可能由批量 handler 写出，
-		// 基线库里恒无此类行 → 本条件对原版路径恒真（零回归）。
-		if lifecycle.Queued && lifecycle.QueueMode != "project_batch" && !isTerminalStatus(lifecycle.Status) {
+		// 排队行一律进候选：批量下发的任务也是普通任务（V17），不再有独立的
+		// project_batch 轨道——准入就只有这一条原生路径。
+		if lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
@@ -348,6 +349,10 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		slots = limit - s.runningTaskCount("")
 	}
+	// 项目额度（V17）：项目只是任务的集合与下发层，准入不另起轨道——就在这条
+	// 原生循环里加一道「这个项目本 tick 还能放几个」。口径与占槽完全同源
+	// （occupiesConcurrencySlot），项目不存在/非 active 一律不放行。
+	projLeft := s.projectAdmissionBudget(queued)
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
@@ -359,6 +364,12 @@ func (s *Server) reconcileConcurrency() {
 		// after the user configures or resets its LLM chain.
 		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
 			continue
+		}
+		if task.ProjectID != nil {
+			if projLeft[*task.ProjectID] <= 0 {
+				continue // 本项目额度用完：跳过它，别挡住别的项目
+			}
+			projLeft[*task.ProjectID]--
 		}
 		mode := lifecycle.QueueMode
 		if mode != "bootstrap" && mode != "resume" {
@@ -447,4 +458,52 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		}
 	}
 	return specs
+}
+
+// projectAdmissionBudget 是原生准入循环用的「项目剩余额度」快照：
+// pid → 本 tick 还能放行几个任务（0 = 不放行）。
+//
+// 为什么放在这一层而不是另起一个调度器：项目只是任务的集合与下发层，任务才是
+// 实际口径。准入、FIFO、全局上限都由原生 reconcileConcurrency 负责，项目额度
+// 只是在同一条循环里多问一句「这个项目还有空位吗」——两套调度器会各自维护
+// 「谁在跑」的口径，迟早对不上（V16 的 project_batch 轨道就是这么把阅读者
+// 搞瞎的：任务在跑，DB status 还是 created）。
+//
+// 项目不存在 / 非 active → 0（排队行留在队列里等人工处置）；没有项目的任务
+// 不进 map，调用方按「不限」处理。
+func (s *Server) projectAdmissionBudget(queued []queuedTask) map[int64]int {
+	out := map[int64]int{}
+	if len(queued) == 0 {
+		return out
+	}
+	occupied := map[int64]int{}
+	for _, t := range s.m.List() {
+		if t.ProjectID != nil && s.occupiesConcurrencySlot(t) {
+			occupied[*t.ProjectID]++
+		}
+	}
+	for _, e := range queued {
+		if e.task.ProjectID == nil {
+			continue
+		}
+		pid := *e.task.ProjectID
+		if _, seen := out[pid]; seen {
+			continue
+		}
+		p, err := s.m.PG().GetProject(pid)
+		if err != nil || p == nil {
+			out[pid] = 0
+			continue
+		}
+		if p.Status != "active" {
+			out[pid] = 0 // 暂停/归档项目：排队行不动，恢复后自然继续
+			continue
+		}
+		left := p.Concurrency - occupied[pid]
+		if left < 0 {
+			left = 0
+		}
+		out[pid] = left
+	}
+	return out
 }

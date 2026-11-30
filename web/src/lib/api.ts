@@ -171,6 +171,10 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
+    // 管理面全是实时数据：必须显式 no-store。否则浏览器对无 Cache-Control 的
+    // 200 响应会启发式缓存，轮询拿回旧值——待审批铃铛点掉不消失、活动流不刷新
+    // 都是这个原因（刷新页面才重新发请求）。
+    cache: "no-store",
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -893,6 +897,9 @@ export const api = {
     }));
   },
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
+  // 仪表盘 LLM 指标：window = 1h | 6h | 24h
+  llmMetrics: (window: "1h" | "6h" | "24h") =>
+    get<{ window: string; metrics: import("./types").LLMMetrics }>(`/llm/metrics?window=${window}`),
   // Reverse-paginated session history. session = "main" | "plan" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.
   // snapshotCursor is the TASK-level max id at query time — open the task SSE at

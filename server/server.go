@@ -60,9 +60,6 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
-	// projectDispatcher 是 artex-hs 二开的批量下发二道闸门（T07）。无状态，
-	// Step 挂在 Scheduler tick 的 reconcileConcurrency 之后、同持 concMu。
-	projectDispatcher *ProjectDispatcher
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -196,7 +193,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
-	s.projectDispatcher = &ProjectDispatcher{s: s} // artex-hs T07：批量调度二道闸门（无状态，仅回指）
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -885,7 +881,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/tokens", s.tokenStats)
 	mux.HandleFunc("GET /api/tokens/daily", s.tokenDailyStats)
 	mux.HandleFunc("GET /api/tokens/conversations", s.conversationTokens)
-	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // 全局 llm_usage 聚合（仪表盘新版视图）
+	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats)
+	mux.HandleFunc("GET /api/llm/metrics", s.llmMetrics) // 仪表盘：失败率/延迟分位/吞吐/按模型 // 全局 llm_usage 聚合（仪表盘新版视图）
 
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("GET /api/audit/chain", s.auditChainVerify)
@@ -2920,6 +2917,12 @@ func csvValues(s string) []string {
 
 // activity returns the worker execution step log (incremental via ?since=seq).
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.URL.Query().Get("task")) == "" {
+		// 没指定任务＝仪表盘的全局活动流（多任务并行时不能再看「活跃任务」）。
+		s.activityGlobal(w, r, atoiDefault(r.URL.Query().Get("limit"), 50),
+			int64(atoiDefault(r.URL.Query().Get("since"), 0)))
+		return
+	}
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "cursor": 0})

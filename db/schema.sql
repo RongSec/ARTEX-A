@@ -1486,6 +1486,15 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reader_last_at TIMESTAMPTZ;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS reader_visible BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reader_visible BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_tasks_reader_visible ON tasks(reader_visible) WHERE deleted_at IS NULL;
+
+-- V17：批量下发并入原生准入轨道。
+-- 旧实现给批量任务写了 queue_mode='project_batch' 并由独立 dispatcher 认领——
+-- 两套调度器各自维护「谁在跑」，口径对不上（任务在跑，DB status 还是 created，
+-- 阅读者因此瞎了一阵）。现在批量任务就是普通排队行，改回原生的 bootstrap/
+-- resume，准入只走 reconcileConcurrency（项目额度在它内部判断）。
+-- 幂等：跑过一次之后这一句恒为 0 行。
+UPDATE tasks SET queue_mode='bootstrap'
+WHERE queue_mode='project_batch' AND deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_projects_alive ON projects(created_at DESC) WHERE status='active';
 DROP TRIGGER IF EXISTS trg_projects_upd ON projects;
 CREATE TRIGGER trg_projects_upd BEFORE UPDATE ON projects

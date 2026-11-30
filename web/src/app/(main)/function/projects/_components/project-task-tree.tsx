@@ -61,6 +61,16 @@ import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
 import { api } from "@/lib/api";
 import type { DeleteTaskOptions, ProjectWithStats, Task, TaskStatus } from "@/lib/types";
 
+// TASK_PAGE_SIZE 是每组任务一页显示多少行。50 行≈一屏多一点，展开项目后
+// 页面长度可控；1000+ 任务的项目不再把整页拉长到滑不到底。
+const TASK_PAGE_SIZE = 50;
+
+function pagedTasks(list: Task[], page: number, size: number): Task[] {
+  if (list.length <= size) return list;
+  const start = page * size;
+  return list.slice(start, start + size);
+}
+
 const STATUS_LABEL: Record<string, string> = {
   pending: "待启动",
   running: "运行中",
@@ -154,6 +164,9 @@ export function ProjectTaskTree({
   // 折叠集合按「行 key」记：项目用 `p<id>`，未分组用 `orphans`。
   // 早先用 Set<number> 只装项目 id，导致未分组那一组没有可点的三角、永远展开。
   const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
+  // 每组任务分页：一个项目上千个任务时，全量渲染会把页面拉到滑不到底。
+  // 页码按「组 key」记（p<id> / orphans），搜索时自动回到第 1 页。
+  const [pages, setPages] = React.useState<Record<string, number>>({});
   const [archiving, setArchiving] = React.useState<number | null>(null);
   const [busyTask, setBusyTask] = React.useState<string | null>(null);
 
@@ -164,6 +177,11 @@ export function ProjectTaskTree({
       else next.add(key);
       return next;
     });
+  }, []);
+
+  const pageOf = React.useCallback((key: string) => pages[key] ?? 0, [pages]);
+  const setPage = React.useCallback((key: string, page: number) => {
+    setPages((prev) => ({ ...prev, [key]: Math.max(0, page) }));
   }, []);
 
   const q = query.trim().toLowerCase();
@@ -177,6 +195,11 @@ export function ProjectTaskTree({
     }
     return m;
   }, [tasks]);
+
+  // 搜索条件一变，各组回到第 1 页：否则停在第 5 页会看到「空组」。
+  React.useEffect(() => {
+    setPages({});
+  }, [q]);
 
   const rows = React.useMemo(() => {
     const out: { project: ProjectWithStats | null; tasks: Task[]; key: string }[] = [];
@@ -586,7 +609,7 @@ export function ProjectTaskTree({
                     </TableCell>
                   </TableRow>
                   {!isCollapsed &&
-                    list.map((t) => (
+                    pagedTasks(list, pageOf(key), TASK_PAGE_SIZE).map((t) => (
                       <TableRow key={`t${t.id}`} className="hover:bg-muted/20">
                         <TableCell />
                         <TableCell>
@@ -645,6 +668,36 @@ export function ProjectTaskTree({
                         </TableCell>
                       </TableRow>
                     ))}
+                  {!isCollapsed && list.length > TASK_PAGE_SIZE && (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell colSpan={8} className="py-1.5">
+                        <div className="text-muted-foreground flex items-center justify-end gap-2 text-[11px]">
+                          <span className="tabular-nums">
+                            第 {pageOf(key) * TASK_PAGE_SIZE + 1}–
+                            {Math.min((pageOf(key) + 1) * TASK_PAGE_SIZE, list.length)} 条 / 共 {list.length}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={pageOf(key) === 0}
+                            onClick={() => setPage(key, pageOf(key) - 1)}
+                          >
+                            上一页
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={(pageOf(key) + 1) * TASK_PAGE_SIZE >= list.length}
+                            onClick={() => setPage(key, pageOf(key) + 1)}
+                          >
+                            下一页
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )}
                 </React.Fragment>
               );
             })}

@@ -4,6 +4,36 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.52] - 2026-11-30
+
+### 变更（架构收敛：删掉第二套调度）
+
+- **批量任务回归原生准入**：删掉 `ProjectDispatcher` / `queue_mode='project_batch'`
+  / `PendingBatchProjectIDs` / `ProjectBatchHeadID` 这一整条平行轨道，批量下发改
+  走原生 `EnqueueTask(bootstrap)`，准入只由 `reconcileConcurrency` 负责。项目并发
+  额度改成这条循环里的一句判断（`projectAdmissionBudget`，与占槽同口径）。
+  少一套「谁在跑」的账，就不会再出现「任务在跑、DB status 是 created」这种事。
+  实测：task#219 收官后 task#222 在下一个 tick 自动补位，恒 4 并发、FIFO 不乱。
+- **未分组不再是特殊分组**：启动时把 `project_id IS NULL` 的任务收养进「未分类」
+  项目（普通项目，正常增删改查）。项目只是任务的集合与下发层，任务才是实际口径。
+
+### 新增
+
+- **全局活动流**：原接口只读「当前活跃任务」，多任务并行时永远空。现在不带
+  `task` 参数就按 `activity JOIN tasks` 聚合，带 `task_id`/`task_name`，仪表盘
+  每一行可点进对应任务。
+- **LLM 性能指标** `GET /api/llm/metrics?window=1h|6h|24h`：失败率、错误 Top、
+  吞吐（tok/min、请求/min）、延迟 P50/P95/Max、按模型拆分。仪表盘新增一张卡片，
+  窗口可切。首字耗时（TTFT）未采集——`llm_records` 只记整次调用耗时。
+
+### 修复
+
+- **待审批铃铛点掉不消失**：`fetch` 没带 `cache: no-store`，浏览器对 API GET 做
+  启发式缓存，轮询拿回旧值，只有刷新页面（重新发请求）才消失。全局 API 请求
+  改为 no-store。
+- **项目展开后任务列表拉不到底**：每组任务改成分页（50 条/页，带上一页/下一页），
+  1000+ 任务的项目不再把整页拉长；搜索时自动回到第 1 页。
+
 ## [v0.3.16-hs.50] - 2026-11-30
 
 ### 修复
