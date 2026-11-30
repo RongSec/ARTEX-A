@@ -2434,6 +2434,8 @@ export interface LLMWindowMetrics {
   error_rate: number;
   tokens_per_min: number;
   requests_per_min: number;
+  /** 生成速率：成功调用的 output token ÷ 其耗时，单位 tok/s（「模型有多快」）。 */
+  output_tokens_per_sec: number;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
@@ -2457,8 +2459,21 @@ export interface LLMErrorBucket {
   count: number;
 }
 
+export interface LLMTimePoint {
+  ts: string;
+  requests: number;
+  errors: number;
+  tokens: number;
+  output_tokens: number;
+  tokens_per_min: number;
+  output_tokens_per_sec: number;
+  requests_per_min: number;
+  avg_latency_ms: number;
+}
+
 export interface LLMMetrics {
   summary: LLMWindowMetrics;
   by_model: LLMModelMetrics[];
   top_errors: LLMErrorBucket[];
+  series: LLMTimePoint[];
 }

@@ -89,6 +89,24 @@ function statusText(t: Task): string {
   return STATUS_LABEL[t.status] ?? t.status;
 }
 
+/** 终态任务：不再占用并发，也不会再自己动。项目状态靠它判定。 */
+function isTerminal(t: Task): boolean {
+  return t.status === "done" || t.status === "failed" || t.status === "timeout";
+}
+
+/**
+ * 项目状态以任务为口径：projects.status='active' 只表示「没被暂停/归档」，
+ * 不代表还有活在跑。任务删光或全部终态时继续显示「进行中」会误导。
+ */
+function projectState(p: ProjectWithStats, list: Task[]): { label: string; cls: string } {
+  if (p.status === "archived") return { label: "已归档", cls: "text-muted-foreground" };
+  if (p.status === "paused") return { label: "已暂停", cls: "text-amber-600" };
+  const live = list.filter((t) => !isTerminal(t)).length;
+  if (live > 0) return { label: "进行中", cls: "text-emerald-600" };
+  if (list.length === 0) return { label: "空闲", cls: "text-muted-foreground" };
+  return { label: "已收官", cls: "text-slate-600 dark:text-slate-300" };
+}
+
 // 项目内任务排序：进行中置顶，其次排队/暂停，最后终态；同档新任务在前。
 function taskRank(t: Task): number {
   if (t.queued) return 1;
@@ -486,17 +504,8 @@ export function ProjectTaskTree({
                     </TableCell>
                     <TableCell>
                       {project ? (
-                        <Badge
-                          variant="outline"
-                          className={
-                            project.status === "active"
-                              ? "text-emerald-600"
-                              : project.status === "paused"
-                                ? "text-amber-600"
-                                : "text-muted-foreground"
-                          }
-                        >
-                          {project.status === "active" ? "进行中" : project.status === "paused" ? "已暂停" : "已归档"}
+                        <Badge variant="outline" className={projectState(project, list).cls}>
+                          {projectState(project, list).label}
                         </Badge>
                       ) : (
                         <span className="text-muted-foreground text-xs">—</span>

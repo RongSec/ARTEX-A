@@ -153,6 +153,19 @@ function ProjectDetailInner() {
   const p = detail.project;
   const tasks = detail.tasks;
 
+  // 状态以任务为口径：status='active' 只说明没被暂停/归档，没有活干就不该写「进行中」。
+  const liveTasks = tasks.filter((t) => t.status !== "done" && t.status !== "failed" && t.status !== "timeout").length;
+  const projState =
+    p.status === "archived"
+      ? ({ label: "已归档", variant: "secondary" } as const)
+      : p.status === "paused"
+        ? ({ label: "已暂停", variant: "secondary" } as const)
+        : liveTasks > 0
+          ? ({ label: "进行中", variant: "default" } as const)
+          : tasks.length === 0
+            ? ({ label: "空闲", variant: "outline" } as const)
+            : ({ label: "已收官", variant: "outline" } as const);
+
   async function archiveToggle() {
     try {
       const next = p.status === "archived" ? "active" : "archived";
@@ -205,9 +218,7 @@ function ProjectDetailInner() {
               </Link>
             </Button>
             <h1 className="truncate font-semibold text-xl">{p.name}</h1>
-            <Badge variant={p.status === "active" ? "default" : "secondary"}>
-              {p.status === "active" ? "进行中" : p.status === "paused" ? "已暂停" : "已归档"}
-            </Badge>
+            <Badge variant={projState.variant}>{projState.label}</Badge>
             {p.observer_enabled && (
               <Badge variant="outline" className="text-emerald-600 dark:text-emerald-400">
                 跨任务阅读者开

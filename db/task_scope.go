@@ -118,19 +118,23 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 		if d := DomainKey(domain); d != "" {
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: d})
 		}
-	case "service", "endpoint":
+	case "service":
+		// 服务＝一个具体 URL（scheme+host+port+path）。它就是「最小范围」本身：
+		// 把它降级成 IP/子域等于放大授权面。scope 里保留完整 URL。
 		host := domain
-		if host == "" && rawURL != "" {
-			host, _, _ = parseURL(normalizeURL(rawURL))
+		u := normalizeURL(rawURL)
+		if host == "" && u != "" {
+			host, _, _ = parseURL(u)
 		}
 		host = DomainKey(host)
-		if host != "" && net.ParseIP(host) == nil {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: host})
+		if host == "" {
+			return nil
 		}
-		// IP-literal host or no host → fall back to ip scope if we have one.
-		if c := ipToHostCIDR(ip); c != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
-		}
+		return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "service", Domain: host, Value: u})
+	case "endpoint":
+		// 接口不是授权边界：扫到一个路径就写一行 scope，会把 1000 个接口变成
+		// 1000 行「范围」，也会让人误以为每个路径都是独立授权。接口归情报表。
+		return nil
 	case "ip":
 		if c := ipToHostCIDR(ip); c != "" {
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
@@ -205,6 +209,17 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
 		}
 		ts.Net = v
+	case "service", "url":
+		// 目标是 URL 时必须按 URL 登记：scheme/host/port/path 都是用户明确给出的
+		// 边界，降级成 ip 会把范围放大到「这个 IP 的所有端口和路径」。
+		u := normalizeURL(value)
+		host, _, _ := parseURL(u)
+		if host == "" {
+			return ts, fmt.Errorf("无效 URL: %s（示例 https://host:8443/path）", value)
+		}
+		ts.Kind = "service"
+		ts.Domain = DomainKey(host)
+		ts.Value = u
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {
@@ -212,7 +227,7 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		}
 		ts.Value = parsed.Value
 	default:
-		return ts, fmt.Errorf("不支持的 kind: %s（company/root_domain/subdomain/ip/cidr/icp/keyword）", kind)
+		return ts, fmt.Errorf("不支持的 kind: %s（company/root_domain/subdomain/service/ip/cidr/icp/keyword）", kind)
 	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err

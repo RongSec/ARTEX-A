@@ -15,7 +15,7 @@ import {
   TargetIcon,
   ZapIcon,
 } from "lucide-react";
-import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +49,18 @@ const dailyTrendConfig = {
   input: { label: "输入", color: "hsl(217 91% 60%)" },
   output: { label: "输出", color: "hsl(263 70% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
+} satisfies ChartConfig;
+
+// 生成速率（左轴 tok/s）与平均延迟（右轴 秒）双线
+const perfLineConfig = {
+  rate: { label: "生成速率(tok/s)", color: "hsl(217 91% 60%)" },
+  latency: { label: "平均延迟(s)", color: "hsl(38 92% 50%)" },
+} satisfies ChartConfig;
+
+// 按模型对比：请求数 vs 失败数
+const perfBarConfig = {
+  requests: { label: "请求", color: "hsl(217 91% 60%)" },
+  errors: { label: "失败", color: "hsl(0 72% 55%)" },
 } satisfies ChartConfig;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -302,6 +314,19 @@ export default function DashboardPage() {
       alive = false;
     };
   }, [perfWindow]);
+
+  // 折线图数据：延迟换成秒、速率保留一位小数。recharts 只吃字符串 dataKey
+  // （函数式 dataKey 类型不安全），所以先在数据里算好。
+  const perfSeries = React.useMemo(
+    () =>
+      (perf?.series ?? []).map((p) => ({
+        ts: p.ts,
+        rate: +p.output_tokens_per_sec.toFixed(1),
+        latency: +(p.avg_latency_ms / 1000).toFixed(1),
+        requests: p.requests,
+      })),
+    [perf],
+  );
 
   const recentActivity = React.useMemo(
     () =>
@@ -901,9 +926,11 @@ export default function DashboardPage() {
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
                 {
-                  label: "吞吐",
-                  value: `${Math.round(perf.summary.tokens_per_min)} tok/min`,
-                  sub: `${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
+                  // 生成速率 = 输出 token ÷ 自己的耗时。含输入 token 的「总吞吐」
+                  // 会被每次重发的上下文撑到几十万/min，看着大但不反映模型快慢。
+                  label: "生成速率",
+                  value: `${perf.summary.output_tokens_per_sec.toFixed(1)} tok/s`,
+                  sub: `平均 ${(perf.summary.latency_p50_ms / 1000).toFixed(1)}s/次 · ${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
                   tone: "text-blue-400",
                 },
                 {
@@ -939,46 +966,130 @@ export default function DashboardPage() {
             </div>
 
             <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <div>
-                <div className="mb-1 text-[10px] font-medium text-muted-foreground">按模型</div>
-                <div className="divide-y rounded-lg border">
-                  {perf.by_model.slice(0, 5).map((m) => (
-                    <div key={m.model} className="flex items-center justify-between gap-2 px-2 py-1.5 text-[10px]">
-                      <span className="truncate font-mono">{m.model}</span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {m.requests} 次 · P95 {m.latency_p95_ms}ms ·{" "}
-                        <span
-                          className={cn(
-                            m.error_rate > 0.1
-                              ? "text-destructive"
-                              : m.error_rate > 0.02
-                                ? "text-amber-400"
-                                : "text-emerald-400",
+              {/* 折线：吞吐（tok/min）+ 平均延迟（s）随时间的走势 */}
+              <div className="rounded-lg border p-2">
+                <div className="mb-1 flex items-center justify-between text-[10px] font-medium text-muted-foreground">
+                  <span>生成速率与延迟趋势</span>
+                  <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-1.5 rounded-full bg-blue-400" />
+                      tok/s
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-1.5 rounded-full bg-amber-400" />
+                      平均延迟(s)
+                    </span>
+                  </span>
+                </div>
+                <ChartContainer config={perfLineConfig} className="h-[150px] w-full">
+                  <LineChart data={perfSeries} margin={{ left: 0, right: 4, top: 6, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="ts" tickLine={false} axisLine={false} tick={{ fontSize: 9 }} minTickGap={16} />
+                    <YAxis yAxisId="l" tickLine={false} axisLine={false} tick={{ fontSize: 9 }} width={34} />
+                    <YAxis
+                      yAxisId="r"
+                      orientation="right"
+                      tickLine={false}
+                      axisLine={false}
+                      tick={{ fontSize: 9 }}
+                      width={30}
+                    />
+                    <ChartTooltip
+                      content={
+                        <ChartTooltipContent
+                          indicator="line"
+                          formatter={(value, name) => (
+                            <div className="flex w-full items-center justify-between gap-4">
+                              <span>{String(name)}</span>
+                              <span className="font-mono font-semibold tabular-nums">
+                                {String(name).includes("延迟")
+                                  ? `${Number(value).toFixed(1)} s`
+                                  : `${Number(value).toFixed(1)} tok/s`}
+                              </span>
+                            </div>
                           )}
-                        >
-                          {(m.error_rate * 100).toFixed(1)}%
-                        </span>
-                      </span>
+                        />
+                      }
+                    />
+                    <Line
+                      yAxisId="l"
+                      type="monotone"
+                      dataKey="rate"
+                      name="生成速率"
+                      stroke="var(--color-rate)"
+                      strokeWidth={1.5}
+                      dot={false}
+                    />
+                    <Line
+                      yAxisId="r"
+                      type="monotone"
+                      dataKey="latency"
+                      name="平均延迟"
+                      stroke="var(--color-latency)"
+                      strokeWidth={1.5}
+                      dot={false}
+                    />
+                  </LineChart>
+                </ChartContainer>
+              </div>
+
+              {/* 柱状：按模型对比请求数与失败数 */}
+              <div className="rounded-lg border p-2">
+                <div className="mb-1 flex items-center justify-between text-[10px] font-medium text-muted-foreground">
+                  <span>按模型（请求 / 失败）</span>
+                  <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-1.5 rounded-full bg-blue-400" />
+                      请求
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-1.5 rounded-full bg-red-400" />
+                      失败
+                    </span>
+                  </span>
+                </div>
+                <ChartContainer config={perfBarConfig} className="h-[150px] w-full">
+                  <BarChart
+                    data={perf.by_model.slice(0, 6).map((m) => ({ ...m, short: m.model.slice(0, 18) }))}
+                    margin={{ left: 0, right: 4, top: 6, bottom: 0 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="short" tickLine={false} axisLine={false} tick={{ fontSize: 9 }} interval={0} />
+                    <YAxis tickLine={false} axisLine={false} tick={{ fontSize: 9 }} width={30} allowDecimals={false} />
+                    <ChartTooltip
+                      cursor={false}
+                      content={
+                        <ChartTooltipContent
+                          indicator="line"
+                          formatter={(value, name) => (
+                            <div className="flex w-full items-center justify-between gap-4">
+                              <span>{String(name)}</span>
+                              <span className="font-mono font-semibold tabular-nums">{Number(value)}</span>
+                            </div>
+                          )}
+                        />
+                      }
+                    />
+                    <Bar dataKey="requests" name="请求" fill="var(--color-requests)" radius={[2, 2, 0, 0]} />
+                    <Bar dataKey="errors" name="失败" fill="var(--color-errors)" radius={[2, 2, 0, 0]} />
+                  </BarChart>
+                </ChartContainer>
+              </div>
+            </div>
+
+            {perf.top_errors.length > 0 && (
+              <div className="mt-3">
+                <div className="mb-1 text-[10px] font-medium text-muted-foreground">错误 Top</div>
+                <div className="divide-y rounded-lg border">
+                  {perf.top_errors.slice(0, 3).map((e, i) => (
+                    <div key={i} className="flex items-start justify-between gap-2 px-2 py-1.5 text-[10px]">
+                      <span className="min-w-0 flex-1 break-all text-muted-foreground">{e.message}</span>
+                      <span className="shrink-0 font-semibold tabular-nums">{e.count}</span>
                     </div>
                   ))}
                 </div>
               </div>
-              <div>
-                <div className="mb-1 text-[10px] font-medium text-muted-foreground">错误 Top</div>
-                <div className="divide-y rounded-lg border">
-                  {perf.top_errors.length === 0 ? (
-                    <div className="px-2 py-2 text-[10px] text-muted-foreground">无失败调用</div>
-                  ) : (
-                    perf.top_errors.slice(0, 5).map((e, i) => (
-                      <div key={i} className="flex items-start justify-between gap-2 px-2 py-1.5 text-[10px]">
-                        <span className="min-w-0 flex-1 break-all text-muted-foreground">{e.message}</span>
-                        <span className="shrink-0 font-semibold tabular-nums">{e.count}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
+            )}
             <p className="mt-2 text-[9px] text-muted-foreground">
               首字耗时（TTFT）当前没有采集：llm_records 只记整次调用耗时，要看需要先在采集侧加列。
             </p>

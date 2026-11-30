@@ -1109,6 +1109,10 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
     try {
       const r = await api.taskAssets(taskId, "", 200, 0);
       const list = (r.assets ?? [])
+        // 接口（type=endpoint）不是「测试资产」：它是我打过的路径，属于情报/流量，
+        // 不是授权目标。历史上 agent 会把扫到的每个接口都 insert_assets 进来，
+        // 结果这张表全是 URL。这里只列目标实体（域名/IP/服务/应用）。
+        .filter((a) => a.type !== "endpoint")
         .map((a) => {
           const auth = (a.auth ?? [])[0] ?? {};
           const target = assetTarget(a);

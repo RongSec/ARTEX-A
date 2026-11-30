@@ -25,10 +25,14 @@ type LLMWindowMetrics struct {
 	// 吞吐：按窗口长度归一，前端直接显示，不让人自己除。
 	TokensPerMin   float64 `json:"tokens_per_min"`
 	RequestsPerMin float64 `json:"requests_per_min"`
-	InputTokens    int     `json:"input_tokens"`
-	OutputTokens   int     `json:"output_tokens"`
-	CacheRead      int     `json:"cache_read_tokens"`
-	CacheWrite     int     `json:"cache_write_tokens"`
+	// 生成速率（输出 token / 实际生成耗时，单位 tok/s）——「模型有多快」。
+	// 注意 TokensPerMin 含输入 token（每次调用都要重发上下文），数字会被 prompt
+	// 体量撑大（实测 50 万/min），看起来像吞吐其实不是生成速度。
+	OutputTokensPerSec float64 `json:"output_tokens_per_sec"`
+	InputTokens        int     `json:"input_tokens"`
+	OutputTokens       int     `json:"output_tokens"`
+	CacheRead          int     `json:"cache_read_tokens"`
+	CacheWrite         int     `json:"cache_write_tokens"`
 	// 延迟分位（毫秒）。P50 看体感，P95 看长尾。
 	LatencyP50 int `json:"latency_p50_ms"`
 	LatencyP95 int `json:"latency_p95_ms"`
@@ -51,22 +55,37 @@ type LLMErrorBucket struct {
 	Count   int    `json:"count"`
 }
 
+// LLMTimePoint 是折线图的一个点：一个时间桶内的调用与延迟。
+type LLMTimePoint struct {
+	TS                 string  `json:"ts"` // HH:MM（本地时区）
+	Requests           int     `json:"requests"`
+	Errors             int     `json:"errors"`
+	Tokens             int     `json:"tokens"`
+	OutputTokens       int     `json:"output_tokens"`
+	TokensPerMin       float64 `json:"tokens_per_min"`
+	OutputTokensPerSec float64 `json:"output_tokens_per_sec"` // 桶内生成速率
+	AvgLatencyMs       int     `json:"avg_latency_ms"`
+	RequestsPerMin     float64 `json:"requests_per_min"`
+}
+
 // LLMMetrics 是整个卡片的数据。
 type LLMMetrics struct {
-	Summary   LLMWindowMetrics `json:"summary"`
+	Summary   LLMWindowMetrics  `json:"summary"`
 	ByModel   []LLMModelMetrics `json:"by_model"`
 	TopErrors []LLMErrorBucket  `json:"top_errors"`
+	Series    []LLMTimePoint    `json:"series"`
 }
 
 // LLMMetricsSince 聚合 since 之后的调用。
 func (d *DB) LLMMetricsSince(ctx context.Context, since time.Time) (*LLMMetrics, error) {
-	out := &LLMMetrics{ByModel: []LLMModelMetrics{}, TopErrors: []LLMErrorBucket{}}
+	out := &LLMMetrics{ByModel: []LLMModelMetrics{}, TopErrors: []LLMErrorBucket{}, Series: []LLMTimePoint{}}
 	windowSec := int(time.Since(since).Seconds())
 	if windowSec < 1 {
 		windowSec = 1
 	}
 	out.Summary.WindowSeconds = windowSec
 	minutes := float64(windowSec) / 60.0
+	var succOutputTokens, succLatencyMs int64
 
 	err := d.QueryRowContext(ctx, `
 SELECT count(*),
@@ -75,12 +94,16 @@ SELECT count(*),
        COALESCE(sum(cache_read),0), COALESCE(sum(cache_write),0),
        COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0)::int,
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::int,
-       COALESCE(max(latency_ms),0)::int
+       COALESCE(max(latency_ms),0)::int,
+       -- 生成速率只算成功的调用：失败调用的耗时不该摊到「模型有多快」里。
+       COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
+       COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
 FROM llm_records WHERE ts >= $1`, since).
 		Scan(&out.Summary.Requests, &out.Summary.Errors,
 			&out.Summary.InputTokens, &out.Summary.OutputTokens,
 			&out.Summary.CacheRead, &out.Summary.CacheWrite,
-			&out.Summary.LatencyP50, &out.Summary.LatencyP95, &out.Summary.LatencyMax)
+			&out.Summary.LatencyP50, &out.Summary.LatencyP95, &out.Summary.LatencyMax,
+			&succOutputTokens, &succLatencyMs)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics summary: %w", err)
 	}
@@ -90,6 +113,11 @@ FROM llm_records WHERE ts >= $1`, since).
 	totalTokens := out.Summary.InputTokens + out.Summary.OutputTokens
 	out.Summary.TokensPerMin = float64(totalTokens) / minutes
 	out.Summary.RequestsPerMin = float64(out.Summary.Requests) / minutes
+	if succLatencyMs > 0 {
+		// 耗时是「整次调用」的墙钟时间，含排队与 prefill；所以这是端到端生成速率，
+		// 会略低于模型纯解码速度（实测 ~20 tok/s）。
+		out.Summary.OutputTokensPerSec = float64(succOutputTokens) / (float64(succLatencyMs) / 1000)
+	}
 
 	// 按模型拆：同一窗口内谁在拖后腿（失败率高 / P95 高）。
 	rows, err := d.QueryContext(ctx, `
@@ -117,6 +145,65 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, since)
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	// 时间序列：窗口切 12 桶（1h→5min，6h→30min，24h→2h），供折线图看趋势。
+	// 桶按 epoch 对齐（不是按字符串 HH:MM 排序，跨天也不会乱）。
+	bucket := windowSec / 12
+	if bucket < 300 {
+		bucket = 300
+	}
+	srows, err := d.QueryContext(ctx, `
+SELECT (floor(extract(epoch from ts)/$2)*$2)::bigint AS b,
+       count(*),
+       count(*) FILTER (WHERE error <> ''),
+       COALESCE(sum(input_tokens+output_tokens),0),
+       COALESCE(sum(latency_ms),0)::bigint,
+       COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
+       COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
+FROM llm_records WHERE ts >= $1
+GROUP BY 1 ORDER BY 1`, since, bucket)
+	if err != nil {
+		return nil, fmt.Errorf("llm metrics series: %w", err)
+	}
+	type bucketAgg struct {
+		requests, errs, tokens, latencySum int
+		outTokens, succLatency             int
+	}
+	aggs := map[int64]*bucketAgg{}
+	for srows.Next() {
+		var epoch int64
+		var a bucketAgg
+		if err := srows.Scan(&epoch, &a.requests, &a.errs, &a.tokens, &a.latencySum,
+			&a.outTokens, &a.succLatency); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		aggs[epoch] = &a
+	}
+	srows.Close()
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
+	// 补齐完整 12 个桶（空桶补 0）：只画有数据的点，等于在两个有流量的时刻之间
+	// 假装连续，曲线会骗人。空桶必须是 0，不是缺失。
+	bucketSec := int64(bucket)
+	startEpoch := (since.Unix() / bucketSec) * bucketSec
+	perMin := float64(bucket) / 60
+	for i := int64(0); i < 12; i++ {
+		epoch := startEpoch + i*bucketSec
+		p := LLMTimePoint{TS: time.Unix(epoch, 0).Format("15:04")}
+		if a := aggs[epoch]; a != nil && a.requests > 0 {
+			p.Requests, p.Errors, p.Tokens = a.requests, a.errs, a.tokens
+			p.OutputTokens = a.outTokens
+			p.AvgLatencyMs = a.latencySum / a.requests
+			p.TokensPerMin = float64(p.Tokens) / perMin
+			p.RequestsPerMin = float64(p.Requests) / perMin
+			if a.succLatency > 0 {
+				p.OutputTokensPerSec = float64(a.outTokens) / (float64(a.succLatency) / 1000)
+			}
+		}
+		out.Series = append(out.Series, p)
 	}
 
 	// 错误分布：拿不到结构化错误码，就把消息前 80 字符当桶（去掉动态部分后

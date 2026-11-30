@@ -33,7 +33,7 @@ import (
 
 // readerJudgeConcurrency 是单次 judge_related_tasks 的并发判定数。
 // 3 是「不把本地模型打满」与「N=6 时两轮判完」的折中。
-const readerJudgeConcurrency = 3
+const readerJudgeConcurrency = 2
 
 // readerJudgePrompt 是判官的系统提示。它只判「测法能不能迁移」，不写洞察、
 // 不做总结——那些是阅读者主会话的职责。
@@ -214,7 +214,11 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 		out.CandidateName = t.Name
 	}
 	user := "【发起方任务 A】\n" + a + "\n\n【参考任务 B】\n" + bb + "\n\n只输出 JSON。"
-	callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	// 180s：判官读的是【两边完整图】（不截断，用户口径），输入常 3-8 万字，
+	// 网关实测吞吐 ~20 tok/s，原来 75s 会把大任务全部判成超时。并发也从 3 降到 2：
+	// 多个几万字请求同时打网关会互相拖慢，反而更容易一起超时。
+	started := time.Now()
+	callCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	callCtx = llmrec.WithWorker(callCtx, "reader")
 	msg, _, _, err := rt.Complete(callCtx, llm.CompletionRequest{
@@ -227,7 +231,7 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 		Thinking:  "disabled",
 	})
 	if err != nil {
-		out.Error = "判官模型调用失败：" + err.Error()
+		out.Error = fmt.Sprintf("判官模型调用失败（耗时 %.0fs）：%v", time.Since(started).Seconds(), err)
 		return out
 	}
 	raw := readerJudgeRawText(msg)
