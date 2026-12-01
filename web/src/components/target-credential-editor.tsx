@@ -77,6 +77,18 @@ export function rowsFromTargetsAndCreds(
   return rows;
 }
 
+/**
+ * rowsWithRaw：文本框比行新时，以文本为准重建行（同目标的凭据保留）。
+ *
+ * 编辑器是「先粘贴文本 → 点解析 → 成行」两步式。用户很可能粘完直接点保存/下发，
+ * 没点解析——老逻辑只用 rows，新粘的资产就被静默丢掉（「改了测试资产但下发列表里
+ * 没有新行」就是它）。保存/下发前统一调一次：raw 被改过就以 raw 为准。
+ */
+export function rowsWithRaw(raw: string, rows: TargetCredRow[]): TargetCredRow[] {
+  if (!raw.trim()) return rows;
+  return rowsFromTargetsAndCreds(raw, rowsToCredentials(rows));
+}
+
 /** rowsToCredentials 转成后端 credentials 入参（丢掉没填任何凭据的行）。 */
 export function rowsToCredentials(rows: TargetCredRow[]) {
   return rows

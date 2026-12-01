@@ -23,6 +23,7 @@ import {
   rowsFromTargetsAndCreds,
   rowsToCredentials,
   rowsToTargets,
+  rowsWithRaw,
   type TargetCredRow,
 } from "@/components/target-credential-editor";
 import { api } from "@/lib/api";
@@ -57,6 +58,11 @@ export function ProjectBatchTasks({
   const [targetRaw, setTargetRaw] = React.useState("");
   const [targetRows, setTargetRows] = React.useState<TargetCredRow[]>([]);
   const [targetInvalid, setTargetInvalid] = React.useState<string[]>([]);
+  // 用户在这次弹窗里改过资产没有：没改过就永远跟着「项目默认资产」走，
+  // 改过就保留他手上的行（关掉再开不丢）。
+  const [rowsDirty, setRowsDirty] = React.useState(false);
+  // 文本框被改过但还没点「解析」：此时文本比行新，以文本为准。
+  const [rawDirty, setRawDirty] = React.useState(false);
   const [constraints, setConstraints] = React.useState<ConstraintItem[]>([]);
   const [concurrencyOverride, setConcurrencyOverride] = React.useState<string>(String(concurrency));
   const [categoryID, setCategoryID] = React.useState<number | null>(null);
@@ -70,7 +76,12 @@ export function ProjectBatchTasks({
   // 模态弹窗 body 上 pointer-events:none，模板下拉得 portal 回弹窗内容里才能点中。
   const dialogContentRef = React.useRef<HTMLDivElement>(null);
 
-  const targetList = React.useMemo(() => rowsToTargets(targetRows), [targetRows]);
+  // 文本框改过但没点「解析」时，以文本为准——否则新粘的资产不会进下发列表。
+  const effectiveRows = React.useMemo(
+    () => (rawDirty && targetRaw.trim() ? rowsWithRaw(targetRaw, targetRows) : targetRows),
+    [rawDirty, targetRaw, targetRows],
+  );
+  const targetList = React.useMemo(() => rowsToTargets(effectiveRows), [effectiveRows]);
   const willCreate = targetList.length;
 
   // defaultRows 是「项目默认测试资产」解析成的行；打开弹窗与重置都用它。
@@ -79,11 +90,20 @@ export function ProjectBatchTasks({
     [defaultTargets, defaultCredentials],
   );
 
+  // defaultTargets 变化（项目里刚保存了资产）也要能被感知：老实现只在
+  // 「当前行为空」时填一次，于是项目里新增的资产永远进不了下发列表。
+  const defaultsKey = React.useMemo(
+    () => `${defaultTargets}\u0000${JSON.stringify(defaultCredentials ?? [])}`,
+    [defaultTargets, defaultCredentials],
+  );
+
   React.useEffect(() => {
     if (!open) return;
-    // 预填项目默认资产（用户可能已经把行改过，只在空表时填）。
-    setTargetRows((current) => (current.length > 0 ? current : defaultRows));
-    setTargetRaw((current) => (current.trim() ? current : defaultTargets));
+    if (!rowsDirty) {
+      setTargetRows(defaultRows);
+      setTargetRaw(defaultTargets);
+      setTargetInvalid([]);
+    }
     api.taskCategories().then(setCategories).catch(() => {});
     api
       .taskTemplates()
@@ -98,7 +118,7 @@ export function ProjectBatchTasks({
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, defaultsKey]);
 
   function applyTemplate(t: TaskTemplate) {
     setTemplate(t);
@@ -114,6 +134,8 @@ export function ProjectBatchTasks({
     setTargetRaw(defaultTargets);
     setTargetRows(defaultRows);
     setTargetInvalid([]);
+    setRowsDirty(false);
+    setRawDirty(false);
     setConstraints([]);
     setConcurrencyOverride(String(concurrency));
     setCategoryID(null);
@@ -150,7 +172,7 @@ export function ProjectBatchTasks({
           llm_profile_ids: [],
           timeout_seconds: timeout || 0,
           seed_first_intent: seedFirstIntent,
-          credentials: rowsToCredentials(targetRows),
+          credentials: rowsToCredentials(effectiveRows),
           constraints,
         },
       });
@@ -191,12 +213,22 @@ export function ProjectBatchTasks({
             <div className="rounded-lg border p-3">
               <TargetCredentialEditor
                 rows={targetRows}
-                onChange={setTargetRows}
+                onChange={(next) => {
+                  setTargetRows(next);
+                  setRowsDirty(true);
+                  // 手改行 = 行是权威：别再拿文本盖回来（否则删掉的行会复活）。
+                  setRawDirty(false);
+                }}
                 raw={targetRaw}
-                onRawChange={setTargetRaw}
+                onRawChange={(next) => {
+                  setTargetRaw(next);
+                  setRowsDirty(true);
+                  setRawDirty(true);
+                }}
                 invalid={targetInvalid}
                 onInvalidChange={setTargetInvalid}
                 onParsed={({ count, duplicate, invalid }) => {
+                  setRawDirty(false);
                   const bits = [`有效 ${count} 条`];
                   if (duplicate) bits.push(`去重 ${duplicate} 条`);
                   if (invalid) bits.push(`剔除 ${invalid} 条非法`);

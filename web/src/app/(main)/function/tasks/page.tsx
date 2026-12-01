@@ -55,6 +55,7 @@ import {
   rowsFromTargets,
   rowsToCredentials,
   rowsToTargets,
+  rowsWithRaw,
   type TargetCredRow,
 } from "@/components/target-credential-editor";
 import { ConstraintEditor, type ConstraintItem } from "@/components/constraint-editor";
@@ -3038,6 +3039,8 @@ export function CreateTaskSheet({
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 目标资产（行式，每行带凭据）。凭据落库到目标资产 auth，执行者用 list_assets 读取。
   const [targetRaw, setTargetRaw] = React.useState("");
+  // 文本框改过但没点「解析」→ 提交时以文本为准
+  const [rawDirty, setRawDirty] = React.useState(false);
   const [targetRows, setTargetRows] = React.useState<TargetCredRow[]>([]);
   const [targetInvalid, setTargetInvalid] = React.useState<string[]>([]);
   // 操作约束：自然语言经 LLM 编成 allow/deny，建任务时直接落 task_constraints。
@@ -3136,7 +3139,9 @@ export function CreateTaskSheet({
   }
 
   async function createTask() {
-    const targets = rowsToTargets(targetRows);
+    // 文本框改过但没点「解析」时以文本为准（粘贴完直接建的常见路径）。
+    const effectiveRows = rawDirty && targetRaw.trim() ? rowsWithRaw(targetRaw, targetRows) : targetRows;
+    const targets = rowsToTargets(effectiveRows);
     const goalText = goal.trim() || (targets.length > 0 ? `对以下资产完成安全测试：\n${targets.join("\n")}` : "");
     if (!description.trim() || !goalText) {
       toast.error("请填写目的与资产");
@@ -3167,7 +3172,7 @@ export function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
-        credentials: rowsToCredentials(targetRows),
+        credentials: rowsToCredentials(effectiveRows),
         constraints: constraintItems,
         // 资产列原样透传：后端不再从 goal 文本里解析目标，避免 URL 被降级成 IP。
         targets,
@@ -3323,12 +3328,19 @@ export function CreateTaskSheet({
               <FieldLabel>资产与凭据</FieldLabel>
               <TargetCredentialEditor
                 rows={targetRows}
-                onChange={setTargetRows}
+                onChange={(next) => {
+                  setTargetRows(next);
+                  setRawDirty(false);
+                }}
                 raw={targetRaw}
-                onRawChange={setTargetRaw}
+                onRawChange={(next) => {
+                  setTargetRaw(next);
+                  setRawDirty(true);
+                }}
                 invalid={targetInvalid}
                 onInvalidChange={setTargetInvalid}
                 onParsed={({ count, duplicate, invalid }) => {
+                  setRawDirty(false);
                   const bits = [`有效 ${count} 条`];
                   if (duplicate) bits.push(`去重 ${duplicate} 条`);
                   if (invalid) bits.push(`剔除 ${invalid} 条非法`);

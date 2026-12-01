@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.58] - 2026-12-01
+
+### 修复
+
+- **改了项目测试资产，批量下发列表里没有新行**（三条独立原因叠加）：
+  1. `ProjectTestAssetsCard` 保存后只写库，父级 `project.targets` 不变 →
+     弹窗拿到的还是旧默认值。现在保存后用返回的 project 回传详情页
+     （`onSaved` → `setDetail`），下发弹窗立刻跟随。
+  2. `ProjectBatchTasks` 只在「当前行为空」时预填默认资产，且 effect 只看 `open`。
+     改为跟随 `defaultTargets/defaultCredentials` 刷新，用户手改过（dirty）则保留。
+  3. 编辑器是「粘贴 → 点解析 → 成行」两步式，粘完直接保存/下发时行还是旧的，
+     新粘的资产被静默丢掉。新增 `rowsWithRaw()`：文本框比行新时以文本为准，
+     项目卡片保存、批量下发、新建任务三处入口统一处理。
+
+### 验证
+
+- 端到端（Chrome CDP）：项目详情 → 概览 → 文本框粘
+  `https://verify.example.com:9443/new-path`（**不点解析**）→ 保存资产 →
+  打开批量下发 → 弹窗列出 2 个资产，包含该 URL。
+
 ## [v0.3.16-hs.57] - 2026-12-01
 
 ### 变更

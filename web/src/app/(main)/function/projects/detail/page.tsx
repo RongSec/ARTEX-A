@@ -27,6 +27,7 @@ import {
   rowsFromTargetsAndCreds,
   rowsToCredentials,
   rowsToTargets,
+  rowsWithRaw,
   type TargetCredRow,
 } from "@/components/target-credential-editor";
 import { ProjectGraphTab } from "./project-graph-tab";
@@ -289,7 +290,11 @@ function ProjectDetailInner() {
           <TasksTab tasks={tasks} onChanged={load} />
         </TabsContent>
         <TabsContent value="overview" className="mt-4">
-          <OverviewTab detail={detail} templates={templates} />
+          <OverviewTab
+            detail={detail}
+            templates={templates}
+            onProjectChanged={(next) => setDetail((d) => (d ? { ...d, project: next } : d))}
+          />
         </TabsContent>
         <TabsContent value="graph" className="mt-4">
           <ProjectGraphTab project={p} onChanged={load} />
@@ -335,12 +340,22 @@ function projectRowsFromCreds(p: Project): TargetCredRow[] {
 
 // ProjectTestAssetsCard：项目默认测试资产 + 凭据。批量下发时作为默认值带出，
 // 任务里再改不回写这里（与项目约束同口径）。放在操作约束之前，先资产后边界。
-function ProjectTestAssetsCard({ project }: { project: Project }) {
+function ProjectTestAssetsCard({
+  project,
+  onSaved,
+}: {
+  project: Project;
+  /** 保存成功后把最新的 project 回传给详情页：批量下发弹窗读的是 p.targets，
+   *  不回传就会一直用旧值——这正是「改了测试资产，下发列表里没有」的原因。 */
+  onSaved: (next: Project) => void;
+}) {
   const [rows, setRows] = React.useState<TargetCredRow[]>(() => projectRowsFromCreds(project));
   const [raw, setRaw] = React.useState(project.targets ?? "");
   const [invalid, setInvalid] = React.useState<string[]>([]);
   const [saving, setSaving] = React.useState(false);
   const [dirty, setDirty] = React.useState(false);
+  // 文本框被改过但还没点「解析」：保存时以文本为准，否则新粘的资产会被丢掉。
+  const [rawDirty, setRawDirty] = React.useState(false);
 
   React.useEffect(() => {
     setRows(projectRowsFromCreds(project));
@@ -355,11 +370,14 @@ function ProjectTestAssetsCard({ project }: { project: Project }) {
     try {
       // 行是保存时的权威数据：只存文本框原文的话，删掉的行会在刷新后
       // 按 targets 重新长出来（凭据没了但资产还在）。
-      await api.updateProject(project.id, {
-        targets: rowsToTargets(rows).join("\n"),
-        credentials: rowsToCredentials(rows),
+      // 例外：文本框改过却没点解析——这时文本才是用户最新的输入，以它为准。
+      const effective = rawDirty ? rowsWithRaw(raw, rows) : rows;
+      const updated = await api.updateProject(project.id, {
+        targets: rowsToTargets(effective).join("\n"),
+        credentials: rowsToCredentials(effective),
       });
       setDirty(false);
+      onSaved(updated);
       toast.success("项目测试资产已保存，批量下发时作为默认值");
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
@@ -390,6 +408,11 @@ function ProjectTestAssetsCard({ project }: { project: Project }) {
         raw={raw}
         onRawChange={(next) => {
           setRaw(next);
+          setDirty(true);
+          setRawDirty(true);
+        }}
+        onParsed={() => {
+          setRawDirty(false);
           setDirty(true);
         }}
         invalid={invalid}
@@ -585,7 +608,15 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
 }
 
 // OverviewTab 项目 finding 汇总 + 基础信息 + 报告设置（T19）。
-function OverviewTab({ detail, templates }: { detail: ProjectDetail; templates: ReportTemplate[] }) {
+function OverviewTab({
+  detail,
+  templates,
+  onProjectChanged,
+}: {
+  detail: ProjectDetail;
+  templates: ReportTemplate[];
+  onProjectChanged: (next: Project) => void;
+}) {
   const f = detail.stats.findings;
   const g = (k: string) => f[k] ?? 0;
   const cards: { key: string; label: string; cls: string }[] = [
@@ -624,7 +655,7 @@ function OverviewTab({ detail, templates }: { detail: ProjectDetail; templates: 
                 : "关"}
         </p>
       </div>
-      <ProjectTestAssetsCard project={p} />
+      <ProjectTestAssetsCard project={p} onSaved={onProjectChanged} />
       <ProjectConstraintsCard projectID={p.id} />
       <div className="flex items-center justify-between gap-4 rounded-xl border p-4 text-sm">
         <div className="min-w-0">
