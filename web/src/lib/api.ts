@@ -1621,8 +1621,6 @@ export const api = {
       common?: {
         name_prefix?: string;
         desc_template?: string;
-        /** 项目「目标」模板（含 {target}）：落到每个新任务的 goal。 */
-        goal_template?: string;
         category_id?: number | null;
         llm_profile_ids?: number[];
         timeout_seconds?: number;

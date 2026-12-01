@@ -990,7 +990,7 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead>名称</TableHead>
-                    <TableHead>描述</TableHead>
+                    <TableHead>目的</TableHead>
                     <TableHead>资产</TableHead>
                     <SortableTaskHead
                       field="status"
@@ -3144,7 +3144,7 @@ export function CreateTaskSheet({
     const targets = rowsToTargets(effectiveRows);
     const goalText = goal.trim() || (targets.length > 0 ? `对以下资产完成安全测试：\n${targets.join("\n")}` : "");
     if (!description.trim() || !goalText) {
-      toast.error("请填写目标与资产");
+      toast.error("请填写目的与资产");
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
@@ -3227,7 +3227,7 @@ export function CreateTaskSheet({
       >
         <SheetHeader className="border-b p-6">
           <SheetTitle>新建任务</SheetTitle>
-          <SheetDescription>填写目标与资产，描述可选；高级参数可按需展开。</SheetDescription>
+          <SheetDescription>填写目的与资产，高级参数可按需展开。</SheetDescription>
         </SheetHeader>
 
         <div className="flex-1 overflow-y-auto p-6">
@@ -3290,11 +3290,11 @@ export function CreateTaskSheet({
               <FieldDescription>可选，单个分类；用于任务列表筛选和归档，不影响 Agent 执行。</FieldDescription>
             </Field>
             <div className="grid gap-2">
-              <Label htmlFor="description">描述（可选）</Label>
+              <Label htmlFor="description">目的</Label>
               <Textarea
                 id="description"
                 className="min-h-32"
-                placeholder="测试对象与背景（可选），例如：测试 example.com 这个站点、只允许被动侦察"
+                placeholder="这次测试要达成什么、背景与范围说明，例如：测试 example.com 这个站点"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
               />
@@ -3368,11 +3368,11 @@ export function CreateTaskSheet({
               </FieldDescription>
             </Field>
             <div className="grid gap-2">
-              <Label htmlFor="goal">目标（建议填写）</Label>
+              <Label htmlFor="goal">目标说明（可选）</Label>
               <Textarea
                 id="goal"
                 className="min-h-24"
-                placeholder="要达成什么，例如：拿下后台管理权限、获取服务器权限。留空则用资产本身当目标。"
+                placeholder="要达成什么，例如：拿下后台管理权限、获取服务器权限。留空则按资产列表自动生成。"
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
               />
@@ -3471,7 +3471,7 @@ export function CreateTaskSheet({
                     直接下发首个意图（目的+目标）
                   </label>
                   <p className="text-muted-foreground text-xs">
-                    开启后创建即把「描述+目标」作为一条意图下发，worker 免等首轮规划直接开跑，跑完再由 planner
+                    开启后创建即把「目的+目标说明」作为一条意图下发，worker 免等首轮规划直接开跑，跑完再由 planner
                     接手判定/补充。CTF 等常一个 work 直接解决的场景推荐开启；关闭则走标准的先规划再执行。
                   </p>
                 </div>

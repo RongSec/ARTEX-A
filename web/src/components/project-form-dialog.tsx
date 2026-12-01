@@ -48,8 +48,7 @@ export function ProjectFormDialog({
 }) {
   const editing = !!project;
   const [name, setName] = React.useState("");
-  // 目标 = 每个子任务要达成什么（支持 {target}）；资产 = URL/IP 清单；约束 = allow/deny。
-  // 项目不再要求写「描述」：一个项目几十上百个任务，逐条写描述不现实。
+  // 目的 = 这次测试要达成什么；资产 = URL/IP 清单（行式，含凭据）；约束 = allow/deny。
   const [purpose, setPurpose] = React.useState("");
   const [targetRaw, setTargetRaw] = React.useState("");
   const [targetRows, setTargetRows] = React.useState<TargetCredRow[]>([]);
@@ -200,8 +199,7 @@ export function ProjectFormDialog({
               category_id: null,
               credentials: rowsToCredentials(targetRows),
               constraints: constraintItems,
-              // 项目这段文字落到任务的 **目标**（goal），不是描述。
-              goal_template: purpose.trim() || undefined,
+              desc_template: purpose.trim() ? `${purpose.trim()}\n资产：{target}` : undefined,
             },
           });
           const createdN = r.created?.length ?? 0;
@@ -236,11 +234,11 @@ export function ProjectFormDialog({
             <Input id="p-name" placeholder="如：2026 春招渗透测试" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="p-purpose">目标</Label>
+            <Label htmlFor="p-purpose">目的</Label>
             <Textarea
               id="p-purpose"
               rows={3}
-              placeholder="要达成什么，例如：对 {target} 完成完整安全测试并交付可复现漏洞报告。{target} 会替换成每条资产。"
+              placeholder="这次测试要达成什么、背景与范围说明；会作为每个子任务的目的前缀。"
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
             />
@@ -323,7 +321,7 @@ export function ProjectFormDialog({
                   setTargetInvalid([]);
                 }
               }}
-              hint="选中即带出目标、操作约束与资产；作为本项目的默认任务模板，批量下发时自动带出。"
+              hint="选中即带出目的、操作约束与资产；作为本项目的默认任务模板，批量下发时自动带出。"
             />
           </div>
 
