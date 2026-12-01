@@ -2100,7 +2100,7 @@ export function DeleteTaskDialog({
           <Trash2Icon className="text-destructive" />
         </Button>
       </AlertDialogTrigger>
-      <AlertDialogContent>
+      <AlertDialogContent className="max-h-[85vh] overflow-y-auto">
         <AlertDialogHeader>
           <AlertDialogTitle>确认删除任务 #{task.id}？</AlertDialogTitle>
           <AlertDialogDescription className="break-words">

@@ -456,8 +456,6 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  /** 重新检测：以原任务为模板建一张全新的任务（source_task_ids 指向原任务）。 */
-  rescanTask: (id: string) => post<Task>(`/tasks/${id}/rescan`, {}),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
@@ -1519,6 +1517,27 @@ export const api = {
   // report_template_id 省略/null=走默认模板链。
   // V6-DUAL：observer_enabled（跨任务/项目内）与 reader_enabled（跨项目）是
   // 两个独立开关——各传各的值、后端各写各的列、各自回显，互不镜像。
+  /** 编辑项目并同步：资产差异（增→建任务 / 减→删任务）+ 其余字段同步到旗下任务。 */
+  syncProject: (
+    id: number,
+    input: {
+      name: string;
+      description: string;
+      owner: string;
+      concurrency: number;
+      observer_enabled: boolean;
+      reader_enabled: boolean;
+      reader_visible: boolean;
+      auto_report: boolean;
+      auto_report_tasks: boolean;
+      report_template_id: number | null;
+      task_template_id: number | null;
+      targets: string;
+      credentials: TaskCredentialPayload[];
+      constraints: { kind: "allow" | "deny"; text: string }[];
+    },
+  ) =>
+    post<{ created?: number[]; deleted?: number[]; synced_tasks?: number }>(`/projects/${id}/sync`, input),
   createProject: (input: {
     name: string;
     description?: string;

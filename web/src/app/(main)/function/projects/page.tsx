@@ -43,6 +43,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
 import { ProjectTaskTree } from "./_components/project-task-tree";
+import { ProjectFormDialog } from "@/components/project-form-dialog";
 import { CreateTaskSheet } from "@/app/(main)/function/tasks/page";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
@@ -115,10 +116,10 @@ export default function ProjectsPage() {
         onDeleteProject={setDeleteTarget}
       />
 
-      <CreateProjectDialog
+      <ProjectFormDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        onCreated={() => {
+        onSaved={() => {
           setCreateOpen(false);
           load();
         }}
@@ -151,296 +152,8 @@ export default function ProjectsPage() {
   );
 }
 
-// CreateProjectDialog 新建项目：名称必填，目的/负责人/并发数可选。
-// T19 新增四设置控件：跨任务阅读（项目内）/ 跨项目阅读 / 自动写报告
-// （三 Switch，默认关）+ 报告模板（下拉，可留空=默认链）。后端 create 字段集
-// 已与 PATCH 对齐（方案 A），四控件值直接进 POST body。
-// V6-DUAL：observer_enabled 与 reader_enabled 是两个独立尺度，各传各的值、
-// 各自生效——绝不合并成一个开关，也绝不传同值镜像。
-function CreateProjectDialog({
-  open,
-  onOpenChange,
-  onCreated,
-}: {
-  open: boolean;
-  onOpenChange: (o: boolean) => void;
-  onCreated: () => void;
-}) {
-  const [name, setName] = React.useState("");
-  // 目的 = 这次测试要达成什么；资产 = URL/IP 清单（行式，含凭据）；约束 = allow/deny。
-  const [purpose, setPurpose] = React.useState("");
-  const [targetRaw, setTargetRaw] = React.useState("");
-  const [targetRows, setTargetRows] = React.useState<TargetCredRow[]>([]);
-  const [targetInvalid, setTargetInvalid] = React.useState<string[]>([]);
-  const [constraintItems, setConstraintItems] = React.useState<ConstraintItem[]>([]);
-  const [owner, setOwner] = React.useState("");
-  const [concurrency, setConcurrency] = React.useState("2");
-  const [observer, setObserver] = React.useState(false);
-  const [reader, setReader] = React.useState(false);
-  const [visible, setVisible] = React.useState(false);
-  const [autoReport, setAutoReport] = React.useState(false);
-  const [autoReportTasks, setAutoReportTasks] = React.useState(false);
-  const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
-  // 项目默认任务模板（task_templates.id）：只存引用，批量下发时带出。
-  const [taskTemplateID, setTaskTemplateID] = React.useState<number | null>(null);
-  const [templates, setTemplates] = React.useState<{ id: number; name: string; is_default: boolean }[]>([]);
-  const [saving, setSaving] = React.useState(false);
-  // 模态弹窗会给 body 设 pointer-events:none，模板下拉默认 portal 到 body 就点不中
-  // （表现为「选不中任务模板」）。把下拉 portal 到弹窗内容里，点击才落得到选项上。
-  const dialogContentRef = React.useRef<HTMLDivElement>(null);
-
-  const targetList = React.useMemo(() => rowsToTargets(targetRows), [targetRows]);
-
-  React.useEffect(() => {
-    if (open) {
-      setName("");
-      setPurpose("");
-      setTargetRaw("");
-      setTargetRows([]);
-      setTargetInvalid([]);
-      setConstraintItems([]);
-      setOwner("");
-      setConcurrency("2");
-      setObserver(false);
-      setReader(false);
-      setAutoReport(false);
-      setAutoReportTasks(false);
-      setTemplateId("");
-      setTaskTemplateID(null);
-      api
-        .reportTemplates()
-        .then(setTemplates)
-        .catch(() => setTemplates([]));
-    }
-  }, [open]);
-
-  async function submit() {
-    if (!name.trim()) {
-      toast.error("请填写项目名");
-      return;
-    }
-    const conc = Number(concurrency);
-    if (!Number.isFinite(conc) || conc < 1 || conc > 8) {
-      toast.error("并发数须为 1-8 的整数");
-      return;
-    }
-    setSaving(true);
-    try {
-      const p = await api.createProject({
-        name: name.trim(),
-        description: purpose.trim(),
-        owner: owner.trim(),
-        concurrency: conc,
-        observer_enabled: observer,
-        report_template_id: templateId ? Number(templateId) : null,
-        auto_report: autoReport,
-        auto_report_tasks: autoReportTasks,
-        reader_enabled: reader,
-        reader_visible: visible,
-        task_template_id: taskTemplateID,
-        // 项目默认测试资产：随项目保存，批量下发时作为默认值带出。
-        targets: targetRaw,
-        credentials: rowsToCredentials(targetRows),
-      });
-      // 约束先落项目：之后每次批量下发都会复制一份到新任务，作为项目默认边界。
-      if (constraintItems.length > 0) {
-        try {
-          await api.setProjectConstraints(p.id, constraintItems);
-        } catch (e) {
-          toast.warning(`项目已创建，但约束保存失败：${(e as Error).message}`, { duration: 8000 });
-        }
-      }
-      toast.success(`项目已创建：${p.name}`);
-      // 有资产就顺手下发首轮批量：项目与任务一次成型，不用再进详情页贴一遍。
-      // 批量失败不回滚项目——项目已经建好，用户可在详情页重新下发。
-      const willCreate = targetList.length;
-      if (willCreate > 0) {
-        try {
-          const r = await api.batchProjectTasks(p.id, {
-            targets: targetList.join("\n"),
-            concurrency: conc,
-            common: {
-              category_id: null,
-              credentials: rowsToCredentials(targetRows),
-              constraints: constraintItems,
-              desc_template: purpose.trim() ? `${purpose.trim()}\n资产：{target}` : undefined,
-            },
-          });
-          const createdN = r.created?.length ?? 0;
-          const skippedN = r.skipped?.length ?? 0;
-          const failedN = r.failed?.length ?? 0;
-          const bits = [`已下发 ${createdN} 个任务`];
-          if (skippedN) bits.push(`重复跳过 ${skippedN}`);
-          if (failedN) bits.push(`失败 ${failedN}`);
-          if (failedN) toast.warning(bits.join("，"), { duration: 8000 });
-          else toast.success(bits.join("，"));
-        } catch (e) {
-          toast.warning(`项目已创建，但批量下发失败：${(e as Error).message}`, { duration: 10000 });
-        }
-      }
-      onCreated();
-    } catch (e) {
-      toast.error("创建失败：" + (e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !saving && onOpenChange(o)}>
-      <DialogContent ref={dialogContentRef} className="max-h-[92vh] overflow-y-auto sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle>新建项目</DialogTitle>
-        </DialogHeader>
-        <div className="grid gap-4 py-2">
-          <div className="grid gap-2">
-            <Label htmlFor="p-name">名称 *</Label>
-            <Input id="p-name" placeholder="如：2026 春招渗透测试" value={name} onChange={(e) => setName(e.target.value)} />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="p-purpose">目的</Label>
-            <Textarea
-              id="p-purpose"
-              rows={3}
-              placeholder="这次测试要达成什么、背景与范围说明；会作为每个子任务的目的前缀。"
-              value={purpose}
-              onChange={(e) => setPurpose(e.target.value)}
-            />
-          </div>
-
-          {/* 资产 + 凭据：粘贴 → 解析 → 一行一个资产，每行带账号密码。 */}
-          <div className="rounded-lg border p-3">
-            <TargetCredentialEditor
-              rows={targetRows}
-              onChange={setTargetRows}
-              raw={targetRaw}
-              onRawChange={setTargetRaw}
-              invalid={targetInvalid}
-              onInvalidChange={setTargetInvalid}
-              onParsed={({ count, duplicate, invalid }) => {
-                const bits = [`有效 ${count} 条`];
-                if (duplicate) bits.push(`去重 ${duplicate} 条`);
-                if (invalid) bits.push(`剔除 ${invalid} 条非法`);
-                toast.success(bits.join("，"));
-              }}
-              disabled={saving}
-              rawRows={5}
-            />
-          </div>
-
-          {/* 约束：自然语言 → LLM 编成 allow/deny；随项目保存并复制给每个任务。 */}
-          <div className="rounded-lg border p-3">
-            <ConstraintEditor
-              items={constraintItems}
-              onChange={setConstraintItems}
-              disabled={saving}
-              rawRows={3}
-            />
-          </div>
-
-          <div className="grid grid-cols-2 items-start gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="p-owner">负责人</Label>
-              <Input id="p-owner" placeholder="可留空" value={owner} onChange={(e) => setOwner(e.target.value)} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="p-conc">批量任务并发数</Label>
-              <Input id="p-conc" type="number" min={1} max={8} value={concurrency} onChange={(e) => setConcurrency(e.target.value)} />
-            </div>
-          </div>
-          <p className="text-muted-foreground -mt-2 text-xs">并发数：1=严格串行，2=同时两任务（默认）。</p>
-          <div className="grid gap-2">
-            <Label htmlFor="p-template">报告模板</Label>
-            <NativeSelect id="p-template" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
-              <NativeSelectOption value="">默认模板（跟随全局默认链）</NativeSelectOption>
-              {templates.map((t) => (
-                <NativeSelectOption key={t.id} value={String(t.id)}>
-                  {t.name}
-                  {t.is_default ? "（默认）" : ""}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <p className="text-muted-foreground text-xs">整项目收官自动写报告时用的模板；留空则用全局默认模板链。</p>
-          </div>
-          <div className="rounded-lg border p-3">
-            <TaskTemplateControls
-              description=""
-              goal=""
-              constraints={constraintItems}
-              targets={targetRaw}
-              selectedTemplateID={taskTemplateID}
-              onSelectedTemplateIDChange={setTaskTemplateID}
-              portalContainer={dialogContentRef}
-              referenceOnly
-              onApply={(t) => {
-                // 模板内容整体带出：目的（= 项目描述，批量下发时作描述模板）、
-                // 操作约束、资产。模板没定义资产时保留用户已粘的内容，不清空。
-                if (t.description?.trim()) setPurpose(t.description);
-                if (t.constraints?.length) {
-                  setConstraintItems(t.constraints.map((c) => ({ kind: c.kind, text: c.text })));
-                }
-                if (t.targets?.trim()) {
-                  setTargetRaw(t.targets);
-                  setTargetRows(rowsFromTargets(t.targets));
-                  setTargetInvalid([]);
-                }
-              }}
-              hint="选中即带出目的、操作约束与资产；作为本项目的默认任务模板，批量下发时自动带出。"
-            />
-          </div>
-
-          {/* 初始资产 + 凭据已在上面按行式录入，这里不再重复。 */}
-          <div className="grid gap-3 rounded-lg border p-3">
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>跨任务阅读者（项目内）</span>
-              <Switch checked={observer} onCheckedChange={setObserver} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              本项目内任务之间共享经验：任务图变更触发跨任务阅读者，判定勾连后 adopt 并给规划者下发 hint。与跨项目无关。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>跨项目阅读者</span>
-              <Switch checked={reader} onCheckedChange={setReader} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              本项目使用跨项目阅读：允许阅读者去别的项目找可复用打法。只控制「去读别人」，不代表别人能读你。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>阅读者可视性（被其它项目读取）</span>
-              <Switch checked={visible} onCheckedChange={setVisible} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              开启后本项目的任务可以被其它项目的阅读者当参考（它们把可复用打法采纳到自己正在跑的任务上）。
-              改这里会连带修改本项目下所有任务，单个任务可再单独关掉。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>只出一个项目报告（汇总）</span>
-              <Switch checked={autoReport} onCheckedChange={setAutoReport} />
-            </label>
-            <p className="text-muted-foreground text-xs">全部任务收官后生成一份项目汇总报告。</p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>子任务都出报告</span>
-              <Switch checked={autoReportTasks} onCheckedChange={setAutoReportTasks} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              每个子任务终态各生成一份任务报告。两个勾选可同时开启（汇总 + 每个子任务各一份）；任务级勾选始终叠加生效。
-            </p>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={submit} disabled={saving}>
-            {saving ? "创建中…" : targetList.length > 0 ? `创建并下发 ${targetList.length} 个任务` : "创建"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// DeleteProjectDialog 永久删除项目：清理项与任务删除完全一致（同一个
+// 新建项目表单已抽到 @/components/project-form-dialog（编辑项目复用同一张表单）。
+// DeleteProjectDialog 项目删除：清理项与任务删除完全一致（同一个
 // DeleteOptionFields），另外多一个「同时删除旗下任务」开关——关掉时任务保留，
 // 只是失去项目归属（后端 FK SET NULL），与任务侧的处置动作保持同一套语义。
 function DeleteProjectDialog({
@@ -496,7 +209,7 @@ function DeleteProjectDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={(o) => !deleting && onOpenChange(o)}>
-      <AlertDialogContent className="sm:max-w-xl">
+      <AlertDialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <AlertDialogHeader>
           <AlertDialogTitle>永久删除项目「{project?.name}」？</AlertDialogTitle>
           <AlertDialogDescription className="break-words">

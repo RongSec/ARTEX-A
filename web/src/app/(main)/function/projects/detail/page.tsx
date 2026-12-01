@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { ProjectBatchTasks } from "@/components/project-batch-tasks";
+import { ProjectFormDialog } from "@/components/project-form-dialog";
 import { ConstraintEditor, type ConstraintItem } from "@/components/constraint-editor";
 import {
   TargetCredentialEditor,
@@ -108,7 +108,6 @@ function ProjectDetailInner() {
   const [templates, setTemplates] = React.useState<ReportTemplate[]>([]);
   // 项目级暂停/继续请求中（必须放在任何 early return 之前，否则 Hook 顺序错乱）。
   const [projectBusy, setProjectBusy] = React.useState(false);
-  const [rescanningAll, setRescanningAll] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -168,34 +167,6 @@ function ProjectDetailInner() {
           : tasks.length === 0
             ? ({ label: "空闲", variant: "outline" } as const)
             : ({ label: "已收官", variant: "outline" } as const);
-
-  // 项目级重新检测：为项目内每个任务各建一个「来源任务=原任务」的新任务。
-  // 上限 50 条：982 个任务的队列按这个按钮一次全重跑，会把项目额度彻底堵死。
-  async function rescanProject(all: Task[]) {
-    if (all.length === 0) {
-      toast.error("项目下还没有任务");
-      return;
-    }
-    if (all.length > 50) {
-      toast.error(`项目内 ${all.length} 个任务，超过一次性重新检测上限（50）。请到任务详情逐个重跑。`);
-      return;
-    }
-    setRescanningAll(true);
-    let ok = 0;
-    let failed = 0;
-    for (const t of all) {
-      try {
-        await api.rescanTask(t.id);
-        ok++;
-      } catch {
-        failed++;
-      }
-    }
-    setRescanningAll(false);
-    if (ok > 0) toast.success(`已创建 ${ok} 个重新检测任务（来源任务指向各自原任务）${failed ? `，${failed} 个失败` : ""}`);
-    else toast.error("重新检测全部失败，请查看任务详情");
-    load();
-  }
 
   async function archiveToggle() {
     try {
@@ -276,41 +247,13 @@ function ProjectDetailInner() {
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <ProjectBatchTasks
-            projectID={p.id}
-            concurrency={p.concurrency}
-            defaultTemplateID={p.task_template_id}
-            defaultTargets={p.targets}
-            defaultCredentials={p.credentials}
-            disabled={p.status !== "active"}
-            onDone={load}
-          />
-          <AlertDialog>
-            <AlertDialogTrigger asChild>
-              <Button variant="outline" size="sm" disabled={rescanningAll || tasks.length === 0}>
-                {rescanningAll ? <RefreshCwIcon className="animate-spin" /> : <RefreshCwIcon />}
-                重新检测
-              </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>重新检测项目内全部任务？</AlertDialogTitle>
-                <AlertDialogDescription>
-                  将为项目内 {tasks.length} 个任务各创建一个新任务，来源任务指向各自的原任务；测试资产、项目约束、
-                  任务级拦截规则、模型链与超时全部继承，但探索图是空的，规划与验证按正常流程重走。原任务不受影响。
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>取消</AlertDialogCancel>
-                <AlertDialogAction onClick={() => void rescanProject(tasks)}>开始重新检测</AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          {/* 用户口径：编辑项目 = 和新建项目一模一样的表单，底部按钮叫「同步」。
+              批量下发、重新检测、铅笔编辑三个入口都收进这一个按钮里。 */}
+          <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
+            <PencilIcon data-icon="inline-start" /> 编辑项目
+          </Button>
           <Button variant="outline" size="icon" onClick={load} aria-label="刷新" disabled={loading}>
             <RefreshCwIcon className={loading ? "animate-spin" : ""} />
-          </Button>
-          <Button variant="outline" size="icon" onClick={() => setEditOpen(true)} aria-label="编辑项目">
-            <PencilIcon />
           </Button>
           <Button
             variant="outline"
@@ -352,7 +295,15 @@ function ProjectDetailInner() {
         </TabsContent>
       </Tabs>
 
-      <EditProjectDialog open={editOpen} onOpenChange={setEditOpen} project={p} templates={templates} onSaved={load} />
+      <ProjectFormDialog
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        project={p}
+        onSaved={() => {
+          setEditOpen(false);
+          load();
+        }}
+      />
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
@@ -736,198 +687,5 @@ function OverviewTab({
         )}
       </div>
     </div>
-  );
-}
-
-// EditProjectDialog PATCH 项目名/目的/负责人/并发 + 四设置开关
-//（跨任务阅读者/跨项目阅读者/自动报告 + 报告模板绑定，T19 与建项目对话框同构）。
-// report_template_id 三态：保持原值不动时不传键；选「默认模板」传 null=清绑定；
-// 选具体模板传数字=绑定（后端 *int64+Set 语义）。
-function EditProjectDialog({
-  open,
-  onOpenChange,
-  project,
-  templates,
-  onSaved,
-}: {
-  open: boolean;
-  onOpenChange: (o: boolean) => void;
-  project: ProjectDetail["project"];
-  templates: ReportTemplate[];
-  onSaved: () => void;
-}) {
-  const [name, setName] = React.useState(project.name);
-  const [description, setDescription] = React.useState(project.description);
-  const [owner, setOwner] = React.useState(project.owner);
-  const [concurrency, setConcurrency] = React.useState(String(project.concurrency));
-  const [observer, setObserver] = React.useState(project.observer_enabled);
-  const [reader, setReader] = React.useState(project.reader_enabled);
-  const [visible, setVisible] = React.useState(project.reader_visible);
-  const [autoReport, setAutoReport] = React.useState(project.auto_report);
-  const [autoReportTasks, setAutoReportTasks] = React.useState(project.auto_report_tasks);
-  const [templateId, setTemplateId] = React.useState<string>(project.report_template_id ? String(project.report_template_id) : "");
-  // 项目默认「任务模板」：建项目时可选的，编辑时必须也能改（用户口径：编辑要能改创建时的一切）。
-  const [taskTplId, setTaskTplId] = React.useState<string>(project.task_template_id ? String(project.task_template_id) : "");
-  const [taskTpls, setTaskTpls] = React.useState<{ id: number; name: string }[]>([]);
-  const [saving, setSaving] = React.useState(false);
-
-  React.useEffect(() => {
-    if (open) {
-      setName(project.name);
-      setDescription(project.description);
-      setOwner(project.owner);
-      setConcurrency(String(project.concurrency));
-      setObserver(project.observer_enabled);
-      setReader(project.reader_enabled);
-      setVisible(project.reader_visible);
-      setAutoReport(project.auto_report);
-      setAutoReportTasks(project.auto_report_tasks);
-      setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
-      setTaskTplId(project.task_template_id ? String(project.task_template_id) : "");
-      api
-        .taskTemplates()
-        .then((list) => setTaskTpls(list.map((t) => ({ id: t.id, name: t.name }))))
-        .catch(() => setTaskTpls([]));
-    }
-  }, [open, project]);
-
-  async function submit() {
-    if (!name.trim()) {
-      toast.error("请填写项目名");
-      return;
-    }
-    const conc = Number(concurrency);
-    if (!Number.isFinite(conc) || conc < 1 || conc > 8) {
-      toast.error("并发数须为 1-8 的整数");
-      return;
-    }
-    setSaving(true);
-    try {
-      await api.updateProject(project.id, {
-        name: name.trim(),
-        description: description.trim(),
-        owner: owner.trim(),
-        concurrency: conc,
-        observer_enabled: observer,
-        reader_enabled: reader,
-        reader_visible: visible,
-        auto_report: autoReport,
-        auto_report_tasks: autoReportTasks,
-        // "" = 默认链（显式 null 清除绑定）；数字 = 绑定该模板。
-        report_template_id: templateId ? Number(templateId) : null,
-        // 任务模板："" = 不绑定（清除），数字 = 绑定；只影响之后新建/下发的任务。
-        task_template_id: taskTplId ? Number(taskTplId) : null,
-      });
-      toast.success("已保存");
-      onOpenChange(false);
-      onSaved();
-    } catch (e) {
-      toast.error("保存失败：" + (e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !saving && onOpenChange(o)}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>编辑项目</DialogTitle>
-        </DialogHeader>
-        <div className="grid gap-4 py-2">
-          <div className="grid gap-2">
-            <Label htmlFor="ep-name">名称 *</Label>
-            <Input id="ep-name" value={name} onChange={(e) => setName(e.target.value)} />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="ep-owner">负责人</Label>
-              <Input id="ep-owner" value={owner} onChange={(e) => setOwner(e.target.value)} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="ep-conc">并发数</Label>
-              <Input id="ep-conc" type="number" min={1} max={8} value={concurrency} onChange={(e) => setConcurrency(e.target.value)} />
-            </div>
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="ep-desc">目的</Label>
-            <Input id="ep-desc" value={description} onChange={(e) => setDescription(e.target.value)} />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="ep-ttpl">任务模板</Label>
-            <NativeSelect id="ep-ttpl" value={taskTplId} onChange={(e) => setTaskTplId(e.target.value)}>
-              <NativeSelectOption value="">不绑定（用建任务时手填的内容）</NativeSelectOption>
-              {taskTpls.map((t) => (
-                <NativeSelectOption key={t.id} value={String(t.id)}>
-                  {t.name}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <p className="text-muted-foreground text-xs">
-              批量下发时预先带出的目的/资产/目标说明/分类/约束。**模板内容改了不会自动套到已建任务上**，
-              要覆盖只能重新选一次（或在下发弹窗里重新点一下模板）。
-            </p>
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="ep-template">报告模板</Label>
-            <NativeSelect id="ep-template" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
-              <NativeSelectOption value="">默认模板（跟随全局默认链）</NativeSelectOption>
-              {templates.map((t) => (
-                <NativeSelectOption key={t.id} value={String(t.id)}>
-                  {t.name}
-                  {t.is_default ? "（默认）" : ""}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <p className="text-muted-foreground text-xs">整项目收官自动写报告时用的模板；选「默认模板」= 清除专属绑定。</p>
-          </div>
-          <div className="grid gap-3 rounded-lg border p-3">
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>跨任务阅读者（项目内）</span>
-              <Switch checked={observer} onCheckedChange={setObserver} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              本项目内任务之间共享经验：任务图变更触发跨任务阅读者，判定勾连后 adopt 并给规划者下发 hint。与跨项目无关。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>跨项目阅读者</span>
-              <Switch checked={reader} onCheckedChange={setReader} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              本项目使用跨项目阅读：允许阅读者去别的项目找可复用打法。只控制「去读别人」，不代表别人能读你。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>阅读者可视性（被其它项目读取）</span>
-              <Switch checked={visible} onCheckedChange={setVisible} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              开启后本项目的任务可以被其它项目的阅读者当参考：它们读到可复用的打法后，会把 hint
-              挂到它们自己正在跑的任务上（不会写进本项目的任务）。
-              改这里会连带修改本项目下所有任务；单个任务可在任务详情页单独关掉。
-            </p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>只出一个项目报告（汇总）</span>
-              <Switch checked={autoReport} onCheckedChange={setAutoReport} />
-            </label>
-            <p className="text-muted-foreground text-xs">全部任务收官后按上方模板生成一份项目汇总报告。</p>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>子任务都出报告</span>
-              <Switch checked={autoReportTasks} onCheckedChange={setAutoReportTasks} />
-            </label>
-            <p className="text-muted-foreground text-xs">
-              每个子任务终态各生成一份任务报告。两个勾选可同时开启；任务级勾选始终叠加生效。三项均默认关。
-            </p>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={submit} disabled={saving}>
-            {saving ? "保存中…" : "保存"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   );
 }

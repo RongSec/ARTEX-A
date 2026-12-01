@@ -96,8 +96,9 @@ export function DeleteOptionFields({
   return (
     <FieldSet>
       <FieldLegend variant="label">同时清理关联数据</FieldLegend>
-      <FieldGroup className="gap-3">
-        <Field orientation="horizontal">
+      {/* 用户口径：清理项条目多、一屏放不下且不能滚——两列排布（窄屏仍单列）。 */}
+      <FieldGroup className="grid gap-3 sm:grid-cols-2">
+        <Field orientation="horizontal" className="sm:col-span-2">
           <Checkbox
             id={`delete-all-${idPrefix}`}
             checked={allChecked}
