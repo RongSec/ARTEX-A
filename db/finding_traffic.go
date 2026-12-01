@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -439,6 +440,43 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb) RETURNING id`, in.TaskID
 }
 
 // RecordFinding is the atomic legacy/no-recorder path used by tools and tests.
+// FindDuplicateFinding 在**本任务**里找一条「同名（忽略大小写与首尾空格）+ 同类别 +
+// 同资产集合」的已有漏洞，用于登记前查重。asset_ids 是 jsonb 数组，用双向包含比较，
+// 不受元素顺序影响；空集合只与空集合相同，避免「同名的两个主机漏洞」被误合并。
+//
+// 返回 0 表示没有重复。查询失败按「没有重复」处理（登记不能被查重拖垮）。
+func (s *ExplorationStore) FindDuplicateFinding(taskID int64, vulnclass, name string, assetIDs []int64) (int64, error) {
+	if taskID <= 0 || strings.TrimSpace(name) == "" {
+		return 0, nil
+	}
+	ids := append([]int64(nil), assetIDs...)
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := ids[:0]
+	for _, id := range ids {
+		if len(out) == 0 || out[len(out)-1] != id {
+			out = append(out, id)
+		}
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.db.QueryRow(`SELECT id FROM findings
+WHERE task_id=$1
+  AND lower(btrim(name))=lower(btrim($2))
+  AND COALESCE(vulnclass,'')=$3
+  AND asset_ids @> $4::jsonb AND asset_ids <@ $4::jsonb
+ORDER BY id LIMIT 1`, taskID, name, vulnclass, string(raw)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
 	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })

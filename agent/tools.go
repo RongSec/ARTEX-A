@@ -58,7 +58,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
-	reproEnricher   ReproEnricher // T14(2/2) finding 落库后异步回填复现↔流量关联（nil=零行为）
+	reproEnricher   ReproEnricher    // T14(2/2) finding 落库后异步回填复现↔流量关联（nil=零行为）
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
@@ -1480,7 +1480,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的漏洞（**登记前先用 list_findings 看本任务已有漏洞，同名同资产的不会重复入库**），用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence": str("证据/PoC 文本"),
@@ -1536,6 +1536,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// T14(1/2)：reproduction 原样进双写链路（节点 payload + findings 列）。
 		// T14(2/2)：落库【后】异步把每步逐字报文回填成真实 exchange_id——见
 		// ReproEnricher 契约（旁路、非阻塞、失败只 log，绝不影响登记）。
+		// 查重兜底：模型不一定每次都先 list_findings。同任务 + 同名（忽略大小写）+ 同类别 +
+		// 同资产集合 = 同一条漏洞，直接返回已有 id，不再插一条重复记录。
+		if dup, derr := t.ts.FindDuplicateFinding(t.taskID, a.VulnClass, a.Name, pidList(a.AssetIDs)); derr == nil && dup > 0 {
+			return actool.Text(fmt.Sprintf("duplicate: 本任务已登记过这条漏洞（finding_id=%d，同名/同类别/同资产），本次未重复登记。补充证据请用 bind_finding_traffic 或 update_finding_report，不要重复 report_finding。", dup)), nil
+		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Reproduction: a.Reproduction}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {

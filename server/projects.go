@@ -135,8 +135,8 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		TaskTemplateID *int64 `json:"task_template_id"`
 		// Targets/Credentials 项目默认测试资产（原始文本）与凭据行；批量下发
 		// 时作为默认值带出，项目详情页可编辑。
-		Targets     string              `json:"targets"`
-		Credentials []map[string]any    `json:"credentials"`
+		Targets     string           `json:"targets"`
+		Credentials []map[string]any `json:"credentials"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -273,6 +273,12 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.Status == "active" {
+		// 项目已经是 active，但可能有「因项目暂停而暂停、额度不够没恢复」的任务
+		// （paused_by_project=true）。原实现直接 return，这批任务就永远醒不过来。
+		if n := s.resumeProjectBacklog(pid, p.Concurrency); n > 0 {
+			writeJSON(w, 200, map[string]any{"ok": true, "status": "active", "resumed": n})
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "status": "active", "resumed": 0})
 		return
 	}
@@ -562,6 +568,14 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 项目默认测试资产：整段替换（空串=清空）；凭据是数组，整段替换。
+	// 旧的 targets 先留一份：更新成功后要把增删同步到执行侧（未终态任务）。
+	var oldTargets *string
+	if _, has := raw["targets"]; has {
+		if cur, err := s.m.PG().GetProject(pid); err == nil && cur != nil {
+			old := cur.Targets
+			oldTargets = &old
+		}
+	}
 	if v, has := raw["targets"]; has {
 		var sVal string
 		if err := json.Unmarshal(v, &sVal); err != nil {
@@ -586,6 +600,10 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// 项目默认资产增删 → 同步到本项目未终态任务（用户口径：项目里改了，执行侧要跟上）。
+	if oldTargets != nil && *oldTargets != p.Targets {
+		s.syncProjectTargets(pid, *oldTargets, p.Targets, p.Credentials)
 	}
 	// 勾选「跨项目阅读」时顺手打开 reader 的全局触发器：项目开关只表示
 	// 「允许读」，真正跑不跑还取决于 agent_triggers.enabled（默认关）。否则
@@ -716,4 +734,197 @@ func (s *Server) tasksAttachProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, taskDTO(t, s.resolvedTaskStatus(t)))
+}
+
+// =====================================================================
+// 项目默认测试资产 → 执行侧同步
+// =====================================================================
+
+// syncProjectTargets 把「项目默认测试资产」的增删同步到本项目所有**未终态**任务。
+//
+// 语义（用户口径）：项目只是集合，粒度的落点是任务。项目里新增一条资产，项目内
+// 正在跑/排队/暂停的任务都要能用到它；删掉一条，就不该再出现在任务的测试资产里。
+// 已终态任务不动——它们已经交过报告，改历史只会让人对不上账；补测走「重新检测」。
+//
+// 只同步资产（增/删），凭据变更不在这里做：改凭据是覆盖 auth，需要按 target 精确
+// 匹配，留待单独的「凭据同步」（风险更高，先不混在资产 diff 里）。
+func (s *Server) syncProjectTargets(pid int64, oldText, newText string, creds []map[string]any) {
+	as := s.m.Assets()
+	if as == nil {
+		return
+	}
+	oldSet := map[string]bool{}
+	for _, t := range cleanTargets(strings.Split(oldText, "\n")) {
+		oldSet[t] = true
+	}
+	newSet := map[string]bool{}
+	for _, t := range cleanTargets(strings.Split(newText, "\n")) {
+		newSet[t] = true
+	}
+	var added, removed []string
+	for t := range newSet {
+		if !oldSet[t] {
+			added = append(added, t)
+		}
+	}
+	for t := range oldSet {
+		if !newSet[t] {
+			removed = append(removed, t)
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return
+	}
+
+	var touched int
+	for _, task := range s.m.List() {
+		if task.ProjectID == nil || *task.ProjectID != pid {
+			continue
+		}
+		lifecycle := task.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) || s.engine.IsDeleting(task.ID) {
+			continue
+		}
+		taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+		for _, raw := range added {
+			s.seedTargetAsset(task, raw, targetAuth(creds, raw))
+			// 范围（覆盖度分母）也要跟上：只挂资产不登记范围，覆盖度会漏掉新目标。
+			if kind, value := classifyTarget(raw); kind != "" {
+				switch kind {
+				case "service":
+					_ = as.AddAutoScope(taskID, "service", "", value, "")
+				case "ip":
+					_ = as.AddAutoScope(taskID, "ip", "", "", value)
+				default:
+					_ = as.AddAutoScope(taskID, kind, value, "", "")
+				}
+			}
+			touched++
+		}
+		for _, raw := range removed {
+			s.detachProjectTargetFromTask(task, raw, as)
+			touched++
+		}
+	}
+	if touched > 0 {
+		log.Printf("[project] 项目 %d 默认资产变更已同步到执行侧：+%d -%d 条×%d 个任务", pid, len(added), len(removed), touched/(len(added)+len(removed)))
+	}
+}
+
+// targetAuth 从项目凭据行里挑出属于这条资产的条目（target 精确匹配，忽略大小写）。
+func targetAuth(creds []map[string]any, target string) []map[string]any {
+	var out []map[string]any
+	for _, c := range creds {
+		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(c["target"])), target) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// detachProjectTargetFromTask 从任务上摘掉一条资产，并删掉它对应的 scope 行。
+// 只摘本项目默认资产同步下来的那一份；任务自己独有的其它资产不受影响。
+func (s *Server) detachProjectTargetFromTask(task *Task, raw string, as *db.AssetStore) {
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	if taskID <= 0 {
+		return
+	}
+	want := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+	assets, _, err := as.QueryDeclaredTaskAssets(taskID, "", 500, 0)
+	if err == nil {
+		for _, a := range assets {
+			if strings.EqualFold(strings.TrimRight(assetSeedValue(a), "/"), want) {
+				if ok, derr := as.DetachAssetFromTask(taskID, a.ID); derr == nil && ok {
+					log.Printf("[project] task %s 摘除资产 %s（项目默认资产删除）", task.ID, want)
+				}
+			}
+		}
+	}
+	scopes, err := as.ListTaskScope(taskID)
+	if err != nil {
+		return
+	}
+	for _, sc := range scopes {
+		if strings.EqualFold(strings.TrimRight(scopeCanonicalValue(sc), "/"), want) {
+			if _, derr := as.DeleteTaskScope(taskID, sc.ID); derr != nil {
+				log.Printf("[project] task %s 删除 scope %d 失败: %v", task.ID, sc.ID, derr)
+			}
+		}
+	}
+}
+
+// assetSeedValue 取资产的「原始登记值」：service/endpoint 用 URL，其余用域名/IP。
+func assetSeedValue(a *db.Asset) string {
+	switch a.Type {
+	case "service", "endpoint":
+		if a.URL != "" {
+			return a.URL
+		}
+		return a.Domain
+	case "root_domain", "subdomain":
+		return a.Domain
+	default:
+		return a.IP
+	}
+}
+
+// scopeCanonicalValue 把一行 scope 还原成用户填的那一串，用于和 targets 文本比对。
+func scopeCanonicalValue(sc db.TaskScope) string {
+	switch sc.Kind {
+	case "service":
+		if sc.Value != "" {
+			return sc.Value
+		}
+		return sc.Domain
+	case "ip", "cidr":
+		return strings.TrimSuffix(strings.TrimSuffix(sc.Net, "/32"), "/128")
+	default:
+		return sc.Domain
+	}
+}
+
+// resumeProjectBacklog 在项目 active 时把「因项目暂停而暂停」的任务按剩余额度恢复，
+// 并清掉 paused_by_project 标记。返回恢复个数。
+//
+// 为什么需要它：projectsResume 只恢复 budget 个，多出来的保留 paused_by_project=true
+// 等下次「继续」。但任务收官空出槽位后没有任何地方再触发一次恢复，这批任务就永久
+// 停在 paused（sdwan 三个任务卡了 9 小时的根因）。终态钩子与「继续」都会调这里。
+func (s *Server) resumeProjectBacklog(pid int64, concurrency int) int {
+	p, err := s.m.PG().GetProject(pid)
+	if err != nil || p == nil || p.Status != "active" {
+		return 0
+	}
+	if concurrency <= 0 {
+		concurrency = p.Concurrency
+	}
+	ids, err := s.m.PG().ProjectPausedTaskIDs(pid)
+	if err != nil || len(ids) == 0 {
+		return 0
+	}
+	budget := concurrency - s.projectOccupiedSlots(pid)
+	if budget <= 0 {
+		return 0
+	}
+	resumed := 0
+	for _, id := range ids {
+		if budget <= 0 {
+			break
+		}
+		t, ok := s.m.Task(strconv.FormatInt(id, 10))
+		if !ok {
+			_ = s.m.PG().ClearTaskPausedByProject(id)
+			continue
+		}
+		if _, err := s.applyTaskControl(t, "resume"); err != nil {
+			log.Printf("[project-backlog] task %d 恢复失败: %v", id, err)
+			continue
+		}
+		_ = s.m.PG().ClearTaskPausedByProject(id)
+		budget--
+		resumed++
+	}
+	if resumed > 0 {
+		log.Printf("[project-backlog] project %d 自动恢复 %d 个因项目额度排队暂停的任务", pid, resumed)
+	}
+	return resumed
 }

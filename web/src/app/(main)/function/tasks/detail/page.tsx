@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, EyeIcon, EyeOffIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, EyeIcon, EyeOffIcon, PauseIcon, PlayIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -219,6 +219,7 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [rescanning, setRescanning] = React.useState(false);
   const [togglingVisible, setTogglingVisible] = React.useState(false);
 
   React.useEffect(() => {
@@ -308,6 +309,21 @@ function TaskDetailInner() {
       toast.error("切换失败：" + (e as Error).message);
     } finally {
       setTogglingVisible(false);
+    }
+  }
+
+  // 重新检测：建一张全新的任务（来源任务=本任务），资产/约束/拦截规则/模型链全继承，
+  // 但图是空的——上一轮的结论不会被当成这一轮跑出来的。
+  async function rescanTask() {
+    setRescanning(true);
+    try {
+      const nt = await api.rescanTask(id);
+      toast.success(`已创建重新检测任务 #${nt.id}（来源任务 #${id}）`);
+      router.push(`/function/tasks/detail?id=${nt.id}`);
+    } catch (e) {
+      toast.error("重新检测失败：" + (e as Error).message);
+    } finally {
+      setRescanning(false);
     }
   }
 
@@ -419,6 +435,26 @@ function TaskDetailInner() {
             </TooltipContent>
           </Tooltip>
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button size="icon" variant="ghost" aria-label="重新检测" title="重新检测：以本任务为模板新建一个任务并完整重跑">
+                {rescanning ? <Spinner /> : <RefreshCwIcon />}
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>重新检测任务 #{task.id}？</AlertDialogTitle>
+                <AlertDialogDescription>
+                  会新建一个任务并以本任务为「来源任务」：测试资产、项目约束、任务级拦截规则、模型链、超时全部继承，
+                  但探索图是空的，规划与验证按正常流程重走一遍。原任务不受影响。
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>取消</AlertDialogCancel>
+                <AlertDialogAction onClick={() => void rescanTask()}>开始重新检测</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
             <AlertDialog>

@@ -180,6 +180,9 @@ func (m *Manager) autoReportLockFor(projectID int64) *sync.Mutex {
 // 窗口（上次进程建的 job 已 done、新进程再次派发）不在本期范围：终态任务
 // 重启后不会再 emit（钩子只在状态转换成功时派发）。
 func (s *Server) settleProjectAndReport(pid, taskID int64, status string, boundTemplate *int64) {
+	// 一个任务收官 = 项目空出一个并发槽：先把「因项目额度排队暂停」的任务捡起来，
+	// 否则它们会一直停到有人手动点「继续项目」（sdwan 三个任务卡 9 小时的根因）。
+	s.resumeProjectBacklog(pid, 0)
 	pg := s.m.pg
 	mu := s.m.autoReportLockFor(pid)
 	mu.Lock()

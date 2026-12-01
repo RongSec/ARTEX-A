@@ -43,6 +43,7 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
+  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
@@ -107,6 +108,7 @@ function ProjectDetailInner() {
   const [templates, setTemplates] = React.useState<ReportTemplate[]>([]);
   // 项目级暂停/继续请求中（必须放在任何 early return 之前，否则 Hook 顺序错乱）。
   const [projectBusy, setProjectBusy] = React.useState(false);
+  const [rescanningAll, setRescanningAll] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -166,6 +168,34 @@ function ProjectDetailInner() {
           : tasks.length === 0
             ? ({ label: "空闲", variant: "outline" } as const)
             : ({ label: "已收官", variant: "outline" } as const);
+
+  // 项目级重新检测：为项目内每个任务各建一个「来源任务=原任务」的新任务。
+  // 上限 50 条：982 个任务的队列按这个按钮一次全重跑，会把项目额度彻底堵死。
+  async function rescanProject(all: Task[]) {
+    if (all.length === 0) {
+      toast.error("项目下还没有任务");
+      return;
+    }
+    if (all.length > 50) {
+      toast.error(`项目内 ${all.length} 个任务，超过一次性重新检测上限（50）。请到任务详情逐个重跑。`);
+      return;
+    }
+    setRescanningAll(true);
+    let ok = 0;
+    let failed = 0;
+    for (const t of all) {
+      try {
+        await api.rescanTask(t.id);
+        ok++;
+      } catch {
+        failed++;
+      }
+    }
+    setRescanningAll(false);
+    if (ok > 0) toast.success(`已创建 ${ok} 个重新检测任务（来源任务指向各自原任务）${failed ? `，${failed} 个失败` : ""}`);
+    else toast.error("重新检测全部失败，请查看任务详情");
+    load();
+  }
 
   async function archiveToggle() {
     try {
@@ -255,6 +285,27 @@ function ProjectDetailInner() {
             disabled={p.status !== "active"}
             onDone={load}
           />
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button variant="outline" size="sm" disabled={rescanningAll || tasks.length === 0}>
+                {rescanningAll ? <RefreshCwIcon className="animate-spin" /> : <RefreshCwIcon />}
+                重新检测
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>重新检测项目内全部任务？</AlertDialogTitle>
+                <AlertDialogDescription>
+                  将为项目内 {tasks.length} 个任务各创建一个新任务，来源任务指向各自的原任务；测试资产、项目约束、
+                  任务级拦截规则、模型链与超时全部继承，但探索图是空的，规划与验证按正常流程重走。原任务不受影响。
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>取消</AlertDialogCancel>
+                <AlertDialogAction onClick={() => void rescanProject(tasks)}>开始重新检测</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
           <Button variant="outline" size="icon" onClick={load} aria-label="刷新" disabled={loading}>
             <RefreshCwIcon className={loading ? "animate-spin" : ""} />
           </Button>
@@ -715,6 +766,9 @@ function EditProjectDialog({
   const [autoReport, setAutoReport] = React.useState(project.auto_report);
   const [autoReportTasks, setAutoReportTasks] = React.useState(project.auto_report_tasks);
   const [templateId, setTemplateId] = React.useState<string>(project.report_template_id ? String(project.report_template_id) : "");
+  // 项目默认「任务模板」：建项目时可选的，编辑时必须也能改（用户口径：编辑要能改创建时的一切）。
+  const [taskTplId, setTaskTplId] = React.useState<string>(project.task_template_id ? String(project.task_template_id) : "");
+  const [taskTpls, setTaskTpls] = React.useState<{ id: number; name: string }[]>([]);
   const [saving, setSaving] = React.useState(false);
 
   React.useEffect(() => {
@@ -729,6 +783,11 @@ function EditProjectDialog({
       setAutoReport(project.auto_report);
       setAutoReportTasks(project.auto_report_tasks);
       setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
+      setTaskTplId(project.task_template_id ? String(project.task_template_id) : "");
+      api
+        .taskTemplates()
+        .then((list) => setTaskTpls(list.map((t) => ({ id: t.id, name: t.name }))))
+        .catch(() => setTaskTpls([]));
     }
   }, [open, project]);
 
@@ -756,6 +815,8 @@ function EditProjectDialog({
         auto_report_tasks: autoReportTasks,
         // "" = 默认链（显式 null 清除绑定）；数字 = 绑定该模板。
         report_template_id: templateId ? Number(templateId) : null,
+        // 任务模板："" = 不绑定（清除），数字 = 绑定；只影响之后新建/下发的任务。
+        task_template_id: taskTplId ? Number(taskTplId) : null,
       });
       toast.success("已保存");
       onOpenChange(false);
@@ -791,6 +852,21 @@ function EditProjectDialog({
           <div className="grid gap-2">
             <Label htmlFor="ep-desc">目的</Label>
             <Input id="ep-desc" value={description} onChange={(e) => setDescription(e.target.value)} />
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="ep-ttpl">任务模板</Label>
+            <NativeSelect id="ep-ttpl" value={taskTplId} onChange={(e) => setTaskTplId(e.target.value)}>
+              <NativeSelectOption value="">不绑定（用建任务时手填的内容）</NativeSelectOption>
+              {taskTpls.map((t) => (
+                <NativeSelectOption key={t.id} value={String(t.id)}>
+                  {t.name}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+            <p className="text-muted-foreground text-xs">
+              批量下发时预先带出的目的/资产/目标说明/分类/约束。**模板内容改了不会自动套到已建任务上**，
+              要覆盖只能重新选一次（或在下发弹窗里重新点一下模板）。
+            </p>
           </div>
           <div className="grid gap-2">
             <Label htmlFor="ep-template">报告模板</Label>

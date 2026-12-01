@@ -456,6 +456,8 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
+  /** 重新检测：以原任务为模板建一张全新的任务（source_task_ids 指向原任务）。 */
+  rescanTask: (id: string) => post<Task>(`/tasks/${id}/rescan`, {}),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
