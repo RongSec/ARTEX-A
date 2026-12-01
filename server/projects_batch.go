@@ -36,8 +36,11 @@ type batchCreateReq struct {
 	Targets     string `json:"targets"` // 一行一目标
 	Concurrency *int   `json:"concurrency,omitempty"`
 	Common      struct {
-		NamePrefix           string  `json:"name_prefix,omitempty"`
-		DescTemplate         string  `json:"desc_template,omitempty"` // 含 {target} 占位；空=「目标：{target}」
+		NamePrefix   string `json:"name_prefix,omitempty"`
+		DescTemplate string `json:"desc_template,omitempty"` // 含 {target} 占位；空=不写描述
+		// GoalTemplate 是「项目目标」模板（含 {target}）：批量下发的任务用它当 goal；
+		// 空则退回「目标=资产本身」（原版行为）。
+		GoalTemplate         string  `json:"goal_template,omitempty"`
 		CategoryID           *int64  `json:"category_id,omitempty"`
 		LLMProfileIDs        []int64 `json:"llm_profile_ids,omitempty"`
 		TimeoutSeconds       int     `json:"timeout_seconds,omitempty"`
@@ -117,9 +120,7 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	descTmpl := strings.TrimSpace(req.Common.DescTemplate)
-	if descTmpl == "" {
-		descTmpl = "目标：{target}"
-	}
+	goalTmpl := strings.TrimSpace(req.Common.GoalTemplate)
 	// concurrency 若随请求带上：先落项目行再调度（Step 读到的是最新额度）。
 	concurrency := proj.Concurrency
 	if req.Concurrency != nil {
@@ -134,14 +135,21 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 	created := make([]string, 0, len(targets))
 	var failed []string
 	for _, target := range targets {
-		desc := strings.TrimSpace(strings.ReplaceAll(descTmpl, "{target}", target))
+		desc := ""
+		if descTmpl != "" {
+			desc = strings.TrimSpace(strings.ReplaceAll(descTmpl, "{target}", target))
+		}
+		goal := target
+		if goalTmpl != "" {
+			goal = strings.TrimSpace(strings.ReplaceAll(goalTmpl, "{target}", target))
+		}
 		// 任务名：没给前缀时直接用目标本身（URL/IP/CIDR）——这是最能代表资产
 		// 的默认名，树状列表里一眼能认出是哪台机器；给了前缀才拼前缀。
 		name := target
 		if prefix := strings.TrimSpace(req.Common.NamePrefix); prefix != "" {
 			name = prefix + target
 		}
-		t, err := s.m.CreateTaskWithOptions(desc, target, db.TaskCreateOptions{
+		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name:                 name,
 			CategoryID:           req.Common.CategoryID,
 			LLMProfileIDs:        req.Common.LLMProfileIDs,

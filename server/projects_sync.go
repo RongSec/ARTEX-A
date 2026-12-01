@@ -234,16 +234,18 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 			existing[strings.ToLower(strings.TrimSpace(task.Name))] = true
 		}
 	}
-	descTmpl := strings.TrimSpace(req.Description)
-	if descTmpl == "" {
-		descTmpl = "目标：{target}"
-	}
+	// 项目里填的那段文字是「目标」（含 {target} 占位），落到任务的 goal；
+	// 描述不参与——项目下有几十上百个任务，要求人逐条写描述不现实。
+	goalTmpl := strings.TrimSpace(req.Description)
 	for _, target := range added {
 		if existing[strings.ToLower(target)] {
 			continue
 		}
-		desc := strings.ReplaceAll(descTmpl, "{target}", target)
+		desc := ""
 		goal := target
+		if goalTmpl != "" {
+			goal = strings.ReplaceAll(goalTmpl, "{target}", target)
+		}
 		if tpl != nil {
 			// 模板就是「新建任务时该长什么样」，同步新增的任务也一样。
 			if tpl.Description != "" {
