@@ -1538,7 +1538,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// ReproEnricher 契约（旁路、非阻塞、失败只 log，绝不影响登记）。
 		// 查重兜底：模型不一定每次都先 list_findings。同任务 + 同名（忽略大小写）+ 同类别 +
 		// 同资产集合 = 同一条漏洞，直接返回已有 id，不再插一条重复记录。
-		if dup, derr := t.ts.FindDuplicateFinding(t.taskID, a.VulnClass, a.Name, pidList(a.AssetIDs)); derr == nil && dup > 0 {
+		if dup, derr := t.ts.FindDuplicateFinding(t.taskID, a.VulnClass, a.Name, a.Summary, pidList(a.AssetIDs)); derr == nil && dup > 0 {
 			return actool.Text(fmt.Sprintf("duplicate: 本任务已登记过这条漏洞（finding_id=%d，同名/同类别/同资产），本次未重复登记。补充证据请用 bind_finding_traffic 或 update_finding_report，不要重复 report_finding。", dup)), nil
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Reproduction: a.Reproduction}

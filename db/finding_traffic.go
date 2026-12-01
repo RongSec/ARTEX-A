@@ -445,8 +445,13 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb) RETURNING id`, in.TaskID
 // 不受元素顺序影响；空集合只与空集合相同，避免「同名的两个主机漏洞」被误合并。
 //
 // 返回 0 表示没有重复。查询失败按「没有重复」处理（登记不能被查重拖垮）。
-func (s *ExplorationStore) FindDuplicateFinding(taskID int64, vulnclass, name string, assetIDs []int64) (int64, error) {
-	if taskID <= 0 || strings.TrimSpace(name) == "" {
+func (s *ExplorationStore) FindDuplicateFinding(taskID int64, vulnclass, name, summary string, assetIDs []int64) (int64, error) {
+	key := strings.TrimSpace(name)
+	if key == "" {
+		// 没填名字时用摘要当键：历史数据里大量空名漏洞重复登记，只按 name 查重会漏。
+		key = strings.TrimSpace(summary)
+	}
+	if taskID <= 0 || key == "" {
 		return 0, nil
 	}
 	ids := append([]int64(nil), assetIDs...)
@@ -464,10 +469,10 @@ func (s *ExplorationStore) FindDuplicateFinding(taskID int64, vulnclass, name st
 	var id int64
 	err = s.db.QueryRow(`SELECT id FROM findings
 WHERE task_id=$1
-  AND lower(btrim(name))=lower(btrim($2))
+  AND lower(btrim(CASE WHEN btrim(name)='' THEN summary ELSE name END))=lower(btrim($2))
   AND COALESCE(vulnclass,'')=$3
   AND asset_ids @> $4::jsonb AND asset_ids <@ $4::jsonb
-ORDER BY id LIMIT 1`, taskID, name, vulnclass, string(raw)).Scan(&id)
+ORDER BY id LIMIT 1`, taskID, key, vulnclass, string(raw)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
