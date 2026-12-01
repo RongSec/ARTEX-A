@@ -18,6 +18,7 @@ const ROUTE = process.argv[3] || "/dashboard";
 const W = Number(process.argv[4] || 1440);
 const H = Number(process.argv[5] || 900);
 const FULL = process.argv[6] === "full";
+const WAIT = Number(process.env.ARTEX_WAIT || 3500);
 
 if (!OUT) {
   console.error("usage: node _shot.js <out.png> <route> [w] [h] [full]");
@@ -129,7 +130,7 @@ async function main() {
   });
 
   await S("Page.navigate", { url: `${BASE}${ROUTE}` });
-  await sleep(3500); // 等首屏数据（接口 + 图表）
+  await sleep(WAIT); // 等首屏数据（任务列表 1000+ 条时接口慢）
 
   const shot = await S("Page.captureScreenshot", {
     format: "png",
