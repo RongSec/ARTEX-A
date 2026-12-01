@@ -566,6 +566,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+	wk.SetTaskContext(t.Goal, t.Description) // 执行者也要知道任务目的，避免只为一条意图干活
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetReproEnricher(s.reproEnricherFor()) // T14(2/2): report_finding 落库后异步回填复现步骤↔exchange（nil 语义=traffic 未开时零行为）
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
