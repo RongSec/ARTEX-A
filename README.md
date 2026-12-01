@@ -423,7 +423,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：`projects` 表 + `tasks.project_id`；项目带 `concurrency`（项目内并发）；批量下发一行一目标拆任务；创建任务必须归属项目（不选落「未分类」）。
 - **效果**：项目页一屏看清「任务数 / 排队数 / 漏洞分布 / 谁在跑」。4 并发实测恒 4 个运行、FIFO 不乱、收官后下一 tick 自动补位。
 
-![项目与任务](docs/images/projects.png)
+![项目与任务](screenshots/chg-projects.png)
 
 #### 变更 02 · 并发准入回归原生：项目额度只是原生循环里的一句判断
 
@@ -431,7 +431,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：删掉第二套调度和三个配套查询；批量改走原生 `EnqueueTask(bootstrap)`；项目额度下沉成 `reconcileConcurrency` 里的 `projectAdmissionBudget`（与占槽同口径）。项目暂停会真的挡住新任务，「继续」按 `concurrency − 已占槽` 只恢复前 N 个。
 - **效果**：只剩一套「谁在跑」的账。实测 task#219 收官后 task#222 在下一 tick 补位；继续项目时多出来的任务保持暂停并回显 `still_paused`。
 
-![项目详情](docs/images/project-detail.png)
+![项目详情](screenshots/chg-project-detail.png)
 
 #### 变更 03 · 未分类：把孤儿任务收进一个普通项目
 
@@ -472,7 +472,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
   3. `SetTaskAssetSource` 不允许把 task/manual 覆盖成 agent；agent 对已声明资产也不再合并凭据（只读）。
 - **效果**：task#225 的卡片从 6 行（3 行重复 IP + 2 行接口）收敛到 1 行创建时目标；新建任务填 `https://demo.example.com:8443/portal`，卡片显示的就是这条完整 URL，`10.0.0.10` 显示为 IP。
 
-![测试资产](docs/images/task-test-assets.png)
+![测试资产](screenshots/chg-task-assets.png)
 
 #### 变更 09 · 测试范围与覆盖度
 
@@ -486,7 +486,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：`report_templates`（上传 docx 作底稿 + 锚点 + 章节开关）、`reports`（生成 job + 历史）、`report_settings`；模板编辑器带实时结构预览和自然语言调整；生成的报告可归档、可批量导出、可按命名规则落盘。
 - **效果**：交付物就是客户那份模板：页眉页脚、logo、表格框线、字体规格不变，只填锚点。
 
-![报告中心](docs/images/reports.png)
+![报告中心](screenshots/chg-reports.png)
 
 #### 变更 11 · 报文截图：左请求右响应，逐步骤插进报告
 
@@ -506,7 +506,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：跨任务聚合接口 + 前端三种视图（全部发现 / 按任务分组 / 按资产），严重度分档、类型与项目筛选、批量标记状态、导出。
 - **效果**：一屏掌握 165 条发现的分布与处置状态；每条带流量证据、复测入口、报告状态。
 
-![发现](docs/images/findings.png)
+![发现](screenshots/chg-findings.png)
 
 #### 变更 14 · 拦截：命令规则 + 资产闸门
 
@@ -514,7 +514,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：命令拦截（8 个工具的执行面、按优先级首条命中、内置规则覆盖递归删除/格式化/DROP/FLUSHALL/云存储批量删除/外泄管道）+ 资产拦截（全局 ∪ 任务级 block，任务级 allow 优先），两个页签同一套引擎。
 - **效果**：越界目标在 `insert_assets` 阶段就被拒（带原因），危险命令在工具执行前就被拦。
 
-![拦截规则](docs/images/intercept-rules.png)
+![拦截规则](screenshots/chg-intercept.png)
 
 #### 变更 15 · 三层安全红线
 
@@ -546,7 +546,7 @@ web/            Next.js 前端（静态导出后 go:embed 内嵌）
 - **方法**：活动流改为 `activity JOIN tasks` 的全局聚合（带任务名，行可点进任务）；LLM 指标直接读 `llm_records`：生成速率（输出 token ÷ 成功调用耗时）、失败率与错误 Top、延迟 P50/P95/Max、按模型拆分，时间序列固定 12 桶并支持 15m / 1h / 6h / 24h / 3d / 7d 六个窗口；Token 消耗只保留 `llm_usage` 一个口径。
 - **效果**：4 个任务并行时活动流不再空白；实测生成速率 ~20 tok/s、失败率 2.4%、P50 10.8s、P95 112s，长尾一眼可见；两套 token 数字并排的困惑消失。
 
-![仪表盘](docs/images/dashboard.png)
+![仪表盘](screenshots/chg-dashboard.png)
 
 #### 变更 20 · 项目树分页与折叠
 
@@ -625,8 +625,8 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 1. **CHANGELOG**：新增 `## [vX.Y.Z-hs.N]` 条目，写清「改了什么 / 为什么」。
 2. **README「逐项说明」**：这次新增的功能补一条「变更 NN」，行为有变化的改对应条目的「效果」。
    不允许只改版本号——README 是交付物的一部分。
-3. **截图**：改了 UI 就换 `docs/images/` 下对应的图（新功能没图 = 没写）。
-   截图用本机 Chrome 无头模式抓，脚本见 `docs/images/README.md`。
+3. **截图**：改了 UI 就换 `screenshots/` 下对应的图（新功能没图 = 没写）。
+   截图用本机 Chrome 无头模式抓，脚本见 `screenshots/SHOTS.md`。
 4. **回归**：`go build ./...`、`cd web && npx tsc --noEmit`、涉及的 `go test` 单测全绿。
 5. **打 tag 并推送**：`git tag -a vX.Y.Z-hs.N && git push origin main --tags`。
 6. **部署验证**：`/_next/static/chunks/<新 chunk>.js` 返回 `text/javascript`（不是 `text/html` 兜底），
