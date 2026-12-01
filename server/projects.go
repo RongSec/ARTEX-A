@@ -10,6 +10,7 @@ package server
 //     finding 与任务列表页完全同源），不另写一套统计 SQL。
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -660,18 +662,19 @@ func (s *Server) projectsDelete(w http.ResponseWriter, r *http.Request) {
 	tasksDeleted := 0
 	taskErrors := []string{}
 	if req.DeleteTasks {
+		ids := make([]int64, 0, len(tasks))
 		for _, t := range tasks {
-			id := strconv.FormatInt(t.ID, 10)
-			if _, err := s.deleteTaskCore(r.Context(), id, req.DeleteTaskOptions); err != nil {
-				var committed *taskDeleteCommittedError
-				if errors.As(err, &committed) {
-					// PostgreSQL 行已删：算删除成功，只是外部清理不完整。
-					tasksDeleted++
-				}
-				taskErrors = append(taskErrors, fmt.Sprintf("task %d: %s", t.ID, err))
-				continue
-			}
-			tasksDeleted++
+			ids = append(ids, t.ID)
+		}
+		// 断开「客户端连接」与「删除作业」：删一个带流量/LLM 记录的任务要几十秒，
+		// 用户此时刷新或关闭页面会导致 r.Context() 取消，删到一半就停（半删状态）。
+		// 删除一旦开始就必须走完，所以用 WithoutCancel + 总超时。
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Minute)
+		deleted, failed := s.deleteTasksParallelCtx(ctx, ids, req.DeleteTaskOptions)
+		cancel()
+		tasksDeleted = len(deleted)
+		for _, id := range failed {
+			taskErrors = append(taskErrors, fmt.Sprintf("task %d: 删除失败（详见服务端日志）", id))
 		}
 	}
 	reportPaths, err := s.m.PG().DeleteProjectWithReports(pid, req.DeleteReports)

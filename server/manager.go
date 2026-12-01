@@ -1699,6 +1699,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		return result, nil
 	}
 
+	tFileStage := time.Now()
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
 		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
@@ -1708,6 +1709,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.FilesDeleted = fileStage.deleted
 	}
 
+	log.Printf("[task-delete] task %s 暂存工作区耗时 %s", id, time.Since(tFileStage).Round(time.Millisecond))
 	var trafficStage *traffic.HostDeleteStage
 	var prepare func(pgdb.TaskDeletePreparation) error
 	if opts.DeleteTraffic && m.traffic != nil {
@@ -1724,6 +1726,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 
+	tDBCascade := time.Now()
 	dbResult, err := m.pg.DeleteTaskCascadeOptions(
 		n, pgdb.TaskDeleteOptions{
 			DeleteAssets:       opts.DeleteAssets,
@@ -1739,6 +1742,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	if err != nil {
 		return result, rollbackTaskDelete(err, trafficStage, fileStage)
 	}
+	log.Printf("[task-delete] task %s 数据库级联耗时 %s（流量 %d 条）", id, time.Since(tDBCascade).Round(time.Millisecond), result.TrafficDeleted)
 	result.AssetsDeleted = dbResult.AssetsDeleted
 	result.AssetsDetached = dbResult.AssetsDetached
 	result.FindingsDeleted = dbResult.FindingsDeleted
@@ -1775,20 +1779,27 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.CleanupWarning = strings.Join(fileCleanupErrs, "; ")
 	}
 
-	// PostgreSQL is now authoritative: finalize the staged external deletion and
-	// forget the live task even if a final purge reports an error. Such errors are
-	// typed so the HTTP layer can still tear down the task runtime instead of
-	// incorrectly reviving a task whose database row is already gone.
-	var finalizeErrs []error
+	// PostgreSQL 已提交：把「删目录」这一步放到后台。
+	//
+	// 为什么：暂存阶段只是把目录 rename 到 .delete-staging（毫秒级），真正删掉
+	// 里面几千个抓包/证据小文件是在 overlayfs 上做 unlink，实测一个跑了一小时的
+	// 任务要几十秒——这就是「删任务转圈、删项目 fail to fetch」的元凶。库行已经
+	// 没了、目录也已经不可见，让 HTTP 请求等这批 IO 没有意义。
+	var finalize []func() error
 	if trafficStage != nil {
-		if err := trafficStage.Commit(); err != nil {
-			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize traffic deletion: %w", err))
-		}
+		finalize = append(finalize, trafficStage.Commit)
 	}
 	if fileStage != nil {
-		if err := fileStage.commit(); err != nil {
-			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize task file deletion: %w", err))
-		}
+		finalize = append(finalize, fileStage.commit)
+	}
+	if len(finalize) > 0 {
+		go func(taskID string) {
+			for _, fn := range finalize {
+				if err := fn(); err != nil {
+					log.Printf("[task-delete] task %s 后台清理失败（库已删，仅残留暂存目录）: %v", taskID, err)
+				}
+			}
+		}(id)
 	}
 	m.forgetTask(id, n)
 	// 一行审计：删除是破坏性操作，事后要能回答「勾了哪些、实际删了多少」。
@@ -1798,9 +1809,6 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.FilesDeleted, result.FindingsDeleted, result.LLMRecordsDeleted,
 		result.IntelDeleted, result.DrillsDeleted, result.GraphIndexDeleted,
 		result.GraphEventsDeleted, result.SnapshotsDeleted)
-	if err := errors.Join(finalizeErrs...); err != nil {
-		return result, &taskDeleteCommittedError{err: err}
-	}
 	return result, nil
 }
 

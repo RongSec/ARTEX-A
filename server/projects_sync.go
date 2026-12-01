@@ -354,9 +354,14 @@ func boolPtr(b bool) *bool { return &b }
 // 就是 N×等待。任务之间互不影响（各有一把删除闸门），并行是安全的；并发压到 4
 // 是为了不把 PG 连接池和磁盘 IO 打满。
 func (s *Server) deleteTasksParallel(ids []int64) (deleted, failed []int64) {
-	const workers = 4
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
+	return s.deleteTasksParallelCtx(ctx, ids, fullDeleteOptions())
+}
+
+// deleteTasksParallelCtx 与上面同，但允许调用方传 ctx 与清理选项（项目删除复用）。
+func (s *Server) deleteTasksParallelCtx(ctx context.Context, ids []int64, opts DeleteTaskOptions) (deleted, failed []int64) {
+	const workers = 4
 	sem := make(chan struct{}, workers)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -370,7 +375,7 @@ func (s *Server) deleteTasksParallel(ids []int64) (deleted, failed []int64) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			t0 := time.Now()
-			res, err := s.deleteTaskCore(ctx, strconv.FormatInt(id, 10), fullDeleteOptions())
+			res, err := s.deleteTaskCore(ctx, strconv.FormatInt(id, 10), opts)
 			if err != nil {
 				log.Printf("[project-sync] 删除任务 %d 失败（耗时 %s）: %v", id, time.Since(t0).Round(time.Millisecond), err)
 				mu.Lock()

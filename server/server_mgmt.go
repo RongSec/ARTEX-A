@@ -155,6 +155,7 @@ func (s *Server) deleteTaskCore(ctx context.Context, id string, opts DeleteTaskO
 
 	// Main-agent runs use a separate context from planner/workers. Cancel it, then
 	// wait until both execution domains have returned before removing transcripts.
+	tStart := time.Now()
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)
 	// 只取消对话上下文不够：planner/worker 的 LLM 调用仍在跑，waitTaskQuiescent
 	// 会一直等到这次调用自然返回（实测每个运行中任务卡满 10s 上限）。删除的语义是
@@ -163,13 +164,17 @@ func (s *Server) deleteTaskCore(ctx context.Context, id string, opts DeleteTaskO
 	drainCtx, cancelDrain := context.WithTimeout(ctx, taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
+		log.Printf("[task-delete] task %s 等待静默失败（%s）: %v", id, time.Since(tStart).Round(time.Millisecond), err)
 		return result, &taskDeleteConflictError{msg: "任务仍有运行中的 Agent，删除已取消"}
 	}
+	tDrained := time.Now()
+	log.Printf("[task-delete] task %s 停执行耗时 %s", id, tDrained.Sub(tStart).Round(time.Millisecond))
 
 	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
 		return result, &taskDeleteConflictError{msg: err.Error()}
 	}
 	result, err := s.m.DeleteTask(id, opts)
+	log.Printf("[task-delete] task %s 清库+清文件耗时 %s", id, time.Since(tDrained).Round(time.Millisecond))
 	if err != nil {
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {
@@ -206,7 +211,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
-	result, err := s.deleteTaskCore(r.Context(), id, opts)
+	// 同项目删除：断开客户端连接后删除作业仍要走完，避免半删。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Minute)
+	defer cancel()
+	result, err := s.deleteTaskCore(ctx, id, opts)
 	if err != nil {
 		var conflict *taskDeleteConflictError
 		if errors.As(err, &conflict) {

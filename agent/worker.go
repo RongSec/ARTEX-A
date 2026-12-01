@@ -55,9 +55,6 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
-	// taskGoal/taskDesc 是人工填写的目标与目的，每次跑意图附在系统提示末尾。
-	taskGoal        string
-	taskDesc        string
 	findingRecorder FindingRecorder
 	reproEnricher   ReproEnricher // T14(2/2) finding 落库后异步回填复现↔流量关联（nil=零行为）
 	prov            llm.Provider
@@ -163,9 +160,6 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
 const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
-
-// SetTaskContext 注入人工填写的目标与目的，执行者每次跑意图都会带上。
-func (w *Worker) SetTaskContext(goal, desc string) { w.taskGoal, w.taskDesc = goal, desc }
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -490,7 +484,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overviewData := tsx.graphOverviewData()
 	overview := renderWorkerGraphOverview(overviewData)
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + taskContextBlock(w.taskGoal, w.taskDesc)
+	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	// 只有本任务确实采纳过参考任务时才解释 ask_reader，避免给没有 refs 的
 	// worker 灌输一个永远报“不在采纳列表”的工具。
 	if _, ok := overviewData["reader_refs"]; ok {
