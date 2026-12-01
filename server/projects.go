@@ -603,7 +603,11 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	// 项目默认资产增删 → 同步到本项目未终态任务（用户口径：项目里改了，执行侧要跟上）。
 	if oldTargets != nil && *oldTargets != p.Targets {
-		s.syncProjectTargets(pid, *oldTargets, p.Targets, p.Credentials)
+		// 异步：项目可能有上千个任务（外网 1020），同步要逐个任务挂资产/写 scope，
+		// 放在 PATCH 请求里会把保存按钮卡住十几秒。同步本身是幂等的，后台跑即可。
+		old := *oldTargets
+		creds := p.Credentials
+		go s.syncProjectTargets(pid, old, p.Targets, creds)
 	}
 	// 勾选「跨项目阅读」时顺手打开 reader 的全局触发器：项目开关只表示
 	// 「允许读」，真正跑不跑还取决于 agent_triggers.enabled（默认关）。否则
