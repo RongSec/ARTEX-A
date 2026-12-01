@@ -1662,6 +1662,9 @@ type createTaskReq struct {
 	// Constraints 建任务时录入的操作约束（allow/deny）。落 task_constraints，
 	// 与 goals 拆解器随后抽取的条目并存（按 kind+text 去重）。
 	Constraints []db.ConstraintInput `json:"constraints,omitempty"`
+	// Targets 建任务表单里「资产」那一列，一行一条，原样透传。
+	// 有它就按字面登记测试资产（URL 不会被解析成 IP），不再从描述/目标里猜。
+	Targets []string `json:"targets,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1777,7 +1780,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 凭据同时按种子文本与凭据自带的 Target 落库：单任务没有独立的资产字段，
 	// 目标通常写在描述里，只用 goal 匹配会让「目标+口令」这类凭据全部丢失。
 	s.launchTaskWithCredentials(t, req.Description+" "+req.Goal,
-		req.SeedFirstIntent != nil && *req.SeedFirstIntent, creds)
+		req.SeedFirstIntent != nil && *req.SeedFirstIntent, creds, req.Targets)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 

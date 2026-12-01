@@ -156,9 +156,9 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 			failed = append(failed, target)
 			continue
 		}
-		// 与原版建后流程同源的 seed（解析目标建站点资产）；本批凭据按 target
-		// 匹配后写进该资产的 auth。不调 launchTask。
-		s.seedWithAuth(t, desc+" "+target, authItemsFor(creds, target))
+		// 批量下发的 target 是结构化的一行一条：原样登记成测试资产（URL 不被
+		// 解析成 IP）；本批凭据按 target 匹配后写进该资产的 auth。不调 launchTask。
+		s.seedTargetAsset(t, target, authItemsFor(creds, target))
 		// 项目级约束 + 本批约束：项目约束是「项目默认边界」，每个任务继承一份；
 		// 之后任务里单独增删不回写项目。两批都按 kind+text 去重。
 		if _, err := s.m.PG().CopyProjectConstraintsToTask(pid, t.ExpID); err != nil {

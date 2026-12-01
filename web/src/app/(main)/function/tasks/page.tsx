@@ -3169,6 +3169,8 @@ export function CreateTaskSheet({
           .filter((r) => r.pattern !== ""),
         credentials: rowsToCredentials(targetRows),
         constraints: constraintItems,
+        // 资产列原样透传：后端不再从 goal 文本里解析目标，避免 URL 被降级成 IP。
+        targets,
       });
       toast.success("任务已创建");
       setName("");

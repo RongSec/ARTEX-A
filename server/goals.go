@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,11 +37,23 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 //     assets.auth 为空）。
 //
 // assets.auth 在 Upsert 里是「合并去重」，同一资产被多次 seed 不会覆盖旧凭据。
-func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIntent bool, creds []TaskCredentialInput) {
+//
+// targets 是建任务表单里「资产」那一列，原样透传：有它就按字面登记（URL 仍是
+// URL），不再从描述/目标里正则提取——提取会把 https://x/path 解析成 host，
+// 落库成 ip，授权边界和用户填的东西就对不上了。
+func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIntent bool, creds []TaskCredentialInput, targets []string) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seedWithAuth(t, seedText, authItemsFor(creds, seedText))
+	explicit := cleanTargets(targets)
+	if len(explicit) > 0 {
+		for _, raw := range explicit {
+			s.seedTargetAsset(t, raw, authItemsFor(creds, raw))
+		}
+	} else {
+		// 没填资产（只有描述/目标）时保留原来的兜底：从文本里提取一个目标。
+		s.seedWithAuth(t, seedText, authItemsFor(creds, seedText))
+	}
 	for _, target := range credentialTargets(creds) {
 		s.seedWithAuth(t, target, authItemsFor(creds, target))
 	}
@@ -51,6 +64,87 @@ func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIn
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
 	}
+}
+
+// cleanTargets 去掉空行与重复项，保持用户输入顺序（测试资产的顺序是人的习惯，
+// 不排序）。值本身一个字都不改——原样透传是这条链路的全部意义。
+func cleanTargets(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// classifyTarget 只做「形态归类」，不改写值：URL→service、IP→ip、域名→子域/根域。
+// 不做 URL 解析、不截断路径、不把 IP 从 URL 里抠出来——那正是之前踩的坑。
+func classifyTarget(raw string) (kind, value string) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return "service", v
+	}
+	if net.ParseIP(v) != nil {
+		return "ip", v
+	}
+	if strings.Contains(v, "/") && strings.Contains(v, ":") {
+		return "", "" // 网段/带端口但不带协议的写法，资产表没有对应类型
+	}
+	if strings.Contains(v, ".") && !strings.ContainsAny(v, " /\\") {
+		if strings.Count(strings.Trim(v, "."), ".") >= 2 {
+			return "subdomain", v
+		}
+		return "root_domain", v
+	}
+	return "", ""
+}
+
+// seedTargetAsset 把「创建任务时用户填的一条资产」原样登记到该任务名下。
+// 与 seedWithAuth 的区别：这条不做文本提取，值就是用户写的那一串。
+func (s *Server) seedTargetAsset(t *Task, raw string, auth []map[string]any) {
+	kind, value := classifyTarget(raw)
+	as := s.m.Assets()
+	if as == nil {
+		return
+	}
+	if kind == "" {
+		log.Printf("[seed] task %s: 资产 %q 形态无法归类（只支持 URL / IP / 域名），未登记", t.ID, raw)
+		return
+	}
+	if gw := s.llmHost(); gw != "" && strings.EqualFold(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(value), "https://"), "http://"), gw) {
+		log.Printf("[seed] task %s: 资产 %q 是 LLM 网关，拒绝作为渗透目标", t.ID, value)
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	var id int64
+	switch kind {
+	case "service":
+		id, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: value, Auth: auth, TaskID: taskID})
+	case "ip":
+		id, _ = as.UpsertIP(db.UpsertIPReq{IP: value, Auth: auth, TaskID: taskID})
+	case "subdomain":
+		id, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: value, TaskID: taskID})
+	default:
+		id, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: value, Auth: auth, TaskID: taskID})
+	}
+	if id <= 0 {
+		return
+	}
+	// source='task' 才会出现在「测试资产」卡片：这是创建时登记，不是 agent 扫到的。
+	_ = as.SetTaskAssetSource(taskID, id, "task", "创建任务时登记（表单资产原样透传）", nil)
+	if begin, _ := t.Store.OriginFactID(); begin > 0 {
+		_ = t.Store.Anchor(begin, id)
+	}
+	log.Printf("[seed] task %s: 测试资产 %s %s（原样透传）", t.ID, kind, value)
 }
 
 // launchTaskWithAuth 是 launchTask 的带凭据版本：种子资产落库时把 auth 一起
