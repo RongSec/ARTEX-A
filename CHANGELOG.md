@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.61] - 2026-12-01
+
+### 修复
+
+- **同步删除任务慢到 10s+**（用户实测：比单独删一个任务还慢）。四个原因全修：
+  1. `deleteTaskCore` 只取消对话上下文，planner/worker 的 LLM 调用还在跑，
+     `waitTaskQuiescent` 每个运行中任务都卡满 10s 上限 → 删除前补
+     `engine.cancelExec(AbortTaskDeleted)`，实测单任务 9–10s → <1s。
+  2. 删除串行 → 改 `deleteTasksParallel`（并发 4）。3 个运行中任务 10.2s → 0.83s。
+  3. 找「被删资产对应哪些任务」按任务逐个查 assets（1020 任务的项目 = 1020 条 SQL）
+     → 新增 `ProjectTaskIDsByTargets` 一条 SQL（名字匹配 + `task_asset_links` 兜底）。
+  4. 每次同步都整段替换项目约束（每个任务 2 条 SQL），约束没变也照跑
+     → `constraintsChanged` 先比对，没变就跳过。
+
+### 变更
+
+- **同步顺序改为「先动执行侧、后写项目行」**：原来先把 targets 写成新值再删任务，
+  一旦删除失败（Agent 静默超时），下次同步就算不出这条资产被删过，孤儿任务永远留着。
+  现在失败的任务会在响应里回 `failed_deletes`，项目资产不丢 diff。
+
 ## [v0.3.16-hs.60] - 2026-12-01
 
 ### 变更

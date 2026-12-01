@@ -156,6 +156,10 @@ func (s *Server) deleteTaskCore(ctx context.Context, id string, opts DeleteTaskO
 	// Main-agent runs use a separate context from planner/workers. Cancel it, then
 	// wait until both execution domains have returned before removing transcripts.
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)
+	// 只取消对话上下文不够：planner/worker 的 LLM 调用仍在跑，waitTaskQuiescent
+	// 会一直等到这次调用自然返回（实测每个运行中任务卡满 10s 上限）。删除的语义是
+	// 「立刻停」，所以把执行上下文一起取消——反正随后就要清库，不需要它跑完。
+	s.engine.cancelExec(id, agent.AbortTaskDeleted)
 	drainCtx, cancelDrain := context.WithTimeout(ctx, taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {

@@ -25,9 +25,9 @@ type Project struct {
 	// V9-RPT2：两个独立勾选，可同时为 true。
 	//   AutoReport      = 只出一个项目汇总报告（全部任务收官后）
 	//   AutoReportTasks = 子任务都出报告（每个任务终态各一份）
-	AutoReport      bool      `json:"auto_report"`
-	AutoReportTasks bool      `json:"auto_report_tasks"`
-	ReaderEnabled   bool      `json:"reader_enabled"` // 跨项目阅读开关：本项目**使用**跨项目阅读（去读别人）；默认关
+	AutoReport      bool `json:"auto_report"`
+	AutoReportTasks bool `json:"auto_report_tasks"`
+	ReaderEnabled   bool `json:"reader_enabled"` // 跨项目阅读开关：本项目**使用**跨项目阅读（去读别人）；默认关
 	// ReaderVisible 是【可视性】开关：本项目的任务是否允许被别的项目的阅读者读到。
 	// 与 ReaderEnabled 正交——「我去读别人」和「别人能读我」是两件事。
 	ReaderVisible bool `json:"reader_visible"`
@@ -588,4 +588,56 @@ WHERE project_id IS NULL AND deleted_at IS NULL`, projectID)
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ProjectTaskIDsByTargets 一次性找出「这些资产对应的项目内任务 id」：
+// ① 任务名就是资产本身（批量下发/同步建的默认名）；② 任务名下登记过该资产
+// （task_source='task'，防止用户改过任务名）。
+//
+// 为什么要一条 SQL：老实现是按任务逐个查 assets，1020 个任务的项目里删 1 条资产
+// 就要发 1020 条查询，同步按钮转圈十几秒。数组参数走 jsonb 展开，不依赖 pq.Array。
+func (d *DB) ProjectTaskIDsByTargets(projectID int64, targets []string) ([]int64, error) {
+	if projectID <= 0 || len(targets) == 0 {
+		return nil, nil
+	}
+	vals := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if v := strings.ToLower(strings.TrimSpace(t)); v != "" {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(vals)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`
+SELECT DISTINCT t.id
+FROM tasks t
+WHERE t.project_id = $1 AND t.deleted_at IS NULL AND (
+  EXISTS (SELECT 1 FROM jsonb_array_elements_text($2::jsonb) w WHERE lower(btrim(t.name)) = w.value)
+  OR EXISTS (
+    SELECT 1 FROM task_asset_links l
+    JOIN assets a ON a.id = l.asset_id,
+         jsonb_array_elements_text($2::jsonb) w
+    WHERE l.task_id = t.id AND l.source IN ('task', 'manual')
+      AND (lower(a.url) = w.value OR lower(a.domain) = w.value OR lower(a.ip) = w.value)
+  )
+)
+ORDER BY t.id`, projectID, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

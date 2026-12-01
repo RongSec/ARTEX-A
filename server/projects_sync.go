@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -83,34 +85,9 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	patch := db.UpdateProjectPatch{
-		Name:                &req.Name,
-		Description:         &req.Description,
-		Owner:               &req.Owner,
-		Concurrency:         &req.Concurrency,
-		ObserverEnabled:     &req.ObserverEnabled,
-		ReaderEnabled:       &req.ReaderEnabled,
-		ReaderVisible:       &req.ReaderVisible,
-		AutoReport:          &req.AutoReport,
-		AutoReportTasks:     &req.AutoReportTasks,
-		ReportTemplateID:    req.ReportTemplateID,
-		TaskTemplateID:      req.TaskTemplateID,
-		ReportTemplateIDSet: true,
-		TaskTemplateIDSet:   true,
-		// 资产与凭据也要落库：漏了这两个字段，同步完项目里还是旧资产清单，
-		// 下次同步会拿旧 oldSet 再算一遍差异（重复建/删任务）。
-		Targets:     &req.Targets,
-		Credentials: &req.Credentials,
-	}
-	if _, err := s.m.PG().UpdateProject(pid, patch); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	// 约束整段替换（项目默认边界），随后逐任务替换，保证执行侧拿到的是新边界。
-	if _, err := s.m.PG().ReplaceProjectConstraints(pid, req.Constraints); err != nil {
-		log.Printf("[project-sync] 项目 %d 约束保存失败: %v", pid, err)
-	}
-
+	// 先算差异、先动执行侧，最后才写项目行。
+	// 反过来的话，一旦某个任务删除失败（比如 Agent 静默超时），项目里的 targets
+	// 已经变成新值，下一次同步就再也算不出「这条资产被删过」——孤儿任务永远留着。
 	oldSet := targetSet(old.Targets)
 	newSet := targetSet(req.Targets)
 	var added, removed []string
@@ -125,10 +102,55 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	tDiff := time.Now()
+	created, deleted, failedDeletes := s.syncProjectTaskSet(pid, added, removed, req)
+	log.Printf("[project-sync] project %d 差异执行耗时 %s（+%d -%d 失败 %d）",
+		pid, time.Since(tDiff).Round(time.Millisecond), len(added), len(removed), len(failedDeletes))
+
+	patch := db.UpdateProjectPatch{
+		Name:                &req.Name,
+		Description:         &req.Description,
+		Owner:               &req.Owner,
+		Concurrency:         &req.Concurrency,
+		ObserverEnabled:     &req.ObserverEnabled,
+		ReaderEnabled:       &req.ReaderEnabled,
+		ReaderVisible:       &req.ReaderVisible,
+		AutoReport:          &req.AutoReport,
+		AutoReportTasks:     &req.AutoReportTasks,
+		ReportTemplateID:    req.ReportTemplateID,
+		TaskTemplateID:      req.TaskTemplateID,
+		ReportTemplateIDSet: true,
+		TaskTemplateIDSet:   true,
+		// 资产与凭据也要落库：漏了这两个字段，同步完项目里还是旧资产清单。
+		Targets:     &req.Targets,
+		Credentials: &req.Credentials,
+	}
+	if _, err := s.m.PG().UpdateProject(pid, patch); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// 约束只在真的变了才整段替换：ReplaceProjectConstraints 会对旗下每个任务
+	// 各发两条 SQL，1020 个任务的项目里就算没改约束也要跑 2000 条，白等。
+	if constraintsChanged(s.m.PG(), pid, req.Constraints) {
+		if _, err := s.m.PG().ReplaceProjectConstraints(pid, req.Constraints); err != nil {
+			log.Printf("[project-sync] 项目 %d 约束保存失败: %v", pid, err)
+		}
+	}
+
+	// 约束只在真的变了才整段替换：ReplaceProjectConstraints 会对旗下每个任务
+	// 各发两条 SQL，1020 个任务的项目里就算没改约束也要跑 2000 条，白等。
+	if constraintsChanged(s.m.PG(), pid, req.Constraints) {
+		if _, err := s.m.PG().ReplaceProjectConstraints(pid, req.Constraints); err != nil {
+			log.Printf("[project-sync] 项目 %d 约束保存失败: %v", pid, err)
+		}
+	}
+
 	resp := map[string]any{}
-	created, deleted := s.syncProjectTaskSet(pid, added, removed, req)
 	resp["created"] = created
 	resp["deleted"] = deleted
+	if len(failedDeletes) > 0 {
+		resp["failed_deletes"] = failedDeletes
+	}
 
 	// 资产之外的内容同步：ReplaceProjectConstraints 内部已经把项目约束同步到
 	// 旗下每个任务（origin='project' 的副本先删后插，任务自己加的 human 约束不动），
@@ -151,10 +173,10 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 
 // syncProjectTaskSet 按资产差异增删任务。added 逐个建任务并入队；removed 找到
 // 对应任务后完整删除。
-func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req projectSyncReq) (created, deleted []int64) {
+func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req projectSyncReq) (created, deleted, failed []int64) {
 	proj, err := s.m.PG().GetProject(pid)
 	if err != nil || proj == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// 已存在同名任务的资产不重复建（即使它在 oldSet 之外，比如人工建过）。
 	existing := map[string]bool{}
@@ -192,21 +214,18 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 		log.Printf("[project-sync] project %d 新增资产 %s → 任务 #%s", pid, target, t.ID)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	for _, target := range removed {
-		ids := s.projectTaskIDsForTarget(pid, target)
-		for _, id := range ids {
-			res, err := s.deleteTaskCore(ctx, strconv.FormatInt(id, 10), fullDeleteOptions())
-			if err != nil {
-				log.Printf("[project-sync] 删除任务 %d（资产 %s）失败: %v", id, target, err)
-				continue
-			}
-			deleted = append(deleted, id)
-			log.Printf("[project-sync] project %d 资产 %s 删除任务 %d（%s）", pid, target, id, res.Deleted)
+	// 删除：所有「被移除资产」对应的任务一次性查出来（一条 SQL），再并行删。
+	// 串行删除 + 每个任务都等静默，是同步按钮转圈的主因。
+	if len(removed) > 0 {
+		ids, err := s.m.PG().ProjectTaskIDsByTargets(pid, removed)
+		if err != nil {
+			log.Printf("[project-sync] 查待删任务失败: %v", err)
+		}
+		if len(ids) > 0 {
+			deleted, failed = s.deleteTasksParallel(ids)
 		}
 	}
-	return created, deleted
+	return created, deleted, failed
 }
 
 // projectTaskIDsForTarget 找「这个资产对应的任务」：批量任务的名字就是目标本身；
@@ -263,3 +282,71 @@ func targetSet(text string) map[string]bool {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// deleteTasksParallel 并行完整删除一批任务（上限 4 个并发）。
+//
+// 单个任务删除要先 cancel、等 Agent 静默（最多 10s）、再清库/清文件；串行做 N 个
+// 就是 N×等待。任务之间互不影响（各有一把删除闸门），并行是安全的；并发压到 4
+// 是为了不把 PG 连接池和磁盘 IO 打满。
+func (s *Server) deleteTasksParallel(ids []int64) (deleted, failed []int64) {
+	const workers = 4
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	sem := make(chan struct{}, workers)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	deleted = make([]int64, 0, len(ids))
+	failed = make([]int64, 0)
+	start := time.Now()
+	for _, id := range ids {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			t0 := time.Now()
+			res, err := s.deleteTaskCore(ctx, strconv.FormatInt(id, 10), fullDeleteOptions())
+			if err != nil {
+				log.Printf("[project-sync] 删除任务 %d 失败（耗时 %s）: %v", id, time.Since(t0).Round(time.Millisecond), err)
+				mu.Lock()
+				failed = append(failed, id)
+				mu.Unlock()
+				return
+			}
+			log.Printf("[project-sync] 已完整删除任务 %d（耗时 %s，%s）", id, time.Since(t0).Round(time.Millisecond), res.Deleted)
+			mu.Lock()
+			deleted = append(deleted, id)
+			mu.Unlock()
+		}(id)
+	}
+	wg.Wait()
+	log.Printf("[project-sync] 批量删除 %d 个任务总耗时 %s", len(ids), time.Since(start).Round(time.Millisecond))
+	sort.Slice(deleted, func(i, j int) bool { return deleted[i] < deleted[j] })
+	sort.Slice(failed, func(i, j int) bool { return failed[i] < failed[j] })
+	return deleted, failed
+}
+
+// constraintsChanged 判断请求里的约束与库里现有的是否不同（按 kind+text 集合比）。
+func constraintsChanged(pg *db.DB, pid int64, next []db.ConstraintInput) bool {
+	cur, err := pg.ListProjectConstraints(pid)
+	if err != nil {
+		return true // 读不出来就按“变了”处理，宁可多同步一次
+	}
+	want := map[string]bool{}
+	for _, c := range next {
+		want[c.Kind+"\x00"+c.Text] = true
+	}
+	have := map[string]bool{}
+	for _, c := range cur {
+		have[c.Kind+"\x00"+c.Text] = true
+	}
+	if len(want) != len(have) {
+		return true
+	}
+	for k := range want {
+		if !have[k] {
+			return true
+		}
+	}
+	return false
+}
