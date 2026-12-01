@@ -58,20 +58,20 @@ type Task struct {
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
-	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
+	TimeoutSeconds       int   `json:"timeout_seconds"`
+	PlanHeartbeatSeconds int   `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool  `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	FirstRunAt           int64 `json:"first_run_at,omitempty"`
+	DeadlineAt           int64 `json:"deadline_at,omitempty"`
 	// ReaderVisible 是任务级【阅读者可视性】（V16-VIS）：其它任务的阅读者
 	// 能不能把本任务当候选。跟 lifecycle 锁走（与 Name/PinnedAt 同一套快照），
 	// 因为 taskDTO 读的是快照而不是裸字段。
 	ReaderVisible bool                   `json:"reader_visible"`
 	Store         *pgdb.ExplorationStore `json:"-"`
-	Guard                *guard.Guard           `json:"-"`
-	notify               chan struct{}
-	lifecycleMu          sync.RWMutex
-	llmMu                sync.RWMutex
+	Guard         *guard.Guard           `json:"-"`
+	notify        chan struct{}
+	lifecycleMu   sync.RWMutex
+	llmMu         sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -2149,4 +2149,32 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
+}
+
+// ApplyTaskTemplate 把任务模板写进一个已存在任务（库 + 内存）。
+//
+// 只有「还没起跑」的任务才允许换 goal：goal 决定 goal 节点与整轮规划，跑到一半
+// 换等于目标与图对不上账。描述/分类是元信息，任何时候都可以跟模板走。
+// 内存里的 t.Goal 由引擎每轮规划时直接读，这里只在任务未运行时写，避免竞态。
+func (m *Manager) ApplyTaskTemplate(taskID, description, goal string, categoryID *int64, applyGoal bool) error {
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	if err := m.pg.ApplyTaskTemplateToTask(id, description, goal, categoryID, applyGoal); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return nil
+	}
+	m.mu.Lock()
+	task.Description = description
+	if applyGoal {
+		task.Goal = goal
+	}
+	m.mu.Unlock()
+	return nil
 }

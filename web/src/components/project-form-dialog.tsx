@@ -156,6 +156,8 @@ export function ProjectFormDialog({
         if (r.created?.length) bits.push(`新增任务 ${r.created.length}`);
         if (r.deleted?.length) bits.push(`删除任务 ${r.deleted.length}`);
         if (r.synced_tasks) bits.push(`更新任务 ${r.synced_tasks} 个`);
+        if (r.template_applied) bits.push(`套用模板 ${r.template_applied} 个任务`);
+        if (r.failed_deletes?.length) bits.push(`${r.failed_deletes.length} 个任务删除失败`);
         toast.success(bits.join("，"));
         onSaved();
         return;

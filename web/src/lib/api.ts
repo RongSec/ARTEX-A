@@ -1537,7 +1537,13 @@ export const api = {
       constraints: { kind: "allow" | "deny"; text: string }[];
     },
   ) =>
-    post<{ created?: number[]; deleted?: number[]; synced_tasks?: number }>(`/projects/${id}/sync`, input),
+    post<{
+      created?: number[];
+      deleted?: number[];
+      failed_deletes?: number[];
+      synced_tasks?: number;
+      template_applied?: number;
+    }>(`/projects/${id}/sync`, input),
   createProject: (input: {
     name: string;
     description?: string;

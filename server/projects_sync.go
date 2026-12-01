@@ -102,8 +102,15 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var tpl *db.TaskTemplate
+	if req.TaskTemplateID != nil && *req.TaskTemplateID > 0 {
+		if t, err := s.m.PG().GetTaskTemplate(*req.TaskTemplateID); err == nil {
+			tpl = t
+		}
+	}
+
 	tDiff := time.Now()
-	created, deleted, failedDeletes := s.syncProjectTaskSet(pid, added, removed, req)
+	created, deleted, failedDeletes := s.syncProjectTaskSet(pid, added, removed, req, tpl)
 	log.Printf("[project-sync] project %d 差异执行耗时 %s（+%d -%d 失败 %d）",
 		pid, time.Since(tDiff).Round(time.Millisecond), len(added), len(removed), len(failedDeletes))
 
@@ -166,6 +173,48 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	}
 	resp["synced_tasks"] = synced
 
+	// 重新选了任务模板 → 把模板内容写进项目下每个未终态任务。
+	// 这是用户口径「模板改了只有重新选一遍才覆盖」的落点：不同步的话，任务永远
+	// 停在创建时复制下来的那一版。
+	if tpl != nil {
+		applied := 0
+		// 先一次性问库：这批任务里哪些已经建过 goal/intent（= 已开跑）。
+		var expIDs []int64
+		var candidates []*Task
+		for _, task := range s.m.List() {
+			if task.ProjectID == nil || *task.ProjectID != pid {
+				continue
+			}
+			if isTerminalStatus(task.lifecycleSnapshot().Status) {
+				continue
+			}
+			candidates = append(candidates, task)
+			expIDs = append(expIDs, task.ExpID)
+		}
+		started, _ := s.m.PG().StartedExplorationIDs(expIDs)
+		for _, task := range candidates {
+			target := strings.TrimSpace(task.Name)
+			if target == "" {
+				target = task.ID
+			}
+			desc := strings.ReplaceAll(tpl.Description, "{target}", target)
+			goal := strings.ReplaceAll(tpl.Goal, "{target}", target)
+			// 只有「一次都没跑过」的任务能换目标：跑过之后 goal 节点已经按旧目标
+			// 建好，再改 goal 只会让目标和图对不上账。
+			applyGoal := !started[task.ExpID]
+			if err := s.m.ApplyTaskTemplate(task.ID, desc, goal, tpl.CategoryID, applyGoal); err != nil {
+				log.Printf("[project-sync] task %s 应用模板失败: %v", task.ID, err)
+				continue
+			}
+			if err := s.m.PG().ReplaceTaskTemplateConstraints(task.ExpID, tpl.Constraints); err != nil {
+				log.Printf("[project-sync] task %s 模板约束写入失败: %v", task.ID, err)
+			}
+			applied++
+		}
+		resp["template_applied"] = applied
+		log.Printf("[project-sync] project %d 模板 #%d 已应用到 %d 个任务", pid, tpl.ID, applied)
+	}
+
 	log.Printf("[project-sync] project %d：新增任务 %d、删除任务 %d、同步任务 %d（资产 %d→%d）",
 		pid, len(created), len(deleted), synced, len(oldSet), len(newSet))
 	writeJSON(w, 200, resp)
@@ -173,7 +222,7 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 
 // syncProjectTaskSet 按资产差异增删任务。added 逐个建任务并入队；removed 找到
 // 对应任务后完整删除。
-func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req projectSyncReq) (created, deleted, failed []int64) {
+func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req projectSyncReq, tpl *db.TaskTemplate) (created, deleted, failed []int64) {
 	proj, err := s.m.PG().GetProject(pid)
 	if err != nil || proj == nil {
 		return nil, nil, nil
@@ -194,9 +243,20 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 			continue
 		}
 		desc := strings.ReplaceAll(descTmpl, "{target}", target)
-		t, err := s.m.CreateTaskWithOptions(desc, target, db.TaskCreateOptions{
+		goal := target
+		if tpl != nil {
+			// 模板就是「新建任务时该长什么样」，同步新增的任务也一样。
+			if tpl.Description != "" {
+				desc = strings.ReplaceAll(tpl.Description, "{target}", target)
+			}
+			if strings.TrimSpace(tpl.Goal) != "" {
+				goal = strings.ReplaceAll(tpl.Goal, "{target}", target)
+			}
+		}
+		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name:            target,
 			ProjectID:       &pid,
+			CategoryID:      tplCategory(tpl),
 			CoverageEnabled: boolPtr(true),
 		})
 		if err != nil {
@@ -206,6 +266,11 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 		s.seedTargetAsset(t, target, targetAuth(req.Credentials, target))
 		if _, err := s.m.PG().CopyProjectConstraintsToTask(pid, t.ExpID); err != nil {
 			log.Printf("[project-sync] task %s 复制项目约束失败: %v", t.ID, err)
+		}
+		if tpl != nil {
+			if err := s.m.PG().ReplaceTaskTemplateConstraints(t.ExpID, tpl.Constraints); err != nil {
+				log.Printf("[project-sync] task %s 模板约束写入失败: %v", t.ID, err)
+			}
 		}
 		if err := s.m.EnqueueTask(t.ID, "bootstrap"); err != nil {
 			log.Printf("[project-sync] task %s 入队失败: %v", t.ID, err)
@@ -349,4 +414,12 @@ func constraintsChanged(pg *db.DB, pid int64, next []db.ConstraintInput) bool {
 		}
 	}
 	return false
+}
+
+// tplCategory 取模板的分类（nil 安全）。
+func tplCategory(tpl *db.TaskTemplate) *int64 {
+	if tpl == nil {
+		return nil
+	}
+	return tpl.CategoryID
 }

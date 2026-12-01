@@ -641,3 +641,32 @@ ORDER BY t.id`, projectID, string(raw))
 	}
 	return out, rows.Err()
 }
+
+// StartedExplorationIDs 返回这批 exploration 里「已经建过 goal/intent 节点」的 id。
+// running 状态在库里仍写 created（状态是运行时推导的），first_run_at 又只在带超时
+// 的任务上写，判断「跑没跑过」只能看图：有 goal 或 intent 就算已经开跑。
+func (d *DB) StartedExplorationIDs(ids []int64) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return out, err
+	}
+	rows, err := d.Query(`SELECT DISTINCT exploration_id FROM exploration_nodes
+WHERE exploration_id IN (SELECT (w.value)::bigint FROM jsonb_array_elements_text($1::jsonb) w)
+  AND kind IN ('goal','intent')`, string(raw))
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return out, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}

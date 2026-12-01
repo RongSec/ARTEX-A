@@ -364,3 +364,49 @@ func (d *DB) DeleteTaskTemplate(id int64) (bool, error) {
 	n, err := result.RowsAffected()
 	return n > 0, err
 }
+
+// ApplyTaskTemplateToTask 把任务模板的内容写进一个已存在任务：
+// 描述（{target} 已替换）、分类、以及（未起跑任务的）目标。
+//
+// 只改「还没跑过」的任务的目标：goal 会决定 goal 节点与整轮规划，跑到一半换目标
+// 等于把图和目标对不上账；描述/分类只是元信息，跟着模板走没问题。
+func (d *DB) ApplyTaskTemplateToTask(taskID int64, description, goal string, categoryID *int64, applyGoal bool) error {
+	if taskID <= 0 {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE tasks SET
+  description = CASE WHEN $2 = '' THEN description ELSE $2 END,
+  goal = CASE WHEN $4::boolean THEN $3 ELSE goal END,
+  category_id = COALESCE($5, category_id),
+  updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL`, taskID, description, goal, applyGoal, categoryID)
+	return err
+}
+
+// ReplaceTaskTemplateConstraints 用模板自带的约束整段替换任务里 origin='template'
+// 的条目（任务自己的 human/project 约束不动）。
+func (d *DB) ReplaceTaskTemplateConstraints(explorationID int64, items []ConstraintInput) error {
+	if explorationID <= 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM task_constraints WHERE exploration_id=$1 AND origin='template'`, explorationID); err != nil {
+		return err
+	}
+	for _, it := range items {
+		kind := strings.ToLower(strings.TrimSpace(it.Kind))
+		text := strings.TrimSpace(it.Text)
+		if (kind != "allow" && kind != "deny") || text == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO task_constraints(exploration_id, kind, text, origin) VALUES ($1,$2,$3,'template')
+ON CONFLICT DO NOTHING`, explorationID, kind, text); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
