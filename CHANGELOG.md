@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.67] - 2026-12-02
+
+### 修复
+
+- **URL 目标的授权范围被静默放大成整台主机**：`task_scope_kind_check` 的取值里没有
+  `service`，导致拆解器调用 `add_task_scope(kind=service, value=https://x/path)` 全部
+  被 PG 拒绝；模型只好降级登记 `ip/32` ——范围从「一个路径」变成「该 IP 所有端口」。
+  约束补上 `service`（schema.sql 的 ALTER 会在启动时重建约束）。
+- 实测（hs.67）：
+  - `https://192.0.2.63/path` → **1 条** `service`（value 为完整 URL），无 ip 行；
+  - `app.example.com` → **1 条** `subdomain`（就是该主机），不缩成 root_domain。
+
 ## [v0.3.16-hs.66] - 2026-12-01
 
 ### 回退

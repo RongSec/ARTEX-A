@@ -759,9 +759,12 @@ CREATE TABLE IF NOT EXISTS task_scope (
 );
 -- 旧库升级：扩展任务范围，使其与企业范围的单文本框识别能力一致。
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
+-- service 必须在内：URL 目标的范围就是「这一条 URL」本身。CHECK 漏了它会导致
+-- add_task_scope(kind=service) 全部失败，拆解器只好降级登记 ip/32——把授权范围
+-- 从「一个路径」放大成「整台主机的所有端口」。
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
-    CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword'));
+    CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword','service'));
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等）。
 DROP INDEX IF EXISTS uq_task_scope;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
