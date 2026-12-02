@@ -42,6 +42,25 @@ type InterceptAudit struct {
 	Output           string                  `json:"output,omitempty"`
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
+	// Clarification 审批前「问规划者」的澄清问答（V13-CLARIFY）。
+	// struct 化以便详情 API 原样透传给前端审批卡（否则 JSON 未定义字段会被丢掉，
+	// 前端永远看不到四问——2026-12-02 用户反馈「没看到四问」的第二根因）。
+	Clarification *InterceptClarification `json:"clarification,omitempty"`
+}
+
+// InterceptClarification 是澄清问答的结构化形态（四问口径）。
+type InterceptClarification struct {
+	Answered   *bool  `json:"answered,omitempty"` // false = 问了但规划者没答上来
+	Action     string `json:"action,omitempty"`
+	DataChange string `json:"data_change,omitempty"`
+	Impact     string `json:"impact,omitempty"`
+	Reversible string `json:"reversible,omitempty"`
+	What       string `json:"what,omitempty"` // 旧版四问字段（历史数据兼容）
+	Why        string `json:"why,omitempty"`
+	Changing   string `json:"changing,omitempty"`
+	InScope    bool   `json:"in_scope,omitempty"`
+	Evidence   string `json:"evidence,omitempty"`
+	Verdict    string `json:"verdict,omitempty"`
 }
 
 type InterceptDetail struct {

@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.79] - 2026-12-02
+
+### 修复：澄清问答到不了前端（两处）
+
+- **Go InterceptAudit 结构体没有 Clarification 字段**：audit jsonb 里的
+  clarification 键在 struct 解析→writeJSON 时被静默丢弃——前端永远收不到。
+  补 InterceptClarification 结构（四问+answered+旧字段兼容）。
+- **answered=true 分支的 audit patch 还在写旧字段**（what/why/changing）——新四问
+  值被写进已废弃键，四问全空。改为 action/data_change/impact/reversible+answered。
+- UI：澄清四问读取兼容旧字段（action||what 等），历史记录也能显示。
+- 浏览器验收（探针记录）：详情卡顶部=澄清对话记录（四问+范围内+依据+模型审批结果
+  「澄清成功，允许放行」）；「模型判定」旁=「澄清放行」徽章；判官原文（实际操作/
+  最终动作）完整保留在下方。
+
 ## [v0.3.16-hs.78] - 2026-12-02
 
 ### 取消项目并发：全局额度是唯一闸门

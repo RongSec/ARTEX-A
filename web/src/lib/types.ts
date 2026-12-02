@@ -1645,6 +1645,10 @@ export interface InterceptAudit {
     data_change?: string;
     impact?: string;
     reversible?: string;
+    /** 旧版四问字段（历史数据兼容显示） */
+    what?: string;
+    why?: string;
+    changing?: string;
     in_scope?: boolean;
     evidence?: string;
     verdict: "allow" | "deny" | "ask_human";

@@ -173,7 +173,9 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
 	if patch, err := json.Marshal(map[string]any{
 		"clarification": map[string]any{
-			"what": res.What, "why": res.Why, "changing": res.Changing,
+			"answered": res.Answered,
+			"action":   res.Action, "data_change": res.DataChange,
+			"impact": res.Impact, "reversible": res.Reversible,
 			"in_scope": res.InScope, "evidence": res.Evidence, "verdict": res.Verdict,
 		},
 	}); err == nil {

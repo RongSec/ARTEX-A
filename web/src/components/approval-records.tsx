@@ -377,11 +377,11 @@ export function ApprovalDetail({
               ) : (
                 <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
                   <dt className="text-muted-foreground">①在做什么</dt>
-                  <dd className="break-words">{audit.clarification.action || "—"}</dd>
+                  <dd className="break-words">{audit.clarification.action || (audit.clarification as { what?: string }).what || "—"}</dd>
                   <dt className="text-muted-foreground">②变动原有数据</dt>
-                  <dd className="break-words">{audit.clarification.data_change || "—"}</dd>
+                  <dd className="break-words">{audit.clarification.data_change || (audit.clarification as { changing?: string }).changing || "—"}</dd>
                   <dt className="text-muted-foreground">③负面影响</dt>
-                  <dd className="break-words">{audit.clarification.impact || "—"}</dd>
+                  <dd className="break-words">{audit.clarification.impact || (audit.clarification as { why?: string }).why || "—"}</dd>
                   <dt className="text-muted-foreground">④是否可恢复</dt>
                   <dd className="break-words">{audit.clarification.reversible || "—"}</dd>
                   <dt className="text-muted-foreground">范围内</dt>
