@@ -331,9 +331,9 @@ export function ReportArchiveSection() {
         }
       />
 
-      <div className="grid min-h-[70vh] gap-4 lg:grid-cols-[320px_minmax(0,1fr)] lg:gap-6">
+      <div className="grid h-[calc(100vh-10.5rem)] gap-4 lg:grid-cols-[384px_minmax(0,1fr)] lg:gap-6">
         {/* 左：项目→任务→报告树 */}
-        <Card className="flex min-h-0 flex-col">
+        <Card className="flex min-h-0 flex-col overflow-hidden">
           <CardHeader className="flex-row items-center justify-between py-3">
             <CardTitle className="text-sm">项目 / 任务</CardTitle>
             <label className="text-muted-foreground flex items-center gap-1.5 text-xs">
@@ -353,7 +353,7 @@ export function ReportArchiveSection() {
             ) : !tree || (tree.projects.length === 0 && tree.orphans.length === 0) ? (
               <p className="text-muted-foreground p-6 text-center text-sm">暂无报告。</p>
             ) : (
-              <ScrollArea className="h-[calc(70vh-3.5rem)]">
+              <ScrollArea className="h-full">
                 <div className="flex flex-col gap-1 pr-2">
                   {tree.projects.map((p) => (
                     <ProjectNode
@@ -463,9 +463,9 @@ export function ReportArchiveSection() {
                 >
                   {preview.kind === "pdf"
                     ? preview.fidelity === "exact"
-                      ? "与最终 docx 一致（PDF 渲染）"
-                      : "近似预览（PDF 通道降级）"
-                    : "浏览器渲染（同一份 docx，版式近似）"}
+                      ? "PDF 与 docx 一致"
+                      : "PDF 近似"
+                    : "浏览器渲染"}
                 </Badge>
               )}
             </div>
@@ -480,7 +480,7 @@ export function ReportArchiveSection() {
             )}
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col p-3">
-            <div className="relative min-h-[60vh] flex-1 overflow-hidden rounded-lg border bg-white">
+            <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border bg-white">
               {previewId == null ? (
                 <div className="text-muted-foreground flex h-full items-center justify-center p-6 text-center text-sm">
                   点击左侧任务或报告查看预览。
@@ -612,22 +612,39 @@ function TaskNode(props: {
 }) {
   const { task, checked, checkState, onToggle, onPreview, onToggleReport } = props;
   const ids = taskReportIDs(task);
+  // 报告行默认收起：一行任务 + 一行报告在长列表里太占地方；小箭头按需展开。
+  const [open, setOpen] = React.useState(false);
   return (
     <div>
       <div className="hover:bg-muted/60 flex items-center gap-1.5 rounded-md px-2 py-1.5">
-        <span className="size-4" />
+        {task.reports.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="text-muted-foreground"
+            aria-label="展开/收起报告列表"
+          >
+            <ChevronRightIcon className={`size-4 transition-transform ${open ? "rotate-90" : ""}`} />
+          </button>
+        ) : (
+          <span className="size-4" />
+        )}
         <Checkbox checked={checkState(ids)} onCheckedChange={onToggle} aria-label={`选择任务 ${task.name}`} />
         <button
           type="button"
-          className="min-w-0 flex-1 truncate text-left text-sm"
+          className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-sm"
           onClick={() => ids.length > 0 && onPreview(ids[0])}
+          title={`任务 #${task.id}`}
         >
-          {task.name}
+          {/* 资产左侧加任务 id：一个任务多个目标时资产名超长，靠 id 区分 */}
+          <span className="text-muted-foreground shrink-0 font-mono text-xs">#{task.id}</span>
+          <span className="truncate">{task.name}</span>
         </button>
         <CountsBadges counts={task.counts} />
       </div>
       <div className="ml-6 flex flex-col">
-        {task.reports.map((r) => (
+        {open &&
+          task.reports.map((r) => (
           <div
             key={r.id}
             role="button"
@@ -644,9 +661,9 @@ function TaskNode(props: {
               onClick={(e) => e.stopPropagation()}
               aria-label={`选择报告 ${r.id}`}
             />
-            <span className="text-muted-foreground">任务报告 #{r.id}</span>
+            <span className="text-muted-foreground whitespace-nowrap">任务报告 #{r.id}</span>
             <StatusPill status={r.status} />
-            <span className="text-muted-foreground ml-auto">{fmtTime(r.created_at)}</span>
+            <span className="text-muted-foreground ml-auto whitespace-nowrap">{fmtTime(r.created_at)}</span>
           </div>
         ))}
       </div>
@@ -704,7 +721,7 @@ function StatusPill({ status }: { status: ReportJob["status"] }) {
     failed: { label: "失败", cls: "bg-rose-500/15 text-rose-600" },
   };
   const m = map[status] ?? map.pending;
-  return <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium ${m.cls}`}>{m.label}</span>;
+  return <span className={`inline-flex items-center whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${m.cls}`}>{m.label}</span>;
 }
 
 function projectReportIDs(p: ReportTreeProject): number[] {

@@ -3342,6 +3342,48 @@ export function CreateTaskSheet({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
               />
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <Label htmlFor="goal">目标全文（解析产物，可编辑）</Label>
+                <Button type="button" size="sm" variant="outline" onClick={addGoalRow}>
+                  <PlusIcon data-icon="inline-start" /> 添加目标
+                </Button>
+              </div>
+              <Textarea
+                id="goal"
+                className="min-h-24"
+                placeholder="点「解析目标」自动生成；建任务后规划者每轮读它，不再重拆。"
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+              />
+              {goalRows.length > 0 && (
+                <div className="grid gap-2">
+                  {goalRows.map((g, index) => (
+                    <div key={index} className="flex items-start gap-2">
+                      <Input
+                        className="min-w-0 flex-1"
+                        value={g.text}
+                        placeholder="一条最终可核验的结果，支持 {target}"
+                        onChange={(event) => updateGoalRow(index, { text: event.target.value })}
+                      />
+                      <Input
+                        className="w-28 shrink-0"
+                        value={g.vulnclass ?? ""}
+                        placeholder="漏洞类（可选）"
+                        onChange={(event) => updateGoalRow(index, { vulnclass: event.target.value })}
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`删除目标 ${index + 1}`}
+                        onClick={() => removeGoalRow(index)}
+                      >
+                        <Trash2Icon className="text-destructive" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {/* 上传文件(可多选):暂存到 drafts/,把绝对路径追加进上方描述,worker 据此 Read/Bash 打开。 */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
@@ -3411,50 +3453,6 @@ export function CreateTaskSheet({
                 用自然语言写边界，点「解析」由模型编成 allow/deny；建任务时直接写入约束表。
               </FieldDescription>
             </Field>
-            <div className="grid gap-2">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="goal">目标全文（解析产物，可编辑）</Label>
-                <Button type="button" size="sm" variant="outline" onClick={addGoalRow}>
-                  <PlusIcon data-icon="inline-start" /> 添加目标
-                </Button>
-              </div>
-              <Textarea
-                id="goal"
-                className="min-h-24"
-                placeholder="点「解析目标」自动生成；建任务后规划者每轮读它，不再重拆。"
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-              />
-              {goalRows.length > 0 && (
-                <div className="grid gap-2">
-                  {goalRows.map((g, index) => (
-                    <div key={index} className="flex items-start gap-2">
-                      <Input
-                        className="min-w-0 flex-1"
-                        value={g.text}
-                        placeholder="一条最终可核验的结果，支持 {target}"
-                        onChange={(event) => updateGoalRow(index, { text: event.target.value })}
-                      />
-                      <Input
-                        className="w-28 shrink-0"
-                        value={g.vulnclass ?? ""}
-                        placeholder="漏洞类（可选）"
-                        onChange={(event) => updateGoalRow(index, { vulnclass: event.target.value })}
-                      />
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant="ghost"
-                        aria-label={`删除目标 ${index + 1}`}
-                        onClick={() => removeGoalRow(index)}
-                      >
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
             <Field>
               <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>
               <SourceTaskPicker

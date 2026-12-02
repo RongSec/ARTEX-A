@@ -115,6 +115,8 @@ interface Props {
   disabled?: boolean;
   /** 文本框行数，默认 6。 */
   rawRows?: number;
+  /** 行分页大小，默认 20；一页放不下上千行资产。 */
+  pageSize?: number;
   /** 外层已有「资产」标题时置 true，避免标题重复（计数与解析按钮保留）。 */
   hideLabel?: boolean;
 }
@@ -129,6 +131,7 @@ export function TargetCredentialEditor({
   onRawChange,
   invalid = [],
   onInvalidChange,
+  pageSize = 20,
   onParsed,
   disabled,
   rawRows = 6,
@@ -153,6 +156,7 @@ export function TargetCredentialEditor({
       else next.push({ ...EMPTY_TARGET_ROW, target: t });
     }
     onChange(next);
+    setPage(0); // 解析后回第一页
     onParsed?.({ count: r.targets.length, duplicate: r.duplicate.length, invalid: r.invalid.length });
   }
 
@@ -160,8 +164,16 @@ export function TargetCredentialEditor({
     onChange(rows.map((row, idx) => (idx === i ? { ...row, ...next } : row)));
   }
 
+  // 行分页：一页 20 条，避免上千行资产把表单撑爆。提交仍用完整 rows。
+  const [page, setPage] = React.useState(0);
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageRows = rows.slice(safePage * pageSize, safePage * pageSize + pageSize);
+  const gotoPage = (p: number) => setPage(Math.max(0, Math.min(p, pageCount - 1)));
+
   // 同一资产多账号：复制当前行的 target，凭据留空。
   function addSameTarget(i: number) {
+    setPage(Math.floor(i / pageSize)); // 新行可能落在下一页，跟过去
     const t = rows[i]?.target.trim() ?? "";
     const next = [...rows];
     next.splice(i + 1, 0, { ...EMPTY_TARGET_ROW, target: t });
@@ -229,7 +241,9 @@ export function TargetCredentialEditor({
             <span />
             <span />
           </div>
-          {rows.map((row, i) => (
+          {pageRows.map((row, pi) => {
+            const i = safePage * pageSize + pi;
+            return (
             <div
               key={`${row.target}-${i}`}
               className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] items-center gap-1.5"
@@ -282,7 +296,37 @@ export function TargetCredentialEditor({
                 <Trash2Icon className="h-3.5 w-3.5" />
               </Button>
             </div>
-          ))}
+            );
+          })}
+          {pageCount > 1 && (
+            <div className="text-muted-foreground flex items-center justify-between pt-1 text-xs">
+              <span className="tabular-nums">
+                第 {safePage + 1} / {pageCount} 页 · 共 {rows.length} 行
+              </span>
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  disabled={safePage === 0 || disabled}
+                  onClick={() => gotoPage(safePage - 1)}
+                >
+                  上一页
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  disabled={safePage >= pageCount - 1 || disabled}
+                  onClick={() => gotoPage(safePage + 1)}
+                >
+                  下一页
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
