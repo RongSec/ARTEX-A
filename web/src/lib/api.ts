@@ -436,11 +436,20 @@ export const api = {
     }),
   taskTemplates: () => get<{ templates: TaskTemplate[] }>("/task-templates").then((r) => arr(r.templates)),
   createTaskTemplate: (
-    input: Pick<TaskTemplate, "name" | "description" | "targets" | "goal" | "category_id" | "intercept_rules" | "constraints">,
+    input: Pick<TaskTemplate, "name" | "description" | "targets" | "goal" | "category_id" | "intercept_rules" | "constraints"> &
+      Partial<Pick<TaskTemplate, "planner_goal" | "goals">>,
   ) => post<TaskTemplate>("/task-templates", input),
+  /** 解析模板描述：产出目标全文 + 目标列表（{target} 占位保留），可编辑后随模板保存。 */
+  parseTaskTemplate: (description: string) =>
+    post<{ planner_goal: string; goals: { text: string; vulnclass?: string }[] }>("/task-templates/parse", {
+      description,
+    }),
   updateTaskTemplate: (
     id: number,
-    input: Partial<Pick<TaskTemplate, "name" | "description" | "targets" | "goal" | "category_id" | "intercept_rules" | "constraints">>,
+    input: Partial<
+      Pick<TaskTemplate, "name" | "description" | "targets" | "goal" | "category_id" | "intercept_rules" | "constraints"> &
+        Pick<TaskTemplate, "planner_goal" | "goals">
+    >,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
   updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number) =>
@@ -1621,6 +1630,8 @@ export const api = {
       common?: {
         name_prefix?: string;
         desc_template?: string;
+        /** 模板 id：已预拆解时任务直接用模板目标全文与 goal 节点，第 0 轮只登记范围。 */
+        template_id?: number | null;
         category_id?: number | null;
         llm_profile_ids?: number[];
         timeout_seconds?: number;

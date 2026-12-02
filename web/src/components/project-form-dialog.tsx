@@ -200,6 +200,9 @@ export function ProjectFormDialog({
               credentials: rowsToCredentials(targetRows),
               constraints: constraintItems,
               desc_template: purpose.trim() ? `${purpose.trim()}\n资产：{target}` : undefined,
+              // 选了任务模板就带上 id：模板已预拆解时，任务直接用模板的目标全文与
+              // goal 节点，第 0 轮只登记范围。
+              template_id: taskTemplateID ?? undefined,
             },
           });
           const createdN = r.created?.length ?? 0;

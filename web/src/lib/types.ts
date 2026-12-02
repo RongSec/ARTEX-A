@@ -60,6 +60,10 @@ export interface TaskTemplate {
   /** 模板预置资产清单（一行一个 URL/IP/域名/CIDR）。 */
   targets?: string;
   goal: string;
+  /** 解析产物：目标全文（建任务时直接作为 task.goal，{target} 占位）。 */
+  planner_goal?: string;
+  /** 解析产物：目标条目列表（建任务时逐条种成 goal 节点）。 */
+  goals?: { text: string; vulnclass?: string }[];
   category_id?: number | null; // 预设分类；null/缺省=无
   intercept_rules?: AssetInterceptRuleInput[]; // 预设的任务级拦截/允许规则
   // 模板自带操作约束；应用模板时带进创建表单（可改后建任务）。

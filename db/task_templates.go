@@ -202,7 +202,9 @@ func normalizeTaskTemplateInput(in TaskTemplateInput) (TaskTemplateInput, string
 }
 
 func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *string, error) {
-	if patch.Name == nil && patch.Description == nil && patch.Goal == nil && !patch.SetCategoryID && !patch.SetInterceptRules && !patch.SetConstraints {
+	if patch.Name == nil && patch.Description == nil && patch.Goal == nil && patch.Targets == nil &&
+		patch.PlannerGoal == nil && patch.Goals == nil &&
+		!patch.SetCategoryID && !patch.SetInterceptRules && !patch.SetConstraints {
 		return patch, nil, fmt.Errorf("%w: no fields supplied", ErrTaskTemplateInvalid)
 	}
 	var nkey *string

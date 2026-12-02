@@ -41,7 +41,12 @@ interface TemplateDraft {
   name: string;
   description: string;
   targets: string;
+  /** 旧字段：不再手填，保留以兼容旧数据（保存时恒为空串）。 */
   goal: string;
+  /** 解析产物：目标全文（建任务时作为 task.goal，{target} 占位）。 */
+  plannerGoal: string;
+  /** 解析产物：目标条目（建任务时逐条种成 goal 节点）。 */
+  goals: { text: string; vulnclass?: string }[];
   categoryID: number | null;
   interceptRules: AssetInterceptRuleInput[];
   constraints: ConstraintItem[];
@@ -65,6 +70,8 @@ const emptyDraft = (): TemplateDraft => ({
   description: "",
   targets: "",
   goal: "",
+  plannerGoal: "",
+  goals: [],
   categoryID: null,
   interceptRules: [],
   constraints: [],
@@ -75,7 +82,9 @@ function templateDraft(template: TaskTemplate): TemplateDraft {
     name: template.name,
     description: template.description,
     targets: template.targets ?? "",
-    goal: template.goal,
+    goal: "",
+    plannerGoal: template.planner_goal ?? "",
+    goals: (template.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })),
     categoryID: template.category_id ?? null,
     interceptRules: template.intercept_rules ?? [],
     constraints: (template.constraints ?? []).map((c) => ({ kind: c.kind, text: c.text })),
@@ -115,7 +124,9 @@ function TaskTemplateManager({
           name: "",
           description: seed.description,
           targets: seed.targets,
-          goal: seed.goal,
+          goal: "",
+          plannerGoal: "",
+          goals: [],
           categoryID: seed.categoryID,
           interceptRules: seed.interceptRules,
           constraints: seed.constraints,
@@ -149,12 +160,52 @@ function TaskTemplateManager({
     setDraft((current) => ({ ...current, ...patch }));
   };
 
+  const [parsing, setParsing] = React.useState(false);
+
+  // 解析描述 → 目标全文 + 目标条目。一次调用，模板里固化，之后所有任务复用。
+  async function parseDescription() {
+    const desc = draft.description.trim();
+    if (!desc) {
+      toast.error("请先填写描述再解析");
+      return;
+    }
+    setParsing(true);
+    try {
+      const r = await api.parseTaskTemplate(desc);
+      patchDraft({
+        plannerGoal: r.planner_goal,
+        goals: r.goals.length > 0 ? r.goals.map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })) : [],
+      });
+      toast.success(`解析完成：目标全文 1 段，目标条目 ${r.goals.length} 条（可手工改）`);
+    } catch (error) {
+      toast.error(`解析失败：${(error as Error).message}`);
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  const updateGoal = (index: number, patch: { text?: string; vulnclass?: string }) => {
+    setDraft((current) => ({
+      ...current,
+      goals: current.goals.map((g, i) => (i === index ? { ...g, ...patch } : g)),
+    }));
+  };
+
+  const addGoal = () => setDraft((c) => ({ ...c, goals: [...c.goals, { text: "", vulnclass: "" }] }));
+
+  const removeGoal = (index: number) =>
+    setDraft((c) => ({ ...c, goals: c.goals.filter((_, i) => i !== index) }));
+
   async function save() {
     const input = {
       name: draft.name.trim(),
       description: draft.description.trim(),
       targets: draft.targets.trim(),
-      goal: draft.goal.trim(),
+      goal: "",
+      planner_goal: draft.plannerGoal.trim(),
+      goals: draft.goals
+        .map((g) => ({ text: g.text.trim(), vulnclass: (g.vulnclass ?? "").trim() }))
+        .filter((g) => g.text !== ""),
       category_id: draft.categoryID,
       intercept_rules: draft.interceptRules
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
@@ -261,14 +312,29 @@ function TaskTemplateManager({
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="task-template-description">目的</FieldLabel>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel htmlFor="task-template-description">描述</FieldLabel>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={parsing || draft.description.trim() === ""}
+                      onClick={() => void parseDescription()}
+                    >
+                      {parsing ? <Spinner data-icon="inline-start" /> : <Settings2Icon data-icon="inline-start" />}
+                      {parsing ? "解析中…" : "解析目标"}
+                    </Button>
+                  </div>
                   <Textarea
                     id="task-template-description"
                     className="min-h-24"
                     value={draft.description}
-                    placeholder="这次测试要达成什么、为什么测、背景与范围（不是资产清单）"
+                    placeholder="这次测试要达成什么、为什么测、背景与范围（不是资产清单）。支持 {target} 占位符，建任务时替换成具体资产。"
                     onChange={(event) => updateDraft("description", event.target.value)}
                   />
+                  <FieldDescription>
+                    点「解析目标」由模型产出下面的目标全文与目标管理条目；解析结果可手工修改，保存后所有任务复用，不再逐任务重拆。
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="task-template-targets">资产（可选）</FieldLabel>
@@ -284,14 +350,55 @@ function TaskTemplateManager({
                   </FieldDescription>
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="task-template-goal">目标说明（可选）</FieldLabel>
+                  <FieldLabel htmlFor="task-template-planner-goal">目标全文（解析产物，可编辑）</FieldLabel>
                   <Textarea
-                    id="task-template-goal"
-                    className="min-h-20"
-                    value={draft.goal}
-                    placeholder="更具体的可核验目标，如拿下后台权限；留空则按资产生成"
-                    onChange={(event) => updateDraft("goal", event.target.value)}
+                    id="task-template-planner-goal"
+                    className="min-h-24"
+                    value={draft.plannerGoal}
+                    placeholder="点「解析目标」自动生成；建任务时直接作为任务目标，规划者每轮读它。"
+                    onChange={(event) => patchDraft({ plannerGoal: event.target.value })}
                   />
+                </Field>
+                <Field>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel>目标管理（解析产物，可增删改）</FieldLabel>
+                    <Button type="button" size="sm" variant="outline" onClick={addGoal}>
+                      <PlusIcon data-icon="inline-start" /> 添加目标
+                    </Button>
+                  </div>
+                  {draft.goals.length === 0 && (
+                    <FieldDescription>暂无目标条目；点「解析目标」或手工添加。</FieldDescription>
+                  )}
+                  <div className="grid gap-2">
+                    {draft.goals.map((g, index) => (
+                      <div key={index} className="flex items-start gap-2">
+                        <Input
+                          className="min-w-0 flex-1"
+                          value={g.text}
+                          placeholder="一条最终可核验的结果，支持 {target}"
+                          onChange={(event) => updateGoal(index, { text: event.target.value })}
+                        />
+                        <Input
+                          className="w-28 shrink-0"
+                          value={g.vulnclass ?? ""}
+                          placeholder="漏洞类（可选）"
+                          onChange={(event) => updateGoal(index, { vulnclass: event.target.value })}
+                        />
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          aria-label={`删除目标 ${index + 1}`}
+                          onClick={() => removeGoal(index)}
+                        >
+                          <Trash2Icon className="text-destructive" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                  <FieldDescription>
+                    建任务时逐条种成 goal 节点；第 0 轮只登记范围，不再重拆目标。
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="task-template-category">任务分类</FieldLabel>
