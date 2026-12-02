@@ -58,6 +58,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
 import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
+import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dialog";
 import { api } from "@/lib/api";
 import type { DeleteTaskOptions, ProjectWithStats, Task, TaskStatus } from "@/lib/types";
 
@@ -428,6 +429,7 @@ export function ProjectTaskTree({
               <FileTextIcon /> 任务小结
             </Link>
           </Button>
+          <ConcurrencySettingsDialog />
           <Button size="sm" variant="outline" onClick={onCreateProject}>
             <FolderKanbanIcon /> 新建项目
           </Button>

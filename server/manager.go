@@ -340,7 +340,9 @@ const (
 // its limit (default 5 when enabled but unset). limit is always >=1 when enabled.
 func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
 	on, _, _ := m.pg.GetSetting(settingConcurrencyOn)
-	if strings.TrimSpace(on) != "true" {
+	// 默认开启（用户口径 2026-12-02）：全局额度是基线，所有运行中项目共享；
+	// 管理员显式设为 false 才关闭。未配置时 limit=defaultConcurrencyLimit。
+	if on != "" && strings.TrimSpace(on) != "true" {
 		return false, 0
 	}
 	limit = defaultConcurrencyLimit
