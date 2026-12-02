@@ -411,9 +411,12 @@ export function ProjectFormDialog({
               portalContainer={dialogContentRef}
               referenceOnly
               onApply={(t) => {
-                // 模板内容整体带出：目的（= 项目描述，批量下发时作描述模板）、
-                // 操作约束、资产。模板没定义资产时保留用户已粘的内容，不清空。
+                // 模板内容整体带出：描述（= 项目描述，批量下发时作描述模板）、
+                // 目标全文/目标条目（解析产物）、操作约束、资产。
+                // 模板没定义资产时保留用户已粘的内容，不清空。
                 if (t.description?.trim()) setPurpose(t.description);
+                setPlannerGoal(t.planner_goal ?? "");
+                setGoalRows((t.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
                 if (t.constraints?.length) {
                   setConstraintItems(t.constraints.map((c) => ({ kind: c.kind, text: c.text })));
                 }

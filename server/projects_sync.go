@@ -31,6 +31,9 @@ type projectSyncReq struct {
 	Targets          string               `json:"targets"`
 	Credentials      []map[string]any     `json:"credentials"`
 	Constraints      []db.ConstraintInput `json:"constraints"`
+	// PlannerGoal/Goals 解析产物：随同步保存到项目，并套用到未开跑任务。
+	PlannerGoal string            `json:"planner_goal"`
+	Goals       []db.TemplateGoal `json:"goals"`
 }
 
 // projectsSync 是「编辑项目」的提交端：先改项目本身，再按资产差异动执行侧，最后把
@@ -131,6 +134,10 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		// 资产与凭据也要落库：漏了这两个字段，同步完项目里还是旧资产清单。
 		Targets:     &req.Targets,
 		Credentials: &req.Credentials,
+
+		// 解析产物落库：否则表单里解析的目标全文/条目保存不下来，套用块也跳过。
+		PlannerGoal: &req.PlannerGoal,
+		Goals:       &req.Goals,
 	}
 	if _, err := s.m.PG().UpdateProject(pid, patch); err != nil {
 		writeErr(w, 500, err.Error())
