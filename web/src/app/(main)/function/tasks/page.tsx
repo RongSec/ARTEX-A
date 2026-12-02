@@ -1124,7 +1124,7 @@ function SortableTaskHead({
 
 function ConcurrencySettingsDialog() {
   const [open, setOpen] = React.useState(false);
-  const [enabled, setEnabled] = React.useState(false);
+  const [enabled, setEnabled] = React.useState(true);
   const [limit, setLimit] = React.useState("5");
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -1149,7 +1149,7 @@ function ConcurrencySettingsDialog() {
     setSaving(true);
     try {
       await api.setSettings({ task_concurrency_enabled: enabled, task_concurrency_limit: nextLimit });
-      toast.success(enabled ? `已开启并发限制：最多同时运行 ${nextLimit} 个任务` : "已关闭任务并发限制");
+      toast.success(enabled ? `已开启全局并发：全系统最多同时运行 ${nextLimit} 个任务（立即生效，自动补队列）` : "已关闭全局并发限制");
       setOpen(false);
     } catch (error) {
       toast.error(`保存失败：${(error as Error).message}`);
@@ -1167,16 +1167,18 @@ function ConcurrencySettingsDialog() {
       </DialogTrigger>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>任务并发限制</DialogTitle>
+          <DialogTitle>全局任务并发</DialogTitle>
           <DialogDescription>
-            限制同时运行的任务数量。达到上限后，新任务会按创建顺序排队并在空位出现时自动启动。
+            所有运行中项目共享这一份并发额度：全系统同时在跑的任务不超过此数；
+            达到上限后新任务按创建顺序排队，空位出现时自动启动。项目自己的
+            「批量任务并发数」仍是项目内部的上限，两者取交集。
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-5 py-2">
           <div className="flex items-center justify-between gap-4">
             <div className="grid gap-1">
-              <Label htmlFor="task-concurrency-enabled">开启任务并发限制</Label>
-              <span className="text-muted-foreground text-xs">默认关闭</span>
+              <Label htmlFor="task-concurrency-enabled">启用全局并发额度</Label>
+              <span className="text-muted-foreground text-xs">关闭时不限制全系统同时运行的任务数</span>
             </div>
             <Switch id="task-concurrency-enabled" checked={enabled} onCheckedChange={setEnabled} disabled={loading} />
           </div>

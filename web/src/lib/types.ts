@@ -1640,12 +1640,14 @@ export interface InterceptAudit {
   /** V13-CLARIFY：审批前「问规划者」的澄清问答（自动澄清分支写入）。 */
   clarification?: {
     answered?: boolean; // false = 问了但规划者没答上来（澄清失败/上下文不足）
-    what?: string;
-    why?: string;
-    changing?: string;
+    /** 四问（2026-12-02 口径）：①在做什么 ②有无变动原有数据 ③负面影响 ④是否可恢复 */
+    action?: string;
+    data_change?: string;
+    impact?: string;
+    reversible?: string;
     in_scope?: boolean;
     evidence?: string;
-    verdict: "allow" | "ask_human";
+    verdict: "allow" | "deny" | "ask_human";
   };
   rule_name?: string;
   config_digest?: string;

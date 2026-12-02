@@ -364,50 +364,59 @@ export function ApprovalDetail({
           </p>
         </div>
         <div className="flex min-w-0 flex-col gap-4 lg:border-l lg:pl-5">
+          {audit?.clarification ? (
+            <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-medium text-xs">澄清对话记录（问规划者：①在做什么 ②有无变动系统原有数据 ③负面影响 ④是否可恢复）</h3>
+                <ClarifyBadge c={audit.clarification} />
+              </div>
+              {audit.clarification.answered === false ? (
+                <p className="text-muted-foreground text-xs">
+                  已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
+                </p>
+              ) : (
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
+                  <dt className="text-muted-foreground">①在做什么</dt>
+                  <dd className="break-words">{audit.clarification.action || "—"}</dd>
+                  <dt className="text-muted-foreground">②变动原有数据</dt>
+                  <dd className="break-words">{audit.clarification.data_change || "—"}</dd>
+                  <dt className="text-muted-foreground">③负面影响</dt>
+                  <dd className="break-words">{audit.clarification.impact || "—"}</dd>
+                  <dt className="text-muted-foreground">④是否可恢复</dt>
+                  <dd className="break-words">{audit.clarification.reversible || "—"}</dd>
+                  <dt className="text-muted-foreground">范围内</dt>
+                  <dd>{audit.clarification.in_scope ? "是" : "否"}</dd>
+                  {audit.clarification.evidence ? (
+                    <>
+                      <dt className="text-muted-foreground">依据</dt>
+                      <dd className="break-words">{audit.clarification.evidence}</dd>
+                    </>
+                  ) : null}
+                  <dt className="text-muted-foreground">模型审批结果</dt>
+                  <dd>
+                    {audit.clarification.verdict === "allow"
+                      ? "澄清成功，允许放行"
+                      : audit.clarification.verdict === "deny"
+                        ? "澄清拒绝：规划者判定超范围/不可恢复，已拒绝执行"
+                        : "规划者说明不清或影响面不明 → 转人工审批"}
+                  </dd>
+                </dl>
+              )}
+            </div>
+          ) : null}
           <h3 className="font-medium text-muted-foreground text-xs">
             {current.status === "pending" ? "审查状态" : "审批裁决"}
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
             <MatchCell row={current} showReason={false} />
+            <ClarifyBadge c={audit?.clarification} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
             {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
           </p>
           {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
-          {audit?.clarification ? (
-            <div className="rounded-lg border bg-muted/30 p-3 text-xs">
-              <p className="font-medium">规划者澄清（自动澄清分支：能判明则自动放行，判不明转人工）</p>
-              {audit.clarification.answered === false ? (
-                <p className="text-muted-foreground mt-2">
-                  已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
-                </p>
-              ) : (
-              <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
-                <dt className="text-muted-foreground">在干什么</dt>
-                <dd className="break-words">{audit.clarification.what || "—"}</dd>
-                <dt className="text-muted-foreground">为什么</dt>
-                <dd className="break-words">{audit.clarification.why || "—"}</dd>
-                <dt className="text-muted-foreground">在改什么</dt>
-                <dd className="break-words">{audit.clarification.changing || "—"}</dd>
-                <dt className="text-muted-foreground">范围内</dt>
-                <dd>{audit.clarification.in_scope ? "是" : "否"}</dd>
-                {audit.clarification.evidence ? (
-                  <>
-                    <dt className="text-muted-foreground">依据</dt>
-                    <dd className="break-words">{audit.clarification.evidence}</dd>
-                  </>
-                ) : null}
-                <dt className="text-muted-foreground">结论</dt>
-                <dd>
-                  {audit.clarification.verdict === "allow"
-                    ? "规划者能说明且在范围内 → 已自动放行"
-                    : "规划者说明不清或超范围 → 转人工审批"}
-                </dd>
-              </dl>
-              )}
-            </div>
-          ) : null}
+
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
             <dt className="text-muted-foreground">来源</dt>
@@ -944,3 +953,25 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     </div>
   );
 }
+
+// ClarifyBadge 澄清结果小标签：贴在「模型判定」徽章旁边。
+// 澄清放行=emerald / 澄清拒绝=rose / 澄清转人工=amber / 澄清失败=muted。
+function ClarifyBadge({ c }: { c?: InterceptAuditCl }) {
+  if (!c) return null;
+  if (c.answered === false)
+    return <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground">澄清失败</Badge>;
+  switch (c.verdict) {
+    case "allow":
+      return <Badge variant="outline" className="border-emerald-500 text-emerald-600">澄清放行</Badge>;
+    case "deny":
+      return <Badge variant="outline" className="border-rose-500 text-rose-600">澄清拒绝</Badge>;
+    case "ask_human":
+      return <Badge variant="outline" className="border-amber-400 text-amber-600">澄清转人工</Badge>;
+    default:
+      return null;
+  }
+}
+
+type InterceptAuditCl = NonNullable<
+  import("@/lib/types").InterceptAudit["clarification"]
+>;

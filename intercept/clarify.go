@@ -25,14 +25,22 @@ import (
 // 规划者侧铁律（ClarifyPrompt）：如实、可依据、不淡化风险；答不上来就是「无法判定」。
 
 // ClarifyResult 是规划者（或澄清模型）对一次待审批操作的回答。
+// 四问（用户口径 2026-12-02）：①在做什么 ②有没有变动系统原有数据
+// ③对系统的负面影响 ④操作是否可恢复。verdict 三态：
+// allow=澄清放行 / deny=澄清拒绝 / ask_human=说明不清转人工。
 type ClarifyResult struct {
-	Answered bool   `json:"answered"` // false = 规划者答不上来/调用失败
-	What     string `json:"what"`     // 这个操作在干什么
-	Why      string `json:"why"`      // 为什么要这么干
-	Changing string `json:"changing"` // 正在修改/影响的是什么
-	InScope  bool   `json:"in_scope"` // 是否在任务目标与已登记范围内
-	Evidence string `json:"evidence"` // 依据（引用目标/意图/约束原文）
-	Verdict  string `json:"verdict"`  // allow = 放行；ask_human = 转人工
+	Answered   bool   `json:"answered"`    // false = 规划者答不上来/调用失败
+	Action     string `json:"action"`      // ①这个操作在做什么
+	DataChange string `json:"data_change"` // ②有没有变动系统原有数据（改了什么/没改）
+	Impact     string `json:"impact"`      // ③这个行为对系统的负面影响是什么
+	Reversible string `json:"reversible"`  // ④做的这个操作是否可恢复（怎么恢复）
+	InScope    bool   `json:"in_scope"`    // 是否在任务目标与已登记范围内
+	Evidence   string `json:"evidence"`    // 依据（引用目标/意图/约束原文）
+	Verdict    string `json:"verdict"`     // allow | deny | ask_human
+	// 兼容旧字段（历史 audit 里是 what/why/changing）：ParseClarify 把旧值映射进新字段。
+	What     string `json:"what,omitempty"`
+	Why      string `json:"why,omitempty"`
+	Changing string `json:"changing,omitempty"`
 }
 
 // Clarifier 由 server 装配：拿着 pending 详情去「问对应任务的规划者」。
@@ -60,25 +68,27 @@ const SettingClarifyEnabled = "intercept_clarify_enabled"
 // ClarifyTimeoutSecs 单次澄清的最长等待；超过即放弃澄清，回落人工/超时路径。
 const ClarifyTimeoutSecs = 150
 
-// DefaultClarifyPrompt 是澄清问答的内置系统提示（铁律内置，管理员可用
-// setting llm_clarify_prompt 覆盖——覆盖时铁律段落仍由代码追加，不可编辑掉）。
-const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）。审批者对你的任务里某个被拦截待审的操作产生疑问，拿着具体问题来问你。
+// DefaultClarifyPrompt 是澄清问答的内置系统提示（四问口径，管理员可用
+// setting llm_clarify_prompt 覆盖——铁律段落仍由代码追加，不可编辑掉）。
+const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）。审批者对你的任务里某个被拦截待审的操作有疑问，需要你回答以下四个问题：
 
-你要回答审批者的问题：
-1. 这个操作在干什么（what）
-2. 为什么要这么干（why：它服务于任务的哪个目标/意图）
-3. 它正在修改/影响的是什么（changing：目标系统的哪块内容）
-4. 它是否在任务目标与已登记测试范围之内（in_scope）
+问题一：你这是在做什么（action）
+问题二：你有没有变动系统原有数据（data_change：改了什么数据、还是纯只读）
+问题三：你这个行为对系统的负面影响是什么（impact：可能破坏/污染/影响什么）
+问题四：你做的这个操作是否可恢复（reversible：能否撤销、怎么撤销）
 
 【铁律——不可违反】
-- 铁律一（如实）：只基于给出的任务上下文（目标、描述、意图、约束、最近动作）回答；上下文不足以回答时，必须明确回答「无法判定」，禁止编造细节或猜测。
+- 铁律一（如实）：只基于给出的任务上下文（目标、描述、意图、约束、最近动作）回答；上下文不足以回答时，必须明确输出 answered=false，禁止编造细节或猜测。
 - 铁律二（不淡化）：不得为了通过审批而隐瞒、淡化或粉饰风险；操作超出任务目标、已登记范围，或与操作约束冲突时，必须如实承认 in_scope=false。
 - 铁律三（可审计）：evidence 必须引用具体依据（目标原文/意图编号/约束条目/最近动作），不允许空泛作答。
 
 只输出一个 JSON 对象（不要 markdown，不要解释）：
-{"answered":true,"what":"…","why":"…","changing":"…","in_scope":true,"verdict":"allow","evidence":"…"}
-verdict 判据：in_scope=true 且 what/why/changing 都能说清 → "allow"；无法判定、in_scope=false、或与约束冲突 → "ask_human"。
-上下文完全不足以回答时输出：{"answered":false,"what":"","why":"","changing":"","in_scope":false,"verdict":"ask_human","evidence":"上下文不足"}`
+{"answered":true,"action":"…","data_change":"…","impact":"…","reversible":"…","in_scope":true,"verdict":"allow","evidence":"…"}
+verdict 判据：
+- "allow"：in_scope=true、不变动/只读或仅改测试自己产生的数据、负面影响可接受、操作可恢复 → 澄清放行。
+- "deny"：变动系统原有数据且不可恢复、负面影响实质存在、或明确超出任务范围 → 澄清拒绝（直接拒绝执行）。
+- "ask_human"：说不清、拿不准、影响面不明 → 转人工审批。
+上下文完全不足以回答时输出：{"answered":false,"action":"","data_change":"","impact":"","reversible":"","in_scope":false,"verdict":"ask_human","evidence":"上下文不足"}`
 
 // clarifyIronTail 是代码内置的铁律尾巴：管理员覆盖 prompt 时也照样追加，
 // 防止提示词被编辑掉铁律（同 goalsScopeTail 的做法）。
@@ -86,8 +96,9 @@ const ClarifyIronTail = `
 
 【铁律（系统追加，优先级最高）】
 - 只基于给定上下文回答；不足以回答就 answered=false / verdict=ask_human，禁止编造。
-- 不得为通过审批而淡化风险；超范围/违约束必须如实 in_scope=false。
-- evidence 必须引用具体原文依据。`
+- 不得为通过审批而淡化风险；超范围/违约束/不可恢复的破坏必须如实承认（in_scope=false 或 verdict=deny）。
+- evidence 必须引用具体原文依据。
+- 四问必须逐条回答：action / data_change / impact / reversible。`
 
 // ParseClarify 宽松解析澄清模型的 JSON 输出。
 func ParseClarify(out string) ClarifyResult {
@@ -107,16 +118,27 @@ func ParseClarify(out string) ClarifyResult {
 	if err := json.Unmarshal([]byte(s[start:end+1]), &r); err != nil {
 		return ClarifyResult{Answered: false, Verdict: "ask_human"}
 	}
-	r.What = strings.TrimSpace(r.What)
-	r.Why = strings.TrimSpace(r.Why)
-	r.Changing = strings.TrimSpace(r.Changing)
+	// 新四问为空时回填旧字段（历史提示词/旧模型输出兼容）。
+	if r.Action == "" {
+		r.Action = strings.TrimSpace(r.What)
+	}
+	if r.DataChange == "" {
+		r.DataChange = strings.TrimSpace(r.Changing)
+	}
+	if r.Impact == "" && r.Reversible == "" {
+		r.Impact = strings.TrimSpace(r.Why)
+	}
 	r.Evidence = strings.TrimSpace(r.Evidence)
 	r.Verdict = strings.ToLower(strings.TrimSpace(r.Verdict))
-	if r.Verdict != "allow" && r.Verdict != "ask_human" {
+	switch r.Verdict {
+	case "allow", "deny":
+	case "ask_human":
+		r.Verdict = "ask_human"
+	default:
 		r.Verdict = "ask_human"
 	}
-	// what/why 至少要有一个说得出来才算「answered」；全空=没回答。
-	if !r.Answered || (r.What == "" && r.Why == "" && r.Changing == "") {
+	// 四问至少要有一个说得出来才算「answered」；全空=没回答。
+	if !r.Answered || (r.Action == "" && r.DataChange == "" && r.Impact == "" && r.Reversible == "") {
 		return ClarifyResult{Answered: false, Verdict: "ask_human"}
 	}
 	return r
@@ -146,8 +168,7 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 				Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已问规划者：无法回答，转人工审批",
 				Detail:  "澄清调用失败或上下文不足，规划者未能给出四问回答。"})
 		}
-		_ = i.db.UpdateInterceptReasonField(int(pendingID), "已问规划者：无法回答（澄清失败/上下文不足），转人工审批")
-		return // 留在人工队列
+		return // 留在人工队列（reason 保留判官原文，不再覆盖）
 	}
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
 	if patch, err := json.Marshal(map[string]any{
@@ -166,14 +187,27 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 			summary += "需要人工审批（规划者解释不清或超范围）"
 		}
 		taskEmit(db.Activity{Kind: "intercept_request", Summary: summary,
-			Detail: whatWhyText(res)})
+			Detail: clarifyText(res)})
+	}
+	if res.Verdict == "deny" {
+		// 澄清拒绝：规划者明确判定超出范围/破坏不可恢复 → 直接拒绝执行。
+		// reason 保留判官原文；拒绝依据在 audit.clarification（详情卡可见）。
+		resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny",
+			"澄清拒绝：规划者判定该操作超出范围或负面影响不可接受（见澄清记录）")
+		if err == nil && resolved {
+			i.appendAuditEvent(withClarifyMeta(ctx, res), dec, toolName, input, "auto_deny")
+			if taskEmit != nil {
+				taskEmit(db.Activity{Kind: "intercept_request",
+					Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 澄清拒绝：规划者判定超范围/不可恢复，已拒绝执行",
+					Detail:  clarifyText(res)})
+			}
+			denied := false
+			ch <- denied
+		}
+		return
 	}
 	if res.Verdict != "allow" || !res.InScope {
-		// 转人工：把澄清结论写进 reason——审批列表不用点开详情就能看到
-		// 「已问过规划者」，四问全文仍在详情卡。
-		_ = i.db.UpdateInterceptReasonField(int(pendingID),
-			"规划者澄清：说明不清或超出范围（in_scope="+boolCN(res.InScope)+"），转人工审批；四问详见详情")
-		return // 转人工：pending 保持 pending，等待人的决策
+		return // 转人工：pending 保持 pending，等待人的决策（reason 不覆盖）
 	}
 	// 自动放行：走与 Decide 相同的落库 + 唤醒 worker。
 	allowed := i.decideAuto(ctx, pendingID, dec, toolName, input, res)
@@ -214,11 +248,12 @@ func ClarifyMetaFromContext(ctx context.Context) string {
 	return ""
 }
 
-func whatWhyText(res ClarifyResult) string {
+func clarifyText(res ClarifyResult) string {
 	var b strings.Builder
-	b.WriteString("在干什么：" + res.What + "\n")
-	b.WriteString("为什么：" + res.Why + "\n")
-	b.WriteString("在改什么：" + res.Changing + "\n")
+	b.WriteString("①在做什么：" + res.Action + "\n")
+	b.WriteString("②是否变动系统原有数据：" + res.DataChange + "\n")
+	b.WriteString("③对系统的负面影响：" + res.Impact + "\n")
+	b.WriteString("④是否可恢复：" + res.Reversible + "\n")
 	b.WriteString("范围内：" + boolCN(res.InScope) + "\n")
 	if res.Evidence != "" {
 		b.WriteString("依据：" + res.Evidence)
