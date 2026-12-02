@@ -28,9 +28,9 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"golang.org/x/net/publicsuffix"
 	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -268,8 +268,8 @@ type readerLinkCandidate struct {
 	// ScoreParts 是分项的可读摘要（同接口3 相似12 组件1），写审计用。
 	ScoreParts    string `json:"score_parts,omitempty"`
 	MatchStrength string `json:"match_strength"`
-	FindingCount  int             `json:"finding_count"`
-	IntentCount   int             `json:"intent_count"`
+	FindingCount  int    `json:"finding_count"`
+	IntentCount   int    `json:"intent_count"`
 }
 
 // taskIntelLinkTarget 取勾连决策的「发起方任务」上下文：即被暴露情报给其规划者

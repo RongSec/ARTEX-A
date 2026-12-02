@@ -217,7 +217,15 @@ func (s *Server) projectsPause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.Status == "paused" {
-		writeJSON(w, 200, map[string]any{"ok": true, "status": "paused", "paused": 0})
+		// 项目已是 paused 也要把旗下在跑/等待的任务压一遍（幂等）：
+		// 「先暂停项目、任务后来才启动」的场景下，如果这里直接返回，
+		// 这些任务就永远压不住——这正是「项目暂停了但任务还在跑」的根因。
+		paused, err2 := s.pauseProjectTasks(pid)
+		if err2 != nil {
+			writeErr(w, 500, err2.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "status": "paused", "paused": paused})
 		return
 	}
 	if p.Status != "active" {
@@ -229,28 +237,10 @@ func (s *Server) projectsPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	rows, err := s.m.PG().ProjectTasks(pid)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	paused, err2 := s.pauseProjectTasks(pid)
+	if err2 != nil {
+		writeErr(w, 500, err2.Error())
 		return
-	}
-	paused := 0
-	for _, row := range rows {
-		if row.Queued || row.Paused || isTerminalStatus(row.Status) {
-			continue
-		}
-		t, ok := s.m.Task(strconv.FormatInt(row.ID, 10))
-		if !ok {
-			continue
-		}
-		if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByProject); err != nil {
-			log.Printf("[project-pause] task %d 暂停失败: %v", row.ID, err)
-			continue
-		}
-		if err := s.m.PG().MarkTaskPausedByProject(row.ID); err != nil {
-			log.Printf("[project-pause] task %d 标记失败: %v", row.ID, err)
-		}
-		paused++
 	}
 	log.Printf("[project-pause] project %d 已暂停，连带暂停 %d 个任务", pid, paused)
 	writeJSON(w, 200, map[string]any{"ok": true, "status": "paused", "paused": paused})
@@ -955,4 +945,33 @@ func (s *Server) resumeProjectBacklog(pid int64, concurrency int) int {
 		log.Printf("[project-backlog] project %d 自动恢复 %d 个因项目额度排队暂停的任务", pid, resumed)
 	}
 	return resumed
+}
+
+// pauseProjectTasks 把项目下「在跑/等待」的任务逐个暂停并打项目暂停标记。
+// 幂等：Queued/Paused/终态跳过；项目已 paused 时再调一次也能压住后来启动的任务。
+func (s *Server) pauseProjectTasks(pid int64) (int, error) {
+	rows, err := s.m.PG().ProjectTasks(pid)
+	if err != nil {
+		return 0, err
+	}
+	paused := 0
+	for _, row := range rows {
+		if row.Queued || row.Paused || isTerminalStatus(row.Status) {
+			continue
+		}
+		t, ok := s.m.Task(strconv.FormatInt(row.ID, 10))
+		if !ok {
+			continue
+		}
+		if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByProject); err != nil {
+			// 「任务已经暂停」也算达成目的（只是标记缺失），补打标记即可。
+			log.Printf("[project-pause] task %d 暂停失败: %v", row.ID, err)
+			continue
+		}
+		if err := s.m.PG().MarkTaskPausedByProject(row.ID); err != nil {
+			log.Printf("[project-pause] task %d 标记失败: %v", row.ID, err)
+		}
+		paused++
+	}
+	return paused, nil
 }

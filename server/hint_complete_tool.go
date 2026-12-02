@@ -29,7 +29,6 @@ func (s *Server) toolCompleteHint() actool.CoreTool {
 			"不调用也不会报错，但同一条提示会每轮重复出现，干扰后续规划。",
 		objSchema(map[string]any{
 			"hint_id": map[string]any{"type": "integer", "description": "要标掉的提示节点 id（graph_overview.hints[].id）"},
-
 		}, "hint_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

@@ -111,4 +111,3 @@ func TestRenderReaderAnchorMessage(t *testing.T) {
 		t.Fatalf("候选应带命中明细与分项:\n%s", msg)
 	}
 }
-

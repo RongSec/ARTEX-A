@@ -324,7 +324,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
-	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	s.wireInterceptClarifier() // V13-CLARIFY:pending→人工 之间的「问规划者」澄清分支
 	return s
 }
@@ -358,6 +358,14 @@ func (s *Server) restoreTaskRuntimes() {
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+			// 项目已暂停的任务不拉起：否则「暂停项目后重启」会把整个项目
+			// 的任务全放出来跑（这是「项目暂停但任务在跑」的第二个根因）。
+			// 等项目恢复（projectsResume）时再由 admitPausedTask 重新入队。
+			if t.ProjectID != nil {
+				if p, err := m.pg.GetProject(*t.ProjectID); err == nil && p != nil && p.Status == "paused" {
+					continue
+				}
+			}
 			s.engine.Run(s.ctx, t)
 		}
 	}

@@ -137,6 +137,13 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
+		// 项目已暂停时不允许 resume：绕过它会把「项目暂停但任务在跑」的口子
+		// 重新撕开（2026-12-02 批量恢复就踩过这个）。先恢复项目再恢复任务。
+		if t.ProjectID != nil {
+			if p, err := s.m.PG().GetProject(*t.ProjectID); err == nil && p != nil && p.Status == "paused" {
+				return out, fmt.Errorf("所属项目已暂停，无法继续任务（先恢复项目）")
+			}
+		}
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err

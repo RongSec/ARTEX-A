@@ -68,16 +68,16 @@ bad_host
 
 func TestNormalizeTargetForms(t *testing.T) {
 	ok := map[string]string{
-		"10.0.0.5":                 "10.0.0.5",
-		"10.0.0.5:80":              "10.0.0.5:80",
-		"::1":                      "::1",
-		"http://Example.COM/path":  "http://Example.COM/path", // URL 原样保留
-		"https://10.0.0.5:8443":    "https://10.0.0.5:8443",
-		"example.com":              "example.com",
-		"EXAMPLE.com":              "example.com",
-		"10.0.0.0/24":              "10.0.0.0/24",
-		"localhost":                "localhost",
-		"a-b.c-d.local":            "a-b.c-d.local",
+		"10.0.0.5":                "10.0.0.5",
+		"10.0.0.5:80":             "10.0.0.5:80",
+		"::1":                     "::1",
+		"http://Example.COM/path": "http://Example.COM/path", // URL 原样保留
+		"https://10.0.0.5:8443":   "https://10.0.0.5:8443",
+		"example.com":             "example.com",
+		"EXAMPLE.com":             "example.com",
+		"10.0.0.0/24":             "10.0.0.0/24",
+		"localhost":               "localhost",
+		"a-b.c-d.local":           "a-b.c-d.local",
 	}
 	for in, want := range ok {
 		got, valid := normalizeTarget(in)

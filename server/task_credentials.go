@@ -150,4 +150,3 @@ func credentialTargets(creds []TaskCredentialInput) []string {
 	}
 	return out
 }
-

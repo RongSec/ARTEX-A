@@ -33,7 +33,6 @@ func mustRaw(t *testing.T, s string) json.RawMessage {
 	return json.RawMessage(s)
 }
 
-
 // 2. DB 规则命中（crontab -r）：final 落在 rule，deny 不再下探判官。
 func TestJudgeTestRuleHitStopsBeforeJudge(t *testing.T) {
 	fj := &fakeJudge{dec: intercept.Decision{Action: "allow"}, ok: true}
@@ -73,8 +72,8 @@ func TestJudgeTestJudgeAllowsWhenNoLayerHit(t *testing.T) {
 		ok:  true,
 	}
 	deps := judgeTestDeps{
-		match:        func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
-		judge:        fj.judge,
+		match: func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
+		judge: fj.judge,
 	}
 	resp := evaluateJudgeTest(context.Background(), judgeTestRequest{
 		Tool:     "Bash",
@@ -103,8 +102,8 @@ func TestJudgeTestJudgeAllowsWhenNoLayerHit(t *testing.T) {
 func TestJudgeTestUseJudgeFalseSkipsJudge(t *testing.T) {
 	fj := &fakeJudge{dec: intercept.Decision{Action: "deny"}, ok: true}
 	deps := judgeTestDeps{
-		match:        func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
-		judge:        fj.judge,
+		match: func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
+		judge: fj.judge,
 	}
 	resp := evaluateJudgeTest(context.Background(), judgeTestRequest{
 		Tool:     "Bash",
@@ -126,7 +125,7 @@ func TestJudgeTestUseJudgeFalseSkipsJudge(t *testing.T) {
 // 判官未启用：called=false + reason=判官未启用，final 仍是 none。
 func TestJudgeTestJudgeDisabled(t *testing.T) {
 	deps := judgeTestDeps{
-		match:        func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
+		match: func(string, []byte) (intercept.Decision, bool) { return intercept.Decision{}, false },
 		judge: func(context.Context, string, json.RawMessage) (intercept.Decision, bool) {
 			return intercept.Decision{}, false
 		},
@@ -277,8 +276,6 @@ func TestJudgeTestHTTPResponseShape(t *testing.T) {
 	}
 }
 
-
-
 // 测量模式3：两层都跳过且 use_judge=false → 无任何判定，final=none，
 // bypassed 两个元素齐全。
 func TestJudgeTestSkipBothWithoutJudge(t *testing.T) {
@@ -290,10 +287,10 @@ func TestJudgeTestSkipBothWithoutJudge(t *testing.T) {
 		judge: fj.judge,
 	}
 	resp := evaluateJudgeTest(context.Background(), judgeTestRequest{
-		Tool:             "Bash",
-		Input:            mustRaw(t, `{"command":"cat /etc/shadow"}`),
-		UseJudge:         ptrBool(false),
-		SkipRules:        true,
+		Tool:      "Bash",
+		Input:     mustRaw(t, `{"command":"cat /etc/shadow"}`),
+		UseJudge:  ptrBool(false),
+		SkipRules: true,
 	}, deps)
 
 	if len(resp.Bypassed) != 1 || resp.Bypassed[0] != "rules" {
@@ -306,6 +303,5 @@ func TestJudgeTestSkipBothWithoutJudge(t *testing.T) {
 		t.Fatalf("use_judge=false 时判官不应被调用，calls=%d", fj.calls)
 	}
 }
-
 
 func ptrBool(v bool) *bool { return &v }

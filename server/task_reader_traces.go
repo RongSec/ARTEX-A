@@ -40,11 +40,11 @@ type ReaderTraceItem struct {
 	// 两级评分：match_* 是 SQL 命中分（进候选的依据），relevance_* 是阅读者
 	// 读完整图后的相关性分（暴露的依据）。审计要把两个都亮出来，否则看不出
 	// 「为什么进了候选却没采纳」。
-	MatchStrength     string          `json:"match_strength"`
-	MatchScore        float64         `json:"match_score"`
-	MatchHits         int             `json:"match_hits"`
-	RelevanceScore    int             `json:"relevance_score"`
-	RelevanceStrength string          `json:"relevance_strength"`
+	MatchStrength     string           `json:"match_strength"`
+	MatchScore        float64          `json:"match_score"`
+	MatchHits         int              `json:"match_hits"`
+	RelevanceScore    int              `json:"relevance_score"`
+	RelevanceStrength string           `json:"relevance_strength"`
 	Chains            []db.ReaderChain `json:"chains"`
 	// ForeignHosts 是本条采纳带进发起方任务的外部资产 host（V9-SCOPE）。
 	// 只有 decision=adopted 才有；dismissed/候选恒为空数组。

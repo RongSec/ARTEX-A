@@ -173,4 +173,3 @@ func (s *Server) projectGraphRebuild(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"rebuilt": n})
 }
-

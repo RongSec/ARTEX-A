@@ -28,9 +28,9 @@ import (
 
 // TargetParseResult 是一次解析的完整结果，前端统计与后端建任务共用。
 type TargetParseResult struct {
-	Targets []string // 有效目标（规范化、去重、保序）
+	Targets   []string // 有效目标（规范化、去重、保序）
 	Duplicate []string // 重复行（保留首条，后续进这里）
-	Invalid []string // 非法行（原样带回，供用户核对）
+	Invalid   []string // 非法行（原样带回，供用户核对）
 }
 
 // ParseTargets 解析整段文本。权威实现——前端 parseTargets 必须与它同语义。

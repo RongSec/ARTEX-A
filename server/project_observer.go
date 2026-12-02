@@ -141,8 +141,10 @@ func (s *Server) toolPushTaskHint() actool.CoreTool {
 // （agent 需要知道哪些项目不在视野内，免得对着空结果反复重试）。
 //
 // V16-VIS：闸门从 reader_enabled 换成 reader_visible。两者语义不同：
-//   reader_enabled = 「我去读别人」（出向，项目自己决定要不要用跨项目视角）
-//   reader_visible = 「别人能读我」（入向，项目自己决定自己的情报是否外溢）
+//
+//	reader_enabled = 「我去读别人」（出向，项目自己决定要不要用跨项目视角）
+//	reader_visible = 「别人能读我」（入向，项目自己决定自己的情报是否外溢）
+//
 // 跨项目聚合读的是别人的资产，守的必须是对方的入向开关。
 func (s *Server) toolReadCrossProjectAssets() actool.CoreTool {
 	return roTool("read_cross_project_assets",

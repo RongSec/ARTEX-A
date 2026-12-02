@@ -473,14 +473,14 @@ func (s *Server) reportTemplateSkillPreview(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"skill_name":         slug,
-		"display_name":       displayName,
-		"content":            content,
-		"truncated":          len([]rune(md)) > 2000,
-		"bound_skill":        t.SkillName,
-		"target_exists":      targetExists,
-		"target_owner_id":    ownerID,
-		"target_owner_name":  ownerName,
+		"skill_name":          slug,
+		"display_name":        displayName,
+		"content":             content,
+		"truncated":           len([]rune(md)) > 2000,
+		"bound_skill":         t.SkillName,
+		"target_exists":       targetExists,
+		"target_owner_id":     ownerID,
+		"target_owner_name":   ownerName,
 		"target_overwritable": targetExists && targetSentinel && (ownerID == 0 || ownerID == t.ID),
 	})
 }

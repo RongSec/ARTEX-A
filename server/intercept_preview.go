@@ -137,7 +137,7 @@ func judgeTestJudgeMessage(msg string, bypassed []string) string {
 // 判定即可覆盖"短路命中不调判官""规则命中"等分支，无需起库。
 type judgeTestDeps struct {
 	match func(tool string, input []byte) (intercept.Decision, bool)
-	judge        func(ctx context.Context, tool string, input json.RawMessage) (intercept.Decision, bool)
+	judge func(ctx context.Context, tool string, input json.RawMessage) (intercept.Decision, bool)
 }
 
 // evaluateJudgeTest 是试判的纯编排核：只做判定与分层，不写库、不记审计。

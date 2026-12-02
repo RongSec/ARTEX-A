@@ -484,4 +484,3 @@ func (s *Server) warmupPreview() {
 	}
 	log.Printf("[preview] LibreOffice 预热完成（%s，%s）", time.Since(start).Round(time.Millisecond), capability.Version)
 }
-
