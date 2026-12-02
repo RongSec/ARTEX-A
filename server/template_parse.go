@@ -54,7 +54,7 @@ func (s *Server) parseTemplateDescription(w http.ResponseWriter, r *http.Request
 		writeErr(w, 503, "LLM 未配置：请先在「系统 → LLM」配置模型")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
 	defer cancel()
 	msg, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
 		System:    []string{templateParsePrompt},

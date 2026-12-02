@@ -611,3 +611,31 @@ func (s *Server) projectAdmissionBudget(queued []queuedTask) map[int64]int {
 	}
 	return out
 }
+
+// seedGoalSpecs 把目标条目种成 goal 节点（{target} 已替换）。模板/项目/单任务
+// 预拆解共用；origin 用于区分来源（template / project / preseed）。
+func seedGoalSpecs(t *Task, goals []db.TemplateGoal, target, origin string) int {
+	if t == nil || t.Store == nil || len(goals) == 0 {
+		return 0
+	}
+	n := 0
+	for _, g := range goals {
+		text := strings.TrimSpace(strings.ReplaceAll(g.Text, "{target}", target))
+		if text == "" {
+			continue
+		}
+		payload := map[string]any{"text": text}
+		if vc := strings.TrimSpace(g.VulnClass); vc != "" {
+			payload["vulnclass"] = vc
+		}
+		id, err := t.Store.AddNode(db.KindGoal, payload, 0, "open", origin, nil)
+		if err != nil {
+			continue
+		}
+		if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
+			_ = t.Store.Link(of, db.RelSpawns, id)
+		}
+		n++
+	}
+	return n
+}

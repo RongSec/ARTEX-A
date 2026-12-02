@@ -384,6 +384,10 @@ export const api = {
     projectId?: number;
     description: string;
     goal: string;
+    /** 解析产物：目标全文（后端直接作为 task.goal，第 0 轮只登记范围）。 */
+    planner_goal?: string;
+    /** 解析产物：目标条目（逐条种成 goal 节点，origin=preseed）。 */
+    goals?: { text: string; vulnclass?: string }[];
     llmProfileIds?: number[];
     sourceTaskIds?: string[];
     companyIds?: number[];
@@ -406,6 +410,8 @@ export const api = {
       project_id: input.projectId ?? null, // null/缺省 = 后端落「未分类」项目
       description: input.description,
       goal: input.goal,
+      planner_goal: input.planner_goal ?? "",
+      goals: input.goals ?? [],
       llm_profile_ids: input.llmProfileIds ?? [],
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
@@ -1544,6 +1550,9 @@ export const api = {
       targets: string;
       credentials: TaskCredentialPayload[];
       constraints: { kind: "allow" | "deny"; text: string }[];
+      /** 解析产物：目标全文 + 目标条目（套用到未开跑任务）。 */
+      planner_goal?: string;
+      goals?: { text: string; vulnclass?: string }[];
     },
   ) =>
     post<{
@@ -1568,6 +1577,9 @@ export const api = {
     /** 项目默认测试资产文本与凭据行；批量下发时作为默认值带出。 */
     targets?: string;
     credentials?: Record<string, unknown>[];
+    /** 解析产物：目标全文 + 目标条目（下发/同步直接复用）。 */
+    planner_goal?: string;
+    goals?: { text: string; vulnclass?: string }[];
   }) =>
     post<Project>("/projects", {
       name: input.name,
@@ -1583,6 +1595,8 @@ export const api = {
       task_template_id: input.task_template_id ?? null,
       targets: input.targets ?? "",
       credentials: input.credentials ?? [],
+      planner_goal: input.planner_goal ?? "",
+      goals: input.goals ?? [],
     }),
   updateProject: (
     id: number | string,

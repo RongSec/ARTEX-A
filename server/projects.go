@@ -137,8 +137,11 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		TaskTemplateID *int64 `json:"task_template_id"`
 		// Targets/Credentials 项目默认测试资产（原始文本）与凭据行；批量下发
 		// 时作为默认值带出，项目详情页可编辑。
-		Targets     string           `json:"targets"`
-		Credentials []map[string]any `json:"credentials"`
+		Targets string `json:"targets"`
+		// PlannerGoal/Goals 解析产物（目标全文 + 目标条目）；下发/同步直接复用。
+		PlannerGoal string            `json:"planner_goal"`
+		Goals       []db.TemplateGoal `json:"goals"`
+		Credentials []map[string]any  `json:"credentials"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -185,6 +188,8 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		TaskTemplateID:   req.TaskTemplateID,
 		Targets:          req.Targets,
 		Credentials:      req.Credentials,
+		PlannerGoal:      req.PlannerGoal,
+		Goals:            req.Goals,
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -458,6 +463,22 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.Description = &sVal
+	}
+	if v, has := raw["planner_goal"]; has {
+		var sVal string
+		if err := json.Unmarshal(v, &sVal); err != nil {
+			writeErr(w, 400, "planner_goal 须为字符串")
+			return
+		}
+		patch.PlannerGoal = &sVal
+	}
+	if v, has := raw["goals"]; has {
+		var goals []db.TemplateGoal
+		if err := json.Unmarshal(v, &goals); err != nil {
+			writeErr(w, 400, "goals 须为目标数组")
+			return
+		}
+		patch.Goals = &goals
 	}
 	if v, has := raw["owner"]; has {
 		var sVal string

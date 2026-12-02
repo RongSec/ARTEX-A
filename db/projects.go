@@ -38,8 +38,12 @@ type Project struct {
 	// 批量下发时作为默认值带出；项目详情页可编辑。
 	Targets     string           `json:"targets"`
 	Credentials []map[string]any `json:"credentials"`
-	CreatedAt   time.Time        `json:"created_at"`
-	UpdatedAt   time.Time        `json:"updated_at"`
+	// PlannerGoal/Goals 是「解析描述」的产物：下发/同步的任务直接用目标全文当
+	// task.goal、逐条种 goal 节点，第 0 轮只登记范围。
+	PlannerGoal string         `json:"planner_goal"`
+	Goals       []TemplateGoal `json:"goals"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
 // ProjectStats 是项目列表/详情的聚合统计（任务数/排队数/finding 分档数）。
@@ -70,16 +74,20 @@ func normalizeProjectConcurrency(n int) int {
 	return n
 }
 
-const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, created_at, updated_at`
+const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, planner_goal, goals, created_at, updated_at`
 
 func scanProject(sc interface{ Scan(...any) error }) (*Project, error) {
 	var p Project
 	var credJSON []byte
-	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.TaskTemplateID, &p.Targets, &credJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	var goalsJSON []byte
+	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.TaskTemplateID, &p.Targets, &credJSON, &p.PlannerGoal, &goalsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if len(credJSON) > 0 {
 		_ = json.Unmarshal(credJSON, &p.Credentials)
+	}
+	if len(goalsJSON) > 0 {
+		_ = json.Unmarshal(goalsJSON, &p.Goals)
 	}
 	return &p, nil
 }
@@ -101,6 +109,8 @@ type CreateProjectInput struct {
 	TaskTemplateID   *int64 // 项目默认任务模板；nil=未预设
 	Targets          string // 项目默认测试资产文本
 	Credentials      []map[string]any
+	PlannerGoal      string         // 解析产物：目标全文（下发/同步的任务直接当 task.goal）
+	Goals            []TemplateGoal // 解析产物：目标条目（逐条种 goal 节点）
 }
 
 // CreateProject 插入一个项目（status 固定 active 起步；owner 可空）。
@@ -128,12 +138,19 @@ func (d *DB) CreateProject(in CreateProjectInput) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
+	goalsJSON, gerr := json.Marshal(in.Goals)
+	if gerr != nil {
+		return nil, gerr
+	}
+	if in.Goals == nil {
+		goalsJSON = []byte("[]")
+	}
 	return scanProject(d.QueryRow(`
-INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
+INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, planner_goal, goals)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15::jsonb)
 RETURNING `+projectCols, name, strings.TrimSpace(in.Description), strings.TrimSpace(in.Owner),
 		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, in.ReaderVisible, taskTmpl,
-		strings.TrimSpace(in.Targets), string(credJSON)))
+		strings.TrimSpace(in.Targets), string(credJSON), strings.TrimSpace(in.PlannerGoal), string(goalsJSON)))
 }
 
 // GetProject 返回单个项目；不存在时返回 ErrProjectNotFound。
@@ -263,6 +280,9 @@ type UpdateProjectPatch struct {
 	// Targets/Credentials：nil=键缺席（不改），非 nil=整段替换。
 	Targets     *string
 	Credentials *[]map[string]any
+	// PlannerGoal/Goals：项目级预拆解产物；nil=不改。
+	PlannerGoal *string
+	Goals       *[]TemplateGoal
 }
 
 // UpdateProject 应用局部更新并返回新行。status 非法值返回错误（DDL 有 CHECK，
@@ -297,7 +317,9 @@ func (d *DB) UpdateProject(id int64, patch UpdateProjectPatch) (*Project, error)
 	reader_visible = CASE WHEN $22::boolean THEN $23::boolean ELSE reader_visible END,
 	task_template_id = CASE WHEN $24::boolean THEN $25::bigint ELSE task_template_id END,
 	targets       = CASE WHEN $26::boolean THEN $27 ELSE targets END,
-	credentials   = CASE WHEN $28::boolean THEN $29::jsonb ELSE credentials END
+	credentials   = CASE WHEN $28::boolean THEN $29::jsonb ELSE credentials END,
+	planner_goal  = CASE WHEN $30::boolean THEN $31::text ELSE planner_goal END,
+	goals         = CASE WHEN $32::boolean THEN $33::jsonb ELSE goals END
 WHERE id=$1
 RETURNING `+projectCols,
 		id,
@@ -314,7 +336,9 @@ RETURNING `+projectCols,
 		patch.ReaderVisible != nil, derefBool(patch.ReaderVisible),
 		patch.TaskTemplateIDSet, taskTmplAny(patch),
 		patch.Targets != nil, derefStr(patch.Targets),
-		patch.Credentials != nil, credentialsJSON(patch.Credentials)))
+		patch.Credentials != nil, credentialsJSON(patch.Credentials),
+		patch.PlannerGoal != nil, derefStr(patch.PlannerGoal),
+		patch.Goals != nil, templateGoalsJSON(patch.Goals)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrProjectNotFound
 	}

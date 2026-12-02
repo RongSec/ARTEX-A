@@ -136,14 +136,12 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// 约束只在真的变了才整段替换：ReplaceProjectConstraints 会对旗下每个任务
-	// 各发两条 SQL，1020 个任务的项目里就算没改约束也要跑 2000 条，白等。
-	if constraintsChanged(s.m.PG(), pid, req.Constraints) {
-		if _, err := s.m.PG().ReplaceProjectConstraints(pid, req.Constraints); err != nil {
-			log.Printf("[project-sync] 项目 %d 约束保存失败: %v", pid, err)
-		}
+	// 重载项目行：后面「项目目标套用到未开跑任务」要用最新值。
+	projNow, perr := s.m.PG().GetProject(pid)
+	if perr != nil || projNow == nil {
+		writeErr(w, 500, "项目重载失败")
+		return
 	}
-
 	// 约束只在真的变了才整段替换：ReplaceProjectConstraints 会对旗下每个任务
 	// 各发两条 SQL，1020 个任务的项目里就算没改约束也要跑 2000 条，白等。
 	if constraintsChanged(s.m.PG(), pid, req.Constraints) {
@@ -176,6 +174,49 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	// 重新选了任务模板 → 把模板内容写进项目下每个未终态任务。
 	// 这是用户口径「模板改了只有重新选一遍才覆盖」的落点：不同步的话，任务永远
 	// 停在创建时复制下来的那一版。
+	if strings.TrimSpace(projNow.PlannerGoal) != "" {
+		// 项目目标套用到「未开跑」任务：goal 文本替换 + goal 节点重建（幂等）。
+		// 已开跑的不动目标（图已按旧目标建好），只更新描述/约束/可见性等元数据。
+		var expIDs []int64
+		var candidates []*Task
+		for _, task := range s.m.List() {
+			if task.ProjectID == nil || *task.ProjectID != pid {
+				continue
+			}
+			if isTerminalStatus(task.lifecycleSnapshot().Status) {
+				continue
+			}
+			candidates = append(candidates, task)
+			expIDs = append(expIDs, task.ExpID)
+		}
+		started, _ := s.m.PG().StartedExplorationIDs(expIDs)
+		reapplied := 0
+		for _, task := range candidates {
+			if started[task.ExpID] {
+				continue
+			}
+			target := strings.TrimSpace(task.Name)
+			if target == "" {
+				target = task.ID
+			}
+			goalText := strings.TrimSpace(strings.ReplaceAll(projNow.PlannerGoal, "{target}", target))
+			// 重建 goal 节点：先删 kind=goal，再种项目条目
+			if _, err := s.m.PG().DeleteExplorationNodesByKind(task.ExpID, db.KindGoal); err != nil {
+				log.Printf("[project-sync] task %s 清旧目标节点失败: %v", task.ID, err)
+			}
+			seedGoalSpecs(task, projNow.Goals, target, "project")
+			if err := s.m.ApplyTaskTemplate(task.ID, task.Description, goalText, nil, true); err != nil {
+				log.Printf("[project-sync] task %s 目标套用失败: %v", task.ID, err)
+				continue
+			}
+			reapplied++
+		}
+		if reapplied > 0 {
+			log.Printf("[project-sync] project %d 项目目标已重新套用到 %d 个未开跑任务", pid, reapplied)
+			resp["goal_reapplied"] = reapplied
+		}
+	}
+
 	if tpl != nil {
 		applied := 0
 		// 先一次性问库：这批任务里哪些已经建过 goal/intent（= 已开跑）。
@@ -227,6 +268,18 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 	if err != nil || proj == nil {
 		return nil, nil, nil
 	}
+	// 目标来源优先级：模板（显式选了）> 项目解析产物 > 资产本身。
+	var goalSrc *string
+	var goalSpecs []db.TemplateGoal
+	goalOrigin := "project"
+	if tpl != nil {
+		goalSrc = &tpl.PlannerGoal
+		goalSpecs = tpl.Goals
+		goalOrigin = "template"
+	} else if strings.TrimSpace(proj.PlannerGoal) != "" {
+		goalSrc = &proj.PlannerGoal
+		goalSpecs = proj.Goals
+	}
 	// 已存在同名任务的资产不重复建（即使它在 oldSet 之外，比如人工建过）。
 	existing := map[string]bool{}
 	for _, task := range s.m.List() {
@@ -242,15 +295,17 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 		if existing[strings.ToLower(target)] {
 			continue
 		}
-		desc := strings.ReplaceAll(descTmpl, "{target}", target)
 		goal := target
-		if tpl != nil {
-			// 模板就是「新建任务时该长什么样」，同步新增的任务也一样。
-			if tpl.Description != "" {
-				desc = strings.ReplaceAll(tpl.Description, "{target}", target)
-			}
-			if strings.TrimSpace(tpl.Goal) != "" {
+		desc := ""
+		if goalSrc != nil && strings.TrimSpace(*goalSrc) != "" {
+			// 有目标全文时描述留空（全文已带全部要求）。
+			goal = strings.TrimSpace(strings.ReplaceAll(*goalSrc, "{target}", target))
+		} else {
+			if tpl != nil && strings.TrimSpace(tpl.Goal) != "" {
 				goal = strings.ReplaceAll(tpl.Goal, "{target}", target)
+			}
+			if descTmpl != "" && descTmpl != "目标：{target}" {
+				desc = strings.ReplaceAll(descTmpl, "{target}", target)
 			}
 		}
 		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
@@ -272,6 +327,7 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 				log.Printf("[project-sync] task %s 模板约束写入失败: %v", t.ID, err)
 			}
 		}
+		seedGoalSpecs(t, goalSpecs, target, goalOrigin)
 		if err := s.m.EnqueueTask(t.ID, "bootstrap"); err != nil {
 			log.Printf("[project-sync] task %s 入队失败: %v", t.ID, err)
 		}

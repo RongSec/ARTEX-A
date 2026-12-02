@@ -1667,6 +1667,10 @@ type createTaskReq struct {
 	// Targets 建任务表单里「资产」那一列，一行一条，原样透传。
 	// 有它就按字面登记测试资产（URL 不会被解析成 IP），不再从描述/目标里猜。
 	Targets []string `json:"targets,omitempty"`
+	// PlannerGoal/Goals：表单「解析目标」的产物。goal 直接用全文，goals 逐条种成
+	// goal 节点（origin=preseed），第 0 轮只登记范围，不再重拆目标。
+	PlannerGoal string            `json:"planner_goal,omitempty"`
+	Goals       []db.TemplateGoal `json:"goals,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1740,6 +1744,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// 解析产物优先：表单里点了「解析目标」，goal 用目标全文（可编辑过）。
+	// {target} 占位替换：单资产→该资产；多资产→顿号连接。不替换的话规划者
+	// 和范围登记器看到的是字面量 "{target}"，范围就登记不出来。
+	if strings.TrimSpace(req.PlannerGoal) != "" {
+		goalText := strings.TrimSpace(req.PlannerGoal)
+		if len(req.Targets) == 1 {
+			goalText = strings.ReplaceAll(goalText, "{target}", strings.TrimSpace(req.Targets[0]))
+		} else if len(req.Targets) > 1 {
+			goalText = strings.ReplaceAll(goalText, "{target}", strings.Join(req.Targets, "、"))
+		}
+		req.Goal = goalText
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID, ProjectID: projectID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
@@ -1781,6 +1797,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	// 凭据同时按种子文本与凭据自带的 Target 落库：单任务没有独立的资产字段，
 	// 目标通常写在描述里，只用 goal 匹配会让「目标+口令」这类凭据全部丢失。
+	// 种入解析出的目标条目：必须在 launch 之前（第 0 轮看到已有 goal 节点就只登记范围）。
+	if len(req.Goals) > 0 {
+		seedGoalSpecs(t, req.Goals, req.Goal, "preseed")
+	}
 	s.launchTaskWithCredentials(t, req.Description+" "+req.Goal,
 		req.SeedFirstIntent != nil && *req.SeedFirstIntent, creds, req.Targets)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))

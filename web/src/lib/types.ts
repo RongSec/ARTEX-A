@@ -1755,6 +1755,10 @@ export interface Project {
   task_template_id: number | null;
   /** 项目默认测试资产（一行一个的原始文本）；批量下发时作为默认值带出。 */
   targets: string;
+  /** 解析产物：目标全文（下发/同步的任务直接作为 task.goal，{target} 占位）。 */
+  planner_goal?: string;
+  /** 解析产物：目标条目（逐条种成 goal 节点）。 */
+  goals?: { text: string; vulnclass?: string }[];
   /** 项目默认凭据行（{target,type,username,password}）；批量下发时带出。 */
   credentials: Record<string, unknown>[];
   created_at: string;

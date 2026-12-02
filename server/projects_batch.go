@@ -154,10 +154,23 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		if prefix := strings.TrimSpace(req.Common.NamePrefix); prefix != "" {
 			name = prefix + target
 		}
-		// 模板已预拆解 → task.goal 直接用模板的目标全文（{target} 替换成当前资产）。
+		// 目标来源优先级：模板（显式选了）> 项目解析产物 > 资产本身。
 		goal := target
-		if tpl != nil && strings.TrimSpace(tpl.PlannerGoal) != "" {
-			goal = strings.TrimSpace(strings.ReplaceAll(tpl.PlannerGoal, "{target}", target))
+		var goalSpecs []db.TemplateGoal
+		goalOrigin := "template"
+		if tpl != nil {
+			if strings.TrimSpace(tpl.PlannerGoal) != "" {
+				goal = strings.TrimSpace(strings.ReplaceAll(tpl.PlannerGoal, "{target}", target))
+			}
+			goalSpecs = tpl.Goals
+		} else if strings.TrimSpace(proj.PlannerGoal) != "" {
+			goal = strings.TrimSpace(strings.ReplaceAll(proj.PlannerGoal, "{target}", target))
+			goalSpecs = proj.Goals
+			goalOrigin = "project"
+		}
+		if len(goalSpecs) > 0 || (goal != target && strings.TrimSpace(desc) == "") {
+			// 有目标全文时描述留空，避免「目标：xxx」与全文重复。
+			desc = ""
 		}
 		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name:                 name,
@@ -177,7 +190,7 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		// 批量下发的 target 是结构化的一行一条：原样登记成测试资产（URL 不被
 		// 解析成 IP）；本批凭据按 target 匹配后写进该资产的 auth。不调 launchTask。
 		s.seedTargetAsset(t, target, authItemsFor(creds, target))
-		s.seedTemplateGoals(t, tpl, target)
+		seedGoalSpecs(t, goalSpecs, target, goalOrigin)
 		// 项目级约束 + 本批约束：项目约束是「项目默认边界」，每个任务继承一份；
 		// 之后任务里单独增删不回写项目。两批都按 kind+text 去重。
 		if _, err := s.m.PG().CopyProjectConstraintsToTask(pid, t.ExpID); err != nil {
@@ -220,30 +233,4 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		out["failed"] = failed
 	}
 	writeJSON(w, http.StatusCreated, out)
-}
-
-// seedTemplateGoals 把模板预拆解的目标种成 goal 节点（{target} 已替换）。
-// origin='template' 便于事后区分「模板给的」与「模型拆的」。
-func (s *Server) seedTemplateGoals(t *Task, tpl *db.TaskTemplate, target string) {
-	if tpl == nil || len(tpl.Goals) == 0 || t.Store == nil {
-		return
-	}
-	for _, g := range tpl.Goals {
-		text := strings.TrimSpace(strings.ReplaceAll(g.Text, "{target}", target))
-		if text == "" {
-			continue
-		}
-		payload := map[string]any{"text": text}
-		if vc := strings.TrimSpace(g.VulnClass); vc != "" {
-			payload["vulnclass"] = vc
-		}
-		id, err := t.Store.AddNode(db.KindGoal, payload, 0, "open", "template", nil)
-		if err != nil {
-			log.Printf("[batch] task %s 种模板目标失败: %v", t.ID, err)
-			continue
-		}
-		if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
-			_ = t.Store.Link(of, db.RelSpawns, id)
-		}
-	}
 }

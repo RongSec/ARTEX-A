@@ -33,6 +33,7 @@ import {
   PinOffIcon,
   PlayIcon,
   PlusIcon,
+  Settings2Icon,
   SaveIcon,
   SearchIcon,
   SlidersHorizontalIcon,
@@ -3024,6 +3025,9 @@ export function CreateTaskSheet({
   const [projects, setProjects] = React.useState<Project[]>([]);
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
+  // 解析产物：目标条目（建任务时逐条种成 goal 节点，第 0 轮只登记范围）。
+  const [goalRows, setGoalRows] = React.useState<{ text: string; vulnclass?: string }[]>([]);
+  const [parsingGoals, setParsingGoals] = React.useState(false);
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -3138,6 +3142,30 @@ export function CreateTaskSheet({
     }
   }
 
+  // 解析描述 → 目标全文 + 目标条目。一次调用，任务创建后第 0 轮只登记范围。
+  async function parseGoals() {
+    if (description.trim() === "") {
+      toast.error("请先填写描述再解析");
+      return;
+    }
+    setParsingGoals(true);
+    try {
+      const r = await api.parseTaskTemplate(description);
+      setGoal(r.planner_goal);
+      setGoalRows(r.goals.map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
+      toast.success(`解析完成：目标全文 1 段，目标条目 ${r.goals.length} 条（可手工改）`);
+    } catch (error) {
+      toast.error(`解析失败：${(error as Error).message}`);
+    } finally {
+      setParsingGoals(false);
+    }
+  }
+
+  const updateGoalRow = (index: number, patch: { text?: string; vulnclass?: string }) =>
+    setGoalRows((rows) => rows.map((g, i) => (i === index ? { ...g, ...patch } : g)));
+  const addGoalRow = () => setGoalRows((rows) => [...rows, { text: "", vulnclass: "" }]);
+  const removeGoalRow = (index: number) => setGoalRows((rows) => rows.filter((_, i) => i !== index));
+
   async function createTask() {
     // 文本框改过但没点「解析」时以文本为准（粘贴完直接建的常见路径）。
     const effectiveRows = rawDirty && targetRaw.trim() ? rowsWithRaw(targetRaw, targetRows) : targetRows;
@@ -3161,6 +3189,10 @@ export function CreateTaskSheet({
         projectId: projectID,
         description: description.trim(),
         goal: goalText,
+        planner_goal: goal,
+        goals: goalRows
+          .map((g) => ({ text: g.text.trim(), vulnclass: (g.vulnclass ?? "").trim() }))
+          .filter((g) => g.text !== ""),
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
@@ -3290,7 +3322,19 @@ export function CreateTaskSheet({
               <FieldDescription>可选，单个分类；用于任务列表筛选和归档，不影响 Agent 执行。</FieldDescription>
             </Field>
             <div className="grid gap-2">
-              <Label htmlFor="description">目的</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="description">描述</Label>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={parsingGoals || description.trim() === ""}
+                  onClick={() => void parseGoals()}
+                >
+                  {parsingGoals ? <Spinner data-icon="inline-start" /> : <Settings2Icon data-icon="inline-start" />}
+                  {parsingGoals ? "解析中…" : "解析目标"}
+                </Button>
+              </div>
               <Textarea
                 id="description"
                 className="min-h-32"
@@ -3368,14 +3412,48 @@ export function CreateTaskSheet({
               </FieldDescription>
             </Field>
             <div className="grid gap-2">
-              <Label htmlFor="goal">目标说明（可选）</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="goal">目标全文（解析产物，可编辑）</Label>
+                <Button type="button" size="sm" variant="outline" onClick={addGoalRow}>
+                  <PlusIcon data-icon="inline-start" /> 添加目标
+                </Button>
+              </div>
               <Textarea
                 id="goal"
                 className="min-h-24"
-                placeholder="要达成什么，例如：拿下后台管理权限、获取服务器权限。留空则按资产列表自动生成。"
+                placeholder="点「解析目标」自动生成；建任务后规划者每轮读它，不再重拆。"
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
               />
+              {goalRows.length > 0 && (
+                <div className="grid gap-2">
+                  {goalRows.map((g, index) => (
+                    <div key={index} className="flex items-start gap-2">
+                      <Input
+                        className="min-w-0 flex-1"
+                        value={g.text}
+                        placeholder="一条最终可核验的结果，支持 {target}"
+                        onChange={(event) => updateGoalRow(index, { text: event.target.value })}
+                      />
+                      <Input
+                        className="w-28 shrink-0"
+                        value={g.vulnclass ?? ""}
+                        placeholder="漏洞类（可选）"
+                        onChange={(event) => updateGoalRow(index, { vulnclass: event.target.value })}
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`删除目标 ${index + 1}`}
+                        onClick={() => removeGoalRow(index)}
+                      >
+                        <Trash2Icon className="text-destructive" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
             <Field>
               <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>

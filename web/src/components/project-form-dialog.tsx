@@ -5,9 +5,11 @@
 // 直接把新建项目那张表单搬过来，用 project 参数切换模式。
 
 import * as React from "react";
+import { PlusIcon, Settings2Icon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import {
   Dialog,
   DialogContent,
@@ -66,6 +68,10 @@ export function ProjectFormDialog({
   const [taskTemplateID, setTaskTemplateID] = React.useState<number | null>(null);
   const [templates, setTemplates] = React.useState<{ id: number; name: string; is_default: boolean }[]>([]);
   const [saving, setSaving] = React.useState(false);
+  // 解析产物：目标全文 + 目标条目（保存到项目，下发/同步直接复用）。
+  const [plannerGoal, setPlannerGoal] = React.useState("");
+  const [goalRows, setGoalRows] = React.useState<{ text: string; vulnclass?: string }[]>([]);
+  const [parsingGoals, setParsingGoals] = React.useState(false);
   // 模态弹窗会给 body 设 pointer-events:none，模板下拉默认 portal 到 body 就点不中
   // （表现为「选不中任务模板」）。把下拉 portal 到弹窗内容里，点击才落得到选项上。
   const dialogContentRef = React.useRef<HTMLDivElement>(null);
@@ -109,6 +115,8 @@ export function ProjectFormDialog({
     setAutoReportTasks(project.auto_report_tasks);
     setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
     setTaskTemplateID(project.task_template_id ?? null);
+    setPlannerGoal(project.planner_goal ?? "");
+    setGoalRows((project.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
     setTargetRaw(project.targets ?? "");
     setTargetRows(rowsFromTargetsAndCreds(project.targets ?? "", project.credentials ?? []));
     setTargetInvalid([]);
@@ -122,6 +130,29 @@ export function ProjectFormDialog({
       .catch(() => setConstraintItems([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, project?.id]);
+
+  async function parseGoals() {
+    if (purpose.trim() === "") {
+      toast.error("请先填写描述再解析");
+      return;
+    }
+    setParsingGoals(true);
+    try {
+      const r = await api.parseTaskTemplate(purpose);
+      setPlannerGoal(r.planner_goal);
+      setGoalRows(r.goals.map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
+      toast.success(`解析完成：目标全文 1 段，目标条目 ${r.goals.length} 条（可手工改）`);
+    } catch (error) {
+      toast.error(`解析失败：${(error as Error).message}`);
+    } finally {
+      setParsingGoals(false);
+    }
+  }
+
+  const updateGoalRow = (index: number, patch: { text?: string; vulnclass?: string }) =>
+    setGoalRows((rows) => rows.map((g, i) => (i === index ? { ...g, ...patch } : g)));
+  const addGoalRow = () => setGoalRows((rows) => [...rows, { text: "", vulnclass: "" }]);
+  const removeGoalRow = (index: number) => setGoalRows((rows) => rows.filter((_, i) => i !== index));
 
   async function submit() {
     if (!name.trim()) {
@@ -151,6 +182,10 @@ export function ProjectFormDialog({
           targets: targetRaw,
           credentials: rowsToCredentials(targetRows),
           constraints: constraintItems,
+          planner_goal: plannerGoal.trim(),
+          goals: goalRows
+            .map((g) => ({ text: g.text.trim(), vulnclass: (g.vulnclass ?? "").trim() }))
+            .filter((g) => g.text !== ""),
         });
         const bits = ["已同步"];
         if (r.created?.length) bits.push(`新增任务 ${r.created.length}`);
@@ -164,6 +199,10 @@ export function ProjectFormDialog({
       }
       const p = await api.createProject({
         name: name.trim(),
+        planner_goal: plannerGoal.trim(),
+        goals: goalRows
+          .map((g) => ({ text: g.text.trim(), vulnclass: (g.vulnclass ?? "").trim() }))
+          .filter((g) => g.text !== ""),
         description: purpose.trim(),
         owner: owner.trim(),
         concurrency: conc,
@@ -237,14 +276,74 @@ export function ProjectFormDialog({
             <Input id="p-name" placeholder="如：2026 春招渗透测试" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="p-purpose">目的</Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="p-purpose">描述</Label>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={parsingGoals || purpose.trim() === ""}
+                onClick={() => void parseGoals()}
+              >
+                {parsingGoals ? <Spinner data-icon="inline-start" /> : <Settings2Icon data-icon="inline-start" />}
+                {parsingGoals ? "解析中…" : "解析目标"}
+              </Button>
+            </div>
             <Textarea
               id="p-purpose"
               rows={3}
-              placeholder="这次测试要达成什么、背景与范围说明；会作为每个子任务的目的前缀。"
+              placeholder="这次测试要达成什么、背景与范围说明。支持 {target} 占位符；点「解析目标」生成目标全文与目标条目。"
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
             />
+          </div>
+
+          <div className="grid gap-2 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="p-planner-goal">目标全文（解析产物，可编辑）</Label>
+              <Button type="button" size="sm" variant="outline" onClick={addGoalRow}>
+                <PlusIcon data-icon="inline-start" /> 添加目标
+              </Button>
+            </div>
+            <Textarea
+              id="p-planner-goal"
+              className="min-h-24"
+              placeholder="点「解析目标」自动生成；下发/同步的任务直接用它当目标，第 0 轮只登记范围。"
+              value={plannerGoal}
+              onChange={(e) => setPlannerGoal(e.target.value)}
+            />
+            {goalRows.length > 0 && (
+              <div className="grid gap-2">
+                {goalRows.map((g, index) => (
+                  <div key={index} className="flex items-start gap-2">
+                    <Input
+                      className="min-w-0 flex-1"
+                      value={g.text}
+                      placeholder="一条最终可核验的结果，支持 {target}"
+                      onChange={(event) => updateGoalRow(index, { text: event.target.value })}
+                    />
+                    <Input
+                      className="w-28 shrink-0"
+                      value={g.vulnclass ?? ""}
+                      placeholder="漏洞类（可选）"
+                      onChange={(event) => updateGoalRow(index, { vulnclass: event.target.value })}
+                    />
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label={`删除目标 ${index + 1}`}
+                      onClick={() => removeGoalRow(index)}
+                    >
+                      <Trash2Icon className="text-destructive" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-muted-foreground text-xs">
+              {"下发与同步新增的任务：goal=目标全文（{target} 替换）、逐条种 goal 节点；描述不再重复下发。"}
+            </p>
           </div>
 
           {/* 资产 + 凭据：粘贴 → 解析 → 一行一个资产，每行带账号密码。 */}

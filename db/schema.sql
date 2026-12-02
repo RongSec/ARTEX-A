@@ -1468,6 +1468,9 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS task_template_id BIGINT;
 -- 带出，项目详情页可编辑。不建子表：资产是人工录入的少量文本，存文本最直观。
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS targets TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS credentials JSONB NOT NULL DEFAULT '[]';
+-- 项目级预拆解快照：项目里解析一次，下发/同步的任务直接复用。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS planner_goal TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS goals JSONB NOT NULL DEFAULT '[]';
 -- V12-PAUSE：项目级暂停。status 增加 paused；项目暂停时把正在跑的任务一并
 -- 暂停，并给这些任务打标记（paused_by_project），恢复时只恢复本操作暂停的，
 -- 不动用户此前手动暂停的任务。排队中的批量任务保持 queued，由 dispatcher
