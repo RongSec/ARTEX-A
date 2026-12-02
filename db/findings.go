@@ -20,18 +20,18 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 
-	ID              int64
-	TaskID          *int64
-	NodeID          *int64
-	VulnClass       string
-	Name            string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
-	Severity        string
-	Summary         string
-	Evidence        string
-	Worker          string
-	AssetIDs        []int64
-	Status          string
-	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	ID        int64
+	TaskID    *int64
+	NodeID    *int64
+	VulnClass string
+	Name      string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
+	Severity  string
+	Summary   string
+	Evidence  string
+	Worker    string
+	AssetIDs  []int64
+	Status    string
+	Report    string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	// Reproduction 是 T14 结构化复现过程(report.Reproduction 的 JSONB)。
 	// 仅 GetFinding / 导出链读取(列表接口不带,防 payload 膨胀);'{}'(列默认)=
 	// 未填。steps[].exchange_id 由 T14(2/2) 的落库后异步 enricher 回填,

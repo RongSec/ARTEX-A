@@ -18,12 +18,12 @@ func TestHasReproSteps(t *testing.T) {
 		{``, false},
 		{`{}`, false},
 		{`null`, false},
-		{`{"entry_point":"POST /a"}`, false},              // 无 steps 键
-		{`{"steps":[]}`, false},                           // 空 steps
-		{`{"steps":[{}]}`, true},                          // 最短合法形态
-		{`{"steps":[{"request":"GET /a","exchange_id":""}]}`, true}, // 未关联也算有步骤
+		{`{"entry_point":"POST /a"}`, false}, // 无 steps 键
+		{`{"steps":[]}`, false},              // 空 steps
+		{`{"steps":[{}]}`, true},             // 最短合法形态
+		{`{"steps":[{"request":"GET /a","exchange_id":""}]}`, true},       // 未关联也算有步骤
 		{`{"steps":[{"request":"GET /a","exchange_id":"1-0001"}]}`, true}, // 已关联仍需（view-time gate 在上层判 done）
-		{`not json`, false},                               // 脏输入宁可不跑
+		{`not json`, false}, // 脏输入宁可不跑
 	}
 	for _, c := range cases {
 		if got := HasReproSteps(json.RawMessage(c.raw)); got != c.want {

@@ -123,3 +123,13 @@ func (d *DB) AppendInterceptAuditField(id int, patch json.RawMessage) error {
 	_, err := d.Exec(`UPDATE intercept_pending SET audit=audit || $2::jsonb WHERE id=$1`, id, []byte(patch))
 	return err
 }
+
+// UpdateInterceptReasonField 更新 pending 行的 reason（审批列表直接可见）。
+// V13-CLARIFY：澄清转人工时把「已问规划者」摘要写进去，不用点开详情。
+func (d *DB) UpdateInterceptReasonField(id int, reason string) error {
+	if id <= 0 || reason == "" {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE intercept_pending SET reason=$2 WHERE id=$1 AND status='pending'`, id, reason)
+	return err
+}

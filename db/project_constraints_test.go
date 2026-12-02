@@ -44,7 +44,9 @@ func TestProjectConstraintsCopyToTaskAndCascade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.DeleteTaskCascadeOptions(tk.ID, TaskDeleteOptions{DeleteIntel: true, DeleteProjectGraph: true}) })
+	t.Cleanup(func() {
+		_, _ = d.DeleteTaskCascadeOptions(tk.ID, TaskDeleteOptions{DeleteIntel: true, DeleteProjectGraph: true})
+	})
 
 	n, err := d.CopyProjectConstraintsToTask(pid, tk.ExplorationID)
 	if err != nil {

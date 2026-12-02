@@ -406,4 +406,3 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	}
 	return out, total, rows.Err()
 }
-

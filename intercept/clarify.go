@@ -134,7 +134,20 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 
 	res := clarifier(cctx, pendingID, taskID, agentName, toolName, input, dec.Message)
 	if !res.Answered {
-		return // 答不上来：留在人工队列，不打扰
+		// 规划者答不上来/澄清失败：也要留痕——否则人工审批卡看不到「问过但没
+		// 答上来」，会以为澄清根本没跑（2026-12-02 用户反馈「待审批没看到四问」）。
+		if patch, err := json.Marshal(map[string]any{
+			"clarification": map[string]any{"answered": false, "verdict": "ask_human"},
+		}); err == nil {
+			_ = i.db.AppendInterceptAuditField(int(pendingID), patch)
+		}
+		if taskEmit != nil {
+			taskEmit(db.Activity{Kind: "intercept_request",
+				Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已问规划者：无法回答，转人工审批",
+				Detail:  "澄清调用失败或上下文不足，规划者未能给出四问回答。"})
+		}
+		_ = i.db.UpdateInterceptReasonField(int(pendingID), "已问规划者：无法回答（澄清失败/上下文不足），转人工审批")
+		return // 留在人工队列
 	}
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
 	if patch, err := json.Marshal(map[string]any{
@@ -156,6 +169,10 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 			Detail: whatWhyText(res)})
 	}
 	if res.Verdict != "allow" || !res.InScope {
+		// 转人工：把澄清结论写进 reason——审批列表不用点开详情就能看到
+		// 「已问过规划者」，四问全文仍在详情卡。
+		_ = i.db.UpdateInterceptReasonField(int(pendingID),
+			"规划者澄清：说明不清或超出范围（in_scope="+boolCN(res.InScope)+"），转人工审批；四问详见详情")
 		return // 转人工：pending 保持 pending，等待人的决策
 	}
 	// 自动放行：走与 Decide 相同的落库 + 唤醒 worker。

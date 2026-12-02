@@ -549,7 +549,8 @@ ORDER BY rev LIMIT 500`, projectID, afterRev)
 	return list, watermark, nil
 }
 
-func scanTaskIntelRows(rows *sql.Rows) ([]TaskIntel, error) {	var out []TaskIntel
+func scanTaskIntelRows(rows *sql.Rows) ([]TaskIntel, error) {
+	var out []TaskIntel
 	for rows.Next() {
 		var r TaskIntel
 		var detail []byte

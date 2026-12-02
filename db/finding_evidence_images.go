@@ -11,13 +11,13 @@ import (
 
 // FindingEvidenceImage 是 finding_evidence_images 一行。
 type FindingEvidenceImage struct {
-	ID        int64     `json:"id"`
-	FindingID int64     `json:"finding_id"`
-	StepIndex int       `json:"step_index"` // 复现步骤下标(从1计)；0=漏洞级
-	Filename  string    `json:"filename"`   // 相对 dataDir 存储路径
-	URL       string    `json:"url"`        // 绝对访问路径（server 层填 /api/findings/{fid}/evidence/{id}）
-	Caption   string    `json:"caption"`
-	SortOrder int       `json:"sort_order"`
+	ID        int64  `json:"id"`
+	FindingID int64  `json:"finding_id"`
+	StepIndex int    `json:"step_index"` // 复现步骤下标(从1计)；0=漏洞级
+	Filename  string `json:"filename"`   // 相对 dataDir 存储路径
+	URL       string `json:"url"`        // 绝对访问路径（server 层填 /api/findings/{fid}/evidence/{id}）
+	Caption   string `json:"caption"`
+	SortOrder int    `json:"sort_order"`
 	// Source 证据来源（T22）：'auto'=报文自动截图（enricher 续渲/一键补渲，
 	// 幂等覆盖）/ 'paste' / 'upload'=用户手工（自动通道永不动）。存量行=upload。
 	Source    string    `json:"source"`

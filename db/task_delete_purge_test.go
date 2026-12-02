@@ -37,8 +37,12 @@ func TestTaskDeletePurgesDerivedRowsAndDetachesAssetIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.DeleteTaskCascadeOptions(a.ID, TaskDeleteOptions{DeleteAssets: true, DeleteFindings: true}) })
-	t.Cleanup(func() { _, _ = d.DeleteTaskCascadeOptions(b.ID, TaskDeleteOptions{DeleteAssets: true, DeleteFindings: true}) })
+	t.Cleanup(func() {
+		_, _ = d.DeleteTaskCascadeOptions(a.ID, TaskDeleteOptions{DeleteAssets: true, DeleteFindings: true})
+	})
+	t.Cleanup(func() {
+		_, _ = d.DeleteTaskCascadeOptions(b.ID, TaskDeleteOptions{DeleteAssets: true, DeleteFindings: true})
+	})
 
 	// 资产同时挂两个任务：删 B 后数组里不能还留着 B 的 id。
 	var aid int64

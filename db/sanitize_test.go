@@ -9,8 +9,8 @@ import (
 // 不误伤、多形态引号全覆盖。无库可跑。
 func TestSanitizeActivityText(t *testing.T) {
 	cases := []struct {
-		name, in, want      string
-		mustNotContain      []string // 输出里绝不允许出现的明文残留
+		name, in, want string
+		mustNotContain []string // 输出里绝不允许出现的明文残留
 	}{
 		{
 			name:           "PGPASSWORD 无引号",
@@ -56,8 +56,8 @@ func TestSanitizeActivityText(t *testing.T) {
 			mustNotContain: []string{"ABCDEFGHIJKLMNOPQRSTUVWX"},
 		},
 		{
-			name: "多凭据混排一行",
-			in: `PGPASSWORD=pw1 psql postgres://u:pw2@h/db && curl -H "Authorization: Bearer tok3abcdefghijk1234567890"`,
+			name:           "多凭据混排一行",
+			in:             `PGPASSWORD=pw1 psql postgres://u:pw2@h/db && curl -H "Authorization: Bearer tok3abcdefghijk1234567890"`,
 			mustNotContain: []string{"pw1", "pw2", "tok3abcdefghijk"},
 		},
 		// —— 不误伤组 ——

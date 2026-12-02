@@ -1639,10 +1639,11 @@ export interface InterceptAudit {
   decision_reason?: string;
   /** V13-CLARIFY：审批前「问规划者」的澄清问答（自动澄清分支写入）。 */
   clarification?: {
-    what: string;
-    why: string;
-    changing: string;
-    in_scope: boolean;
+    answered?: boolean; // false = 问了但规划者没答上来（澄清失败/上下文不足）
+    what?: string;
+    why?: string;
+    changing?: string;
+    in_scope?: boolean;
     evidence?: string;
     verdict: "allow" | "ask_human";
   };

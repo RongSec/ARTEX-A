@@ -378,6 +378,11 @@ export function ApprovalDetail({
           {audit?.clarification ? (
             <div className="rounded-lg border bg-muted/30 p-3 text-xs">
               <p className="font-medium">规划者澄清（自动澄清分支：能判明则自动放行，判不明转人工）</p>
+              {audit.clarification.answered === false ? (
+                <p className="text-muted-foreground mt-2">
+                  已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
+                </p>
+              ) : (
               <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
                 <dt className="text-muted-foreground">在干什么</dt>
                 <dd className="break-words">{audit.clarification.what || "—"}</dd>
@@ -400,6 +405,7 @@ export function ApprovalDetail({
                     : "规划者说明不清或超范围 → 转人工审批"}
                 </dd>
               </dl>
+              )}
             </div>
           ) : null}
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
