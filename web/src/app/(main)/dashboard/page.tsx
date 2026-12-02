@@ -166,6 +166,8 @@ export default function DashboardPage() {
   // LLM 性能指标（失败率/延迟分位/吞吐/按模型）：独立于 token 卡片的取数，
   // 窗口切换只重拉这一块，不动其它卡片。
   const [perfWindow, setPerfWindow] = React.useState<LLMMetricsWindow>("1h");
+  // 性能卡片的模型切换：与 Token 消耗卡同一组 profile（null="全部"）。
+  const [perfProfile, setPerfProfile] = React.useState<string | null>(null);
   const [perf, setPerf] = React.useState<LLMMetrics | null>(null);
 
   // The task list is the most expensive dashboard source. Poll it independently
@@ -305,7 +307,7 @@ export default function DashboardPage() {
   React.useEffect(() => {
     let alive = true;
     api
-      .llmMetrics(perfWindow)
+      .llmMetrics(perfWindow, perfProfile ?? undefined)
       .then((r) => {
         if (alive) setPerf(r.metrics);
       })
@@ -313,7 +315,7 @@ export default function DashboardPage() {
     return () => {
       alive = false;
     };
-  }, [perfWindow]);
+  }, [perfWindow, perfProfile]);
 
   // 折线图数据：延迟换成秒、速率保留一位小数。recharts 只吃字符串 dataKey
   // （函数式 dataKey 类型不安全），所以先在数据里算好。
@@ -804,6 +806,36 @@ export default function DashboardPage() {
               最近 {perfWindow}
               {perf ? ` · ${perf.summary.requests} 次调用` : ""}
             </span>
+          </div>
+          {/* 模型切换：与 Token 消耗卡同口径（全部/按 profile） */}
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setPerfProfile(null)}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                perfProfile === null
+                  ? "bg-foreground text-background"
+                  : "bg-muted/30 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              全部
+            </button>
+            {llmProfiles.map((p) => (
+              <button
+                type="button"
+                key={p.id}
+                onClick={() => setPerfProfile(p.name)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                  perfProfile === p.name
+                    ? "bg-foreground text-background"
+                    : "bg-muted/30 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {p.name}
+              </button>
+            ))}
           </div>
           {/* 时间窗口：折线图的横轴范围由它决定，服务端按窗口切 12 个桶 */}
           <div className="flex items-center gap-1.5">

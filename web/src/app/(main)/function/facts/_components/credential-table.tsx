@@ -5,7 +5,10 @@
 
 import * as React from "react";
 
-import { EyeIcon, EyeOffIcon, KeyRoundIcon } from "lucide-react";
+import { CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, Loader2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { api } from "@/lib/api";
 
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { TaskIntelCredential } from "@/lib/types";
@@ -32,29 +35,71 @@ function credType(t: string) {
   return CRED_TYPES[t.toLowerCase()] ?? { label: "其他", dot: "bg-slate-400" };
 }
 
-function MaskedSecret({ row }: { row: TaskIntelCredential }) {
+function MaskedSecret({ row, taskId }: { row: TaskIntelCredential; taskId: number | string }) {
   const [shown, setShown] = React.useState(false);
+  const [secret, setSecret] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [miss, setMiss] = React.useState(false);
   const hasSecret = Boolean(row.secret_masked);
 
   let display = "—";
-  if (hasSecret) display = shown ? row.secret_masked : "••••••••";
+  if (hasSecret) display = shown ? (secret ?? row.secret_masked) : "••••••••";
+
+  async function reveal() {
+    if (shown) {
+      setShown(false);
+      return;
+    }
+    if (secret === null && !loading && !miss && taskId) {
+      setLoading(true);
+      try {
+        const r = await api.intelCredentialSecret(taskId, row.username || "", row.service || "", row.credential_type || "");
+        if (r.secret) setSecret(r.secret);
+        else setMiss(true); // 资产库中没有明文：退回掩码显示
+      } catch {
+        setMiss(true);
+      } finally {
+        setLoading(false);
+      }
+    }
+    setShown(true);
+  }
 
   return (
     <div className="space-y-0.5">
       <div className="flex items-center gap-1.5">
-        <span className={cn("font-mono text-xs", !hasSecret && "text-muted-foreground")}>{display}</span>
+        <span className={cn("break-all font-mono text-xs", !hasSecret && "text-muted-foreground")}>{display}</span>
         {hasSecret && (
           <button
             type="button"
-            onClick={() => setShown((v) => !v)}
+            onClick={() => void reveal()}
             className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-[11px]"
-            aria-label={shown ? "隐藏口令" : "显示口令"}
+            aria-label={shown ? "隐藏口令" : "显示完整口令"}
+            title={shown ? "隐藏" : miss ? "资产库中未找到明文" : "从测试资产凭据池匹配明文"}
           >
-            {shown ? <EyeOffIcon className="size-3" /> : <EyeIcon className="size-3" />}
-            {shown ? "隐藏" : "显示"}
+            {loading ? <Loader2Icon className="size-3 animate-spin" /> : shown ? <EyeOffIcon className="size-3" /> : <EyeIcon className="size-3" />}
+            {shown ? "隐藏" : "显示完整"}
+          </button>
+        )}
+        {shown && secret && (
+          <button
+            type="button"
+            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-[11px]"
+            onClick={() => void navigator.clipboard.writeText(secret).then(() => toast.success("已复制明文"))}
+            aria-label="复制明文"
+          >
+            <CopyIcon className="size-3" /> 复制
           </button>
         )}
       </div>
+      {shown && !secret && !loading && !miss && (
+        <p className="text-muted-foreground text-[11px]">（数据里只有掩码，明文不在凭据库）</p>
+      )}
+      {shown && miss && (
+        <p className="text-muted-foreground text-[11px]" title="测试资产凭据池里没有与该账号匹配的明文">
+          资产库中未找到明文
+        </p>
+      )}
       {row.value && (
         <p className="text-muted-foreground max-w-[220px] truncate text-[11px]" title={row.value}>
           {row.value}
@@ -66,8 +111,10 @@ function MaskedSecret({ row }: { row: TaskIntelCredential }) {
 
 export function CredentialTable({
   rows,
+  taskId,
 }: {
   rows: TaskIntelCredential[];
+  taskId: number | string;
 }) {
   return (
     <section className="space-y-2">
@@ -80,7 +127,7 @@ export function CredentialTable({
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="w-24">类型</TableHead>
-              <TableHead className="w-32">用户名</TableHead>
+              <TableHead className="w-44">用户名</TableHead>
               <TableHead className="w-36">服务</TableHead>
               <TableHead className="w-56">口令</TableHead>
               <TableHead>使用位置</TableHead>
@@ -107,7 +154,7 @@ export function CredentialTable({
                       </span>
                     </TableCell>
                     <TableCell>
-                      <span className="block max-w-[120px] truncate font-mono text-xs" title={r.username || "—"}>
+                      <span className="block max-w-[190px] break-all font-mono text-xs" title={r.username || "—"}>
                         {r.username || "—"}
                       </span>
                     </TableCell>
@@ -117,7 +164,7 @@ export function CredentialTable({
                       </span>
                     </TableCell>
                     <TableCell>
-                      <MaskedSecret row={r} />
+                      <MaskedSecret row={r} taskId={taskId} />
                     </TableCell>
                     <TableCell>
                       {where.length === 0 ? (

@@ -264,6 +264,7 @@ function FactsPanelInner() {
                 <CredentialTable
                   key={`credential-${selectedId}`}
                   rows={intel.groups.credential}
+                  taskId={selectedId}
                 />
                 <IntelExtraSections
                   key={`extra-${selectedId}`}
@@ -327,7 +328,7 @@ export function TaskIntelView({ taskId }: { taskId: string }) {
     <div className="space-y-4">
       <TaskSummarySection key={`summary-${taskId}`} taskId={taskId} summary={intel.summary} hint={intel.hint} />
       <EndpointTable key={`endpoint-${taskId}`} taskId={taskId} rows={intel.groups.endpoint} />
-      <CredentialTable key={`credential-${taskId}`} rows={intel.groups.credential} />
+      <CredentialTable key={`credential-${taskId}`} rows={intel.groups.credential} taskId={taskId} />
       <IntelExtraSections
         key={`extra-${taskId}`}
         taskId={taskId}

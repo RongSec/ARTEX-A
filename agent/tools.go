@@ -1495,7 +1495,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				"provenance":    str("攻击链来源/依赖"),
 				"steps": map[string]any{"type": "array", "description": "有序复现步骤", "items": obj(map[string]any{
 					"request":  str("该步真实请求原文(逐字，别改写/别编造)"),
-					"response": str("该步真实响应原文(状态码+关键 header+能证明问题的 body 片段，逐字取自真实返回)"),
+					"response": str("该步真实响应原文(状态码+关键 header+完整 body，逐字取自真实返回；响应里的敏感字段值(clientSecret/passwordSalt/token 等)也逐字保留、不要打码成 ***，JSON 的中间字段不要用 ... 省略——报告需要完整请求响应包作证据)"),
 					"expected": str("该步预期/结论一句话"),
 					"proves":   str("该步证明了什么"),
 				})},

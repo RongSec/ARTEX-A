@@ -920,8 +920,15 @@ export const api = {
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
   // 仪表盘 LLM 指标：window = 1h | 6h | 24h
   // 窗口：15m 看排障现场，1h/6h 看当天，24h/3d/7d 看趋势（服务端固定切 12 个桶）。
-  llmMetrics: (window: LLMMetricsWindow) =>
-    get<{ window: string; metrics: import("./types").LLMMetrics }>(`/llm/metrics?window=${window}`),
+  /** 凭据明文回显：按 username/service/kind 在任务测试资产的 auth 池里匹配。 */
+  intelCredentialSecret: (taskId: number | string, username: string, service: string, kind: string) =>
+    get<{ secret: string }>(
+      `/tasks/${taskId}/intel/credential/secret?username=${encodeURIComponent(username)}&service=${encodeURIComponent(service)}&kind=${encodeURIComponent(kind)}`,
+    ),
+  llmMetrics: (window: LLMMetricsWindow, profile?: string) =>
+    get<{ window: string; metrics: import("./types").LLMMetrics }>(
+      `/llm/metrics?window=${window}${profile ? `&profile=${encodeURIComponent(profile)}` : ""}`,
+    ),
   // Reverse-paginated session history. session = "main" | "plan" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.
   // snapshotCursor is the TASK-level max id at query time — open the task SSE at

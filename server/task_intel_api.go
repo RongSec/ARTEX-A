@@ -516,3 +516,79 @@ func forcePurposeQuery(r *http.Request) bool {
 	}
 	return false
 }
+
+// intelCredentialSecret 明文查询：按凭据行（username/service/kind）在该任务
+// 「测试资产」的 auth 凭据池里匹配明文。只允许任务内已登记资产上的凭据回显，
+// 且仅管理员侧 UI 使用；不落日志、不进审计正文（口令不该出现在日志里）。
+//
+// 为什么需要它：intel.credentials 的 value/secret_masked 恒为脱敏形态（前2后2），
+// UI「显示」按钮点开还是看不全（2026-12-02 用户反馈）。明文只在 assets.auth
+// 凭据池里有一份，这里按 username+service 精确匹配回显。
+func (s *Server) intelCredentialSecret(w http.ResponseWriter, r *http.Request) {
+	taskID, ok := pathInt(r, "taskID")
+	if !ok || taskID <= 0 {
+		writeErr(w, 400, "bad task id")
+		return
+	}
+	q := r.URL.Query()
+	username := strings.ToLower(strings.TrimSpace(q.Get("username")))
+	service := strings.ToLower(strings.TrimSpace(q.Get("service")))
+	kind := strings.ToLower(strings.TrimSpace(q.Get("kind")))
+	if username == "" {
+		writeJSON(w, 200, map[string]any{"secret": ""})
+		return
+	}
+	as := s.m.pg.Assets()
+	assets, _, err := as.QueryDeclaredTaskAssets(taskID, "", 500, 0)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	secret := ""
+	for _, a := range assets {
+		for _, entry := range a.Auth {
+			u := strings.ToLower(strings.TrimSpace(strOf(entry["username"])))
+			if u == "" {
+				u = strings.ToLower(strings.TrimSpace(strOf(entry["user"])))
+			}
+			if u != "" && u != username {
+				continue
+			}
+			// service 匹配：凭据行的 service（host/URL）应能在该资产的
+			// url/ip/domain 里找到；资产上没写 host 信息时不作为排除条件。
+			if service != "" {
+				hay := strings.ToLower(strOf(a.URL) + " " + strOf(a.IP) + " " + strOf(a.Domain))
+				if hay != "  " && !strings.Contains(hay, service) {
+					continue
+				}
+			}
+			for _, k := range []string{"password", "secret", "token", "key", "value"} {
+				if v := strOf(entry[k]); v != "" {
+					secret = v
+					break
+				}
+			}
+			if secret != "" {
+				break
+			}
+		}
+		if secret != "" {
+			break
+		}
+	}
+	_ = kind
+	writeJSON(w, 200, map[string]any{"secret": secret})
+}
+
+// strOf 把 map 里可能的 string/数字取成字符串（nil → ""）。
+func strOf(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case nil:
+		return ""
+	default:
+		b, _ := json.Marshal(x)
+		return strings.Trim(string(b), `"`)
+	}
+}

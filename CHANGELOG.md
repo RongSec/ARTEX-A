@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.80] - 2026-12-02
+
+### 凭据「显示完整」+ 报告脱敏约束
+
+- **凭据明文回显**：intel.credentials 的 value/secret_masked 恒为脱敏形态（前2后2），
+  UI「显示」按钮点开仍看不全。新增 GET /api/tasks/{id}/intel/credential/secret——
+  按 username/service/kind 在任务「测试资产」的 auth 凭据池里匹配明文；UI 点
+  「显示完整」拉取明文（含复制按钮），找不到明文时明确提示。
+  用户名列宽加大（ak_live_… 不再截断）。
+- **报告 * 号/省略号排查**：finding 复现 JSON 里的 "***" 与 "..." 是 worker LLM
+  写复现时的自由裁量（平台侧无 JSON 值脱敏）。report_finding 工具描述（worker +
+  mainagent 两份）补强：响应里的敏感字段值也逐字保留、JSON 中间字段不省略。
+
+### LLM 性能卡：模型切换
+
+- GET /api/llm/metrics 支持 profile 参数（按 profile_name 过滤，与 llm_usage 同列）；
+  db 三段查询（summary/by-model/series）同步过滤，bucket 内联避开参数位冲突。
+- 仪表盘「LLM 性能」卡头部加模型切换按钮（全部/各 profile），与 Token 消耗卡同款式；
+  切换即重拉该窗口数据。
+- 浏览器验收：切换按钮渲染 ✓、切换选中态 ✓（e2e-perf-perf-switched.png）。
+
 ## [v0.3.16-hs.79] - 2026-12-02
 
 ### 修复：澄清问答到不了前端（两处）

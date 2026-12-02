@@ -62,10 +62,11 @@ func (s *Server) llmMetrics(w http.ResponseWriter, r *http.Request) {
 		dur = time.Hour
 		win = "1h"
 	}
-	m, err := pg.LLMMetricsSince(r.Context(), time.Now().Add(-dur))
+	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
+	m, err := pg.LLMMetricsSince(r.Context(), time.Now().Add(-dur), profile)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"window": win, "metrics": m})
+	writeJSON(w, 200, map[string]any{"window": win, "profile": profile, "metrics": m})
 }

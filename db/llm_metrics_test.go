@@ -20,7 +20,7 @@ func TestLLMMetricsSincePG(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer pg.Close()
-	m, err := pg.LLMMetricsSince(context.Background(), time.Now().Add(-time.Hour))
+	m, err := pg.LLMMetricsSince(context.Background(), time.Now().Add(-time.Hour), "")
 	if err != nil {
 		t.Fatalf("LLMMetricsSince: %v", err)
 	}

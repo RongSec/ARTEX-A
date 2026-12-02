@@ -13,6 +13,8 @@ package db
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -76,9 +78,16 @@ type LLMMetrics struct {
 	Series    []LLMTimePoint    `json:"series"`
 }
 
-// LLMMetricsSince 聚合 since 之后的调用。
-func (d *DB) LLMMetricsSince(ctx context.Context, since time.Time) (*LLMMetrics, error) {
+// LLMMetricsSince 聚合 since 之后的调用。profileName 非空时按 profile_name 过滤
+// （仪表盘模型切换；空 = 全部模型，与 llm_usage 的 profile_name 同列同口径）。
+func (d *DB) LLMMetricsSince(ctx context.Context, since time.Time, profileName string) (*LLMMetrics, error) {
 	out := &LLMMetrics{ByModel: []LLMModelMetrics{}, TopErrors: []LLMErrorBucket{}, Series: []LLMTimePoint{}}
+	profileFilter := ""
+	args := []any{since}
+	if pn := strings.TrimSpace(profileName); pn != "" {
+		profileFilter = " AND profile_name = $" + strconv.Itoa(len(args)+1)
+		args = append(args, pn)
+	}
 	windowSec := int(time.Since(since).Seconds())
 	if windowSec < 1 {
 		windowSec = 1
@@ -98,7 +107,7 @@ SELECT count(*),
        -- 生成速率只算成功的调用：失败调用的耗时不该摊到「模型有多快」里。
        COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
        COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
-FROM llm_records WHERE ts >= $1`, since).
+FROM llm_records WHERE ts >= $1`+profileFilter, args...).
 		Scan(&out.Summary.Requests, &out.Summary.Errors,
 			&out.Summary.InputTokens, &out.Summary.OutputTokens,
 			&out.Summary.CacheRead, &out.Summary.CacheWrite,
@@ -126,8 +135,8 @@ SELECT COALESCE(NULLIF(model,''),'(未记录)') AS m,
        count(*) FILTER (WHERE error <> ''),
        COALESCE(sum(input_tokens+output_tokens),0),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::int
-FROM llm_records WHERE ts >= $1
-GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, since)
+FROM llm_records WHERE ts >= $1`+profileFilter+`
+GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics by model: %w", err)
 	}
@@ -175,16 +184,25 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, since)
 	endEpoch := (time.Now().Unix() / bucketSec) * bucketSec
 	startEpoch := endEpoch - 11*bucketSec
 	seriesSince := time.Unix(startEpoch, 0)
+	// bucket 是服务端计算的整型常量，无注入面，直接内联占位符更省心：
+	// series 的 profile 过滤占位符与 bucket 内联互不干扰，参数列表单独构造。
+	bucketLiteral := strconv.Itoa(bucket)
+	seriesArgs := []any{seriesSince}
+	seriesFilter := ""
+	if pn := strings.TrimSpace(profileName); pn != "" {
+		seriesFilter = " AND profile_name = $" + strconv.Itoa(len(seriesArgs)+1)
+		seriesArgs = append(seriesArgs, pn)
+	}
 	srows, err := d.QueryContext(ctx, `
-SELECT (floor(extract(epoch from ts)/$2)*$2)::bigint AS b,
+SELECT (floor(extract(epoch from ts)/`+bucketLiteral+`*`+bucketLiteral+`)::bigint AS b,
        count(*),
        count(*) FILTER (WHERE error <> ''),
        COALESCE(sum(input_tokens+output_tokens),0),
        COALESCE(sum(latency_ms),0)::bigint,
        COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
        COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
-FROM llm_records WHERE ts >= $1
-GROUP BY 1 ORDER BY 1`, seriesSince, bucket)
+FROM llm_records WHERE ts >= $1`+seriesFilter+`
+GROUP BY 1 ORDER BY 1`, seriesArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics series: %w", err)
 	}
