@@ -443,10 +443,8 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		slots = limit - s.runningTaskCount("")
 	}
-	// 项目额度（V17）：项目只是任务的集合与下发层，准入不另起轨道——就在这条
-	// 原生循环里加一道「这个项目本 tick 还能放几个」。口径与占槽完全同源
-	// （occupiesConcurrencySlot），项目不存在/非 active 一律不放行。
-	projLeft := s.projectAdmissionBudget(queued)
+	// 项目级并发已取消（用户口径 2026-12-02）：全局额度是唯一闸门，所有运行中
+	// 项目共享。准入只看全局 slots，FIFO 顺序不变。
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
@@ -458,12 +456,6 @@ func (s *Server) reconcileConcurrency() {
 		// after the user configures or resets its LLM chain.
 		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
 			continue
-		}
-		if task.ProjectID != nil {
-			if projLeft[*task.ProjectID] <= 0 {
-				continue // 本项目额度用完：跳过它，别挡住别的项目
-			}
-			projLeft[*task.ProjectID]--
 		}
 		mode := lifecycle.QueueMode
 		if mode != "bootstrap" && mode != "resume" {

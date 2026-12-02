@@ -492,7 +492,6 @@ export function ProjectTaskTree({
                             className="text-muted-foreground shrink-0 text-xs tabular-nums"
                             title="项目内同时运行的任务数（下拉菜单可改）"
                           >
-                            并发 {project.concurrency}
                           </span>
                           {project.owner && (
                             <span className="text-muted-foreground shrink-0 text-xs">{project.owner}</span>
@@ -542,26 +541,6 @@ export function ProjectTaskTree({
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              <DropdownMenuSub>
-                                <DropdownMenuSubTrigger>
-                                  <RefreshCwIcon /> 并发数（{project.concurrency}）
-                                </DropdownMenuSubTrigger>
-                                <DropdownMenuSubContent>
-                                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-                                    <DropdownMenuItem
-                                      key={n}
-                                      onSelect={() => void setProjectConcurrency(project, n)}
-                                    >
-                                      {project.concurrency === n ? (
-                                        <CheckIcon className="text-emerald-600" />
-                                      ) : (
-                                        <span className="size-4" />
-                                      )}
-                                      同时 {n} 个任务
-                                    </DropdownMenuItem>
-                                  ))}
-                                </DropdownMenuSubContent>
-                              </DropdownMenuSub>
                               <DropdownMenuSeparator />
                               {project.status !== "archived" && (
                                 <DropdownMenuItem onSelect={() => void toggleProjectPause(project)}>
@@ -724,30 +703,13 @@ export function ProjectTaskTree({
                   {!isCollapsed && list.length > pageSize && (
                     <TableRow className="hover:bg-transparent">
                       <TableCell colSpan={8} className="py-1.5">
-                        <div className="text-muted-foreground flex items-center justify-end gap-2 text-[11px]">
-                          <span className="tabular-nums">
-                            第 {pageOf(key) * pageSize + 1}–
-                            {Math.min((pageOf(key) + 1) * pageSize, list.length)} 条 / 共 {list.length}
-                          </span>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-6 px-2 text-[11px]"
-                            disabled={pageOf(key) === 0}
-                            onClick={() => setPage(key, pageOf(key) - 1)}
-                          >
-                            上一页
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-6 px-2 text-[11px]"
-                            disabled={(pageOf(key) + 1) * pageSize >= list.length}
-                            onClick={() => setPage(key, pageOf(key) + 1)}
-                          >
-                            下一页
-                          </Button>
-                        </div>
+                        <GroupPager
+                          page={pageOf(key)}
+                          pageCount={Math.max(1, Math.ceil(list.length / pageSize))}
+                          total={list.length}
+                          pageSize={pageSize}
+                          onPage={(p0) => setPage(key, p0)}
+                        />
                       </TableCell>
                     </TableRow>
                   )}
@@ -762,6 +724,68 @@ export function ProjectTaskTree({
           共 {projects.length} 个项目、{tasks.length} 个任务。任务的创建/删除口径与任务详情页一致；项目删除可勾选是否连带任务。
         </p>
       )}
+    </div>
+  );
+}
+
+// GroupPager 项目树组内分页条：跳转输入框 + 上一页/下一页（页码 0-based 内部，
+// 展示 1-based）。
+function GroupPager({
+  page,
+  pageCount,
+  total,
+  pageSize,
+  onPage,
+}: {
+  page: number;
+  pageCount: number;
+  total: number;
+  pageSize: number;
+  onPage: (p: number) => void;
+}) {
+  const [jump, setJump] = React.useState("");
+  const commit = () => {
+    const n = Math.floor(Number(jump));
+    if (Number.isFinite(n) && n >= 1 && n <= pageCount) onPage(n - 1);
+    setJump("");
+  };
+  return (
+    <div className="text-muted-foreground flex items-center justify-end gap-2 text-[11px]">
+      <span className="tabular-nums">
+        第 {page * pageSize + 1}–{Math.min((page + 1) * pageSize, total)} 条 / 共 {total}
+      </span>
+      <Input
+        aria-label="跳转页码"
+        className="h-6 w-14 px-1.5 text-[11px] tabular-nums"
+        placeholder="页码"
+        inputMode="numeric"
+        value={jump}
+        onChange={(e) => setJump(e.target.value.replace(/\D/g, ""))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commit();
+        }}
+      />
+      <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" disabled={!jump} onClick={commit}>
+        跳转
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-6 px-2 text-[11px]"
+        disabled={page === 0}
+        onClick={() => onPage(page - 1)}
+      >
+        上一页
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-6 px-2 text-[11px]"
+        disabled={(page + 1) * pageSize >= total}
+        onClick={() => onPage(page + 1)}
+      >
+        下一页
+      </Button>
     </div>
   );
 }

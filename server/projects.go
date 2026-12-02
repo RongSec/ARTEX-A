@@ -316,7 +316,6 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		_ = s.m.PG().ClearTaskPausedByProject(id)
-		budget--
 		resumed++
 	}
 	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个超出并发额度(%d)保持暂停",
@@ -919,15 +918,10 @@ func (s *Server) resumeProjectBacklog(pid int64, concurrency int) int {
 	if err != nil || len(ids) == 0 {
 		return 0
 	}
-	budget := concurrency - s.projectOccupiedSlots(pid)
-	if budget <= 0 {
-		return 0
-	}
+	// 项目并发已取消：恢复全部 paused_by_project 任务，超额部分由全局并发
+	// 排队（admitPausedTask → FIFO），不会超发。
 	resumed := 0
 	for _, id := range ids {
-		if budget <= 0 {
-			break
-		}
 		t, ok := s.m.Task(strconv.FormatInt(id, 10))
 		if !ok {
 			_ = s.m.PG().ClearTaskPausedByProject(id)
@@ -938,7 +932,6 @@ func (s *Server) resumeProjectBacklog(pid int64, concurrency int) int {
 			continue
 		}
 		_ = s.m.PG().ClearTaskPausedByProject(id)
-		budget--
 		resumed++
 	}
 	if resumed > 0 {

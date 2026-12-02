@@ -12,7 +12,7 @@ import (
 )
 
 // maxBatchFindingIDs 是单次批量状态操作的 id 上限
-//（照 maxBatchControlIDs=100 / maxBatchCreate=200 的常量范式）。
+// （照 maxBatchControlIDs=100 / maxBatchCreate=200 的常量范式）。
 const maxBatchFindingIDs = 200
 
 // parseBatchFindingIDs 把原始 id 列表按传入顺序去重并解析为 int64。

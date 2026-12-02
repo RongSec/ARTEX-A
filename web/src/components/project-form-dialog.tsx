@@ -57,7 +57,6 @@ export function ProjectFormDialog({
   const [targetInvalid, setTargetInvalid] = React.useState<string[]>([]);
   const [constraintItems, setConstraintItems] = React.useState<ConstraintItem[]>([]);
   const [owner, setOwner] = React.useState("");
-  const [concurrency, setConcurrency] = React.useState("2");
   // 默认勾选（用户口径）：跨任务读者/跨项目读者/读者可视性/子任务都出报告。
   // 汇总报告（autoReport）仍默认关。编辑模式会被项目当前值回填覆盖。
   const [observer, setObserver] = React.useState(true);
@@ -89,7 +88,6 @@ export function ProjectFormDialog({
       setTargetInvalid([]);
       setConstraintItems([]);
       setOwner("");
-      setConcurrency("2");
       // 新建时重置为默认勾选；编辑模式的回填在下面覆盖这些值。
       setObserver(true);
       setReader(true);
@@ -111,7 +109,6 @@ export function ProjectFormDialog({
     setName(project.name);
     setPurpose(project.description ?? "");
     setOwner(project.owner ?? "");
-    setConcurrency(String(project.concurrency));
     setObserver(project.observer_enabled);
     setReader(project.reader_enabled);
     setVisible(project.reader_visible);
@@ -163,11 +160,6 @@ export function ProjectFormDialog({
       toast.error("请填写项目名");
       return;
     }
-    const conc = Number(concurrency);
-    if (!Number.isFinite(conc) || conc < 1 || conc > 8) {
-      toast.error("并发数须为 1-8 的整数");
-      return;
-    }
     setSaving(true);
     try {
       if (editing && project) {
@@ -175,7 +167,8 @@ export function ProjectFormDialog({
           name: name.trim(),
           description: purpose.trim(),
           owner: owner.trim(),
-          concurrency: conc,
+          concurrency: 2,
+
           observer_enabled: observer,
           reader_enabled: reader,
           reader_visible: visible,
@@ -209,7 +202,8 @@ export function ProjectFormDialog({
           .filter((g) => g.text !== ""),
         description: purpose.trim(),
         owner: owner.trim(),
-        concurrency: conc,
+        concurrency: 2,
+
         observer_enabled: observer,
         report_template_id: templateId ? Number(templateId) : null,
         auto_report: autoReport,
@@ -237,8 +231,7 @@ export function ProjectFormDialog({
         try {
           const r = await api.batchProjectTasks(p.id, {
             targets: targetList.join("\n"),
-            concurrency: conc,
-            common: {
+              common: {
               category_id: null,
               credentials: rowsToCredentials(targetRows),
               constraints: constraintItems,
@@ -385,12 +378,10 @@ export function ProjectFormDialog({
               <Label htmlFor="p-owner">负责人</Label>
               <Input id="p-owner" placeholder="可留空" value={owner} onChange={(e) => setOwner(e.target.value)} />
             </div>
-            <div className="grid gap-2">
-              <Label htmlFor="p-conc">批量任务并发数</Label>
-              <Input id="p-conc" type="number" min={1} max={8} value={concurrency} onChange={(e) => setConcurrency(e.target.value)} />
-            </div>
           </div>
-          <p className="text-muted-foreground -mt-2 text-xs">并发数：1=严格串行，2=同时两任务（默认）。</p>
+          <p className="text-muted-foreground -mt-2 text-xs">
+            任务并发由系统「全局任务并发」统一控制（项目树工具条可设置），项目不再单独设置。
+          </p>
           <div className="grid gap-2">
             <Label htmlFor="p-template">报告模板</Label>
             <NativeSelect id="p-template" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>

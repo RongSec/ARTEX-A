@@ -244,7 +244,7 @@ function ProjectDetailInner() {
           </div>
           {p.description && <p className="text-muted-foreground mt-1 text-sm">{p.description}</p>}
           <p className="text-muted-foreground mt-1 text-xs">
-            并发 {p.concurrency} · 负责人 {p.owner || "—"} · 任务 {detail.stats.task_count}（排队 {detail.stats.queued_tasks}）
+            负责人 {p.owner || "—"} · 任务 {detail.stats.task_count}（排队 {detail.stats.queued_tasks}）
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -663,7 +663,7 @@ function OverviewTab({
       <div className="rounded-xl border p-4 text-sm">
         <p className="text-muted-foreground">
           创建时间：{new Date(detail.project.created_at).toLocaleString("zh-CN")} · 更新时间：
-          {new Date(detail.project.updated_at).toLocaleString("zh-CN")} · 并发额度：{detail.project.concurrency} ·
+          {new Date(detail.project.updated_at).toLocaleString("zh-CN")} · 并发由全局任务并发统一控制 ·
           跨任务阅读者：{detail.project.observer_enabled ? "开（项目内跨任务勾连 + hint）" : "关"} · 使用跨项目：
           {p.reader_enabled ? "开" : "关"} · 被其它项目可见：{p.reader_visible ? "开" : "关"}
         </p>
