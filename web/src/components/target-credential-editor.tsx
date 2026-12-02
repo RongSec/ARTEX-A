@@ -13,8 +13,9 @@
 // 项目创建与任务创建共用，保证两边口径一致。
 
 import * as React from "react";
-import { PlusIcon, Trash2Icon, WandSparklesIcon } from "lucide-react";
+import { PlusIcon, SearchIcon, Trash2Icon, WandSparklesIcon } from "lucide-react";
 
+import { PagerBar } from "@/components/pager-bar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -165,10 +166,20 @@ export function TargetCredentialEditor({
   }
 
   // 行分页：一页 20 条，避免上千行资产把表单撑爆。提交仍用完整 rows。
+  // 搜索框按 资产/用户名/密码 过滤（不区分大小写），分页基于过滤结果；
+  // 编辑仍按全局行号 patch 回完整 rows。
+  const [filter, setFilter] = React.useState("");
+  const f = filter.trim().toLowerCase();
+  const indexed = rows.map((row, gi) => ({ row, gi }));
+  const filtered = f
+    ? indexed.filter(({ row }) =>
+        [row.target, row.username, row.password].some((v) => (v ?? "").toLowerCase().includes(f)),
+      )
+    : indexed;
   const [page, setPage] = React.useState(0);
-  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, pageCount - 1);
-  const pageRows = rows.slice(safePage * pageSize, safePage * pageSize + pageSize);
+  const pageRows = filtered.slice(safePage * pageSize, safePage * pageSize + pageSize);
   const gotoPage = (p: number) => setPage(Math.max(0, Math.min(p, pageCount - 1)));
 
   // 同一资产多账号：复制当前行的 target，凭据留空。
@@ -234,6 +245,24 @@ export function TargetCredentialEditor({
         </div>
       ) : (
         <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="relative">
+              <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
+              <Input
+                aria-label="搜索资产"
+                className="h-7 w-64 pl-7 text-xs"
+                placeholder="搜索资产 / 用户名 / 密码"
+                value={filter}
+                onChange={(e) => {
+                  setFilter(e.target.value);
+                  setPage(0);
+                }}
+              />
+            </div>
+            <span className="text-muted-foreground text-xs tabular-nums">
+              {f ? `匹配 ${filtered.length} / ${rows.length}` : ""}
+            </span>
+          </div>
           <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] gap-1.5 px-0.5 text-[11px]">
             <span>资产</span>
             <span>用户名</span>
@@ -241,8 +270,8 @@ export function TargetCredentialEditor({
             <span />
             <span />
           </div>
-          {pageRows.map((row, pi) => {
-            const i = safePage * pageSize + pi;
+          {pageRows.map(({ row, gi }, pi) => {
+            const i = gi;
             return (
             <div
               key={`${row.target}-${i}`}
@@ -299,33 +328,7 @@ export function TargetCredentialEditor({
             );
           })}
           {pageCount > 1 && (
-            <div className="text-muted-foreground flex items-center justify-between pt-1 text-xs">
-              <span className="tabular-nums">
-                第 {safePage + 1} / {pageCount} 页 · 共 {rows.length} 行
-              </span>
-              <div className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2 text-xs"
-                  disabled={safePage === 0 || disabled}
-                  onClick={() => gotoPage(safePage - 1)}
-                >
-                  上一页
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2 text-xs"
-                  disabled={safePage >= pageCount - 1 || disabled}
-                  onClick={() => gotoPage(safePage + 1)}
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
+            <PagerBar page={safePage + 1} pageCount={pageCount} total={filtered.length} onPage={gotoPage} disabled={disabled} />
           )}
         </div>
       )}

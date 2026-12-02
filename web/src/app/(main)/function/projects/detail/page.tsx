@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PagerBar } from "@/components/pager-bar";
 import { ProjectFormDialog } from "@/components/project-form-dialog";
 import { ConstraintEditor, type ConstraintItem } from "@/components/constraint-editor";
 import {
@@ -500,6 +501,9 @@ function ProjectConstraintsCard({ projectID }: { projectID: number }) {
 
 function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }) {
   const [detaching, setDetaching] = React.useState<string | null>(null);
+  // 分页：一页 20 条（1020 个任务的项目里全量渲染会把页面拖死）。
+  const TASK_PAGE_SIZE = 20;
+  const [taskPage, setTaskPage] = React.useState(0);
 
   async function detach(taskId: string) {
     setDetaching(taskId);
@@ -521,6 +525,12 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
     () => [...tasks].sort((a, b) => taskOrderRank(a) - taskOrderRank(b) || Number(b.id) - Number(a.id)),
     [tasks],
   );
+  const taskPageCount = Math.max(1, Math.ceil(orderedTasks.length / TASK_PAGE_SIZE));
+  const safePage = Math.min(taskPage, taskPageCount - 1);
+  const pagedTasks = orderedTasks.slice(safePage * TASK_PAGE_SIZE, safePage * TASK_PAGE_SIZE + TASK_PAGE_SIZE);
+  React.useEffect(() => {
+    setTaskPage(0); // 任务集合变化（批量下发/删除）后回第一页
+  }, [tasks.length]);
 
   if (tasks.length === 0) {
     return (
@@ -549,7 +559,7 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
           </TableRow>
         </TableHeader>
         <TableBody>
-          {orderedTasks.map((t) => {
+          {pagedTasks.map((t) => {
             const f = t.findings;
             const ftotal = f ? f.critical + f.high + f.medium + f.low : 0;
             return (
@@ -605,6 +615,17 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
           })}
         </TableBody>
       </Table>
+      {taskPageCount > 1 && (
+        <div className="border-t p-2">
+          <PagerBar
+            page={safePage + 1}
+            pageCount={taskPageCount}
+            total={orderedTasks.length}
+            unit="个任务"
+            onPage={(p) => setTaskPage(p - 1)}
+          />
+        </div>
+      )}
     </div>
   );
 }

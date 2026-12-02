@@ -14,7 +14,6 @@ import * as React from "react";
 import {
   ChevronRightIcon,
   DownloadIcon,
-  FileTextIcon,
   FolderIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -23,7 +22,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { SectionHeader } from "@/components/section-header";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -297,41 +295,9 @@ export function ReportArchiveSection() {
 
   return (
     <section data-section="report-archive" className="flex flex-col gap-4">
-      <SectionHeader
-        icon={FileTextIcon}
-        title="报告归档"
-        description="按项目/任务浏览已生成的报告，内嵌预览并多选打包下载。"
-        actions={
-          <>
-            <div className="relative">
-              <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2" />
-              <Input
-                className="h-8 w-56 pl-8"
-                placeholder="搜索任务名…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <NativeSelect
-              className="h-8 w-32"
-              value={status}
-              onChange={(e) => setStatus(e.target.value)}
-              aria-label="状态过滤"
-            >
-              {STATUS_OPTIONS.map((o) => (
-                <NativeSelectOption key={o.v} value={o.v}>
-                  {o.label}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCwIcon className={loading ? "animate-spin" : ""} /> 刷新
-            </Button>
-          </>
-        }
-      />
-
-      <div className="grid h-[calc(100vh-10.5rem)] gap-4 lg:grid-cols-[384px_minmax(0,1fr)] lg:gap-6">
+      {/* 预览区直接顶到 tabs 齐平：大标题/描述删掉，搜索/状态/刷新与预览信息
+          全部收进左栏（箭头口径），右侧整块让给报告正文。 */}
+      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[384px_minmax(0,1fr)] lg:gap-6">
         {/* 左：项目→任务→报告树 */}
         <Card className="flex min-h-0 flex-col overflow-hidden">
           <CardHeader className="flex-row items-center justify-between py-3">
@@ -345,6 +311,74 @@ export function ReportArchiveSection() {
               全选
             </label>
           </CardHeader>
+          <div className="flex flex-col gap-2 px-3 pb-2">
+            <div className="flex items-center gap-1.5">
+              <div className="relative min-w-0 flex-1">
+                <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
+                <Input
+                  className="h-7 pl-7 text-xs"
+                  placeholder="搜索任务名…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+              <NativeSelect
+                className="h-7 w-24 shrink-0 text-xs"
+                value={status}
+                onChange={(e) => setStatus(e.target.value)}
+                aria-label="状态过滤"
+              >
+                {STATUS_OPTIONS.map((o) => (
+                  <NativeSelectOption key={o.v} value={o.v}>
+                    {o.label}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                onClick={() => void load()}
+                disabled={loading}
+              >
+                <RefreshCwIcon className={loading ? "animate-spin" : ""} />
+              </Button>
+            </div>
+            {/* 预览信息行（从右栏 header 挪来）：#id / 状态 / 渠道徽章 + 下载 */}
+            {preview && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs">
+                <span className="font-medium">#{preview.id}</span>
+                <StatusPill status={preview.report.status} />
+                {preview.report.warning && (
+                  <Badge variant="outline" className="border-amber-400 text-amber-600">
+                    警告
+                  </Badge>
+                )}
+                <Badge
+                  variant="outline"
+                  className={
+                    preview.kind === "pdf" && preview.fidelity === "exact"
+                      ? "border-emerald-500 text-emerald-600"
+                      : "border-amber-400 text-amber-600"
+                  }
+                >
+                  {preview.kind === "pdf"
+                    ? preview.fidelity === "exact"
+                      ? "PDF 与 docx 一致"
+                      : "PDF 近似"
+                    : "浏览器渲染"}
+                </Badge>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="ml-auto h-6 px-2 text-xs"
+                  onClick={() => void downloadOne(preview.id).catch((e) => toast.error(String(e)))}
+                >
+                  <DownloadIcon className="size-3" /> 下载
+                </Button>
+              </div>
+            )}
+          </div>
           <CardContent className="min-h-0 flex-1 p-2">
             {loading && !tree ? (
               <div className="flex justify-center py-10">
@@ -440,47 +474,10 @@ export function ReportArchiveSection() {
           </div>
         </Card>
 
-        {/* 右：内嵌预览 */}
-        <Card className="flex min-h-0 flex-col">
-          <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 py-3">
-            <div className="flex items-center gap-2">
-              <CardTitle className="text-sm">报告预览</CardTitle>
-              {preview && <Badge variant="secondary">#{preview.id}</Badge>}
-              {preview && <StatusPill status={preview.report.status} />}
-              {preview?.report.warning && (
-                <Badge variant="outline" className="border-amber-400 text-amber-600">
-                  警告
-                </Badge>
-              )}
-              {preview && (
-                <Badge
-                  variant="outline"
-                  className={
-                    preview.kind === "pdf" && preview.fidelity === "exact"
-                      ? "border-emerald-500 text-emerald-600"
-                      : "border-amber-400 text-amber-600"
-                  }
-                >
-                  {preview.kind === "pdf"
-                    ? preview.fidelity === "exact"
-                      ? "PDF 与 docx 一致"
-                      : "PDF 近似"
-                    : "浏览器渲染"}
-                </Badge>
-              )}
-            </div>
-            {preview && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void downloadOne(preview.id).catch((e) => toast.error(String(e)))}
-              >
-                <DownloadIcon /> 下载本份
-              </Button>
-            )}
-          </CardHeader>
-          <CardContent className="flex min-h-0 flex-1 flex-col p-3">
-            <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border bg-white">
+        {/* 右：内嵌预览（无 header，正文占满；宽度收窄居中，把纵向空间留给报告） */}
+        <Card className="flex min-h-0 flex-col overflow-hidden">
+          <CardContent className="flex min-h-0 flex-1 flex-col p-2">
+            <div className="relative mx-auto min-h-0 flex w-full max-w-[1180px] flex-1 overflow-hidden rounded-lg border bg-white">
               {previewId == null ? (
                 <div className="text-muted-foreground flex h-full items-center justify-center p-6 text-center text-sm">
                   点击左侧任务或报告查看预览。
