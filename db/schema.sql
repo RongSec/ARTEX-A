@@ -636,6 +636,9 @@ ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS constraints JSONB NOT NULL D
 -- V12-ASSET-TERM：模板预置资产清单（一行一个 URL/IP/域名/CIDR）。应用模板时
 -- 填进任务创建的资产框，与「目的」「目标说明」分开，避免把资产当成目标语义。
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS targets TEXT NOT NULL DEFAULT '';
+-- 模板预拆解快照：解析一次、所有任务复用（目标确定、不再每任务调拆解器）。
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS planner_goal TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS goals JSONB NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS idx_task_templates_updated ON task_templates(updated_at DESC, id DESC);
 DROP TRIGGER IF EXISTS trg_task_templates_upd ON task_templates;
 CREATE TRIGGER trg_task_templates_upd BEFORE UPDATE ON task_templates

@@ -26,6 +26,9 @@ type taskTemplateRequest struct {
 	CategoryID     *int64                 `json:"category_id"`
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules"`
 	Constraints    []db.ConstraintInput   `json:"constraints"`
+	// 解析产物：目标全文 + 目标列表（{target} 占位保留）。建任务时直接种入。
+	PlannerGoal *string            `json:"planner_goal"`
+	Goals       *[]db.TemplateGoal `json:"goals"`
 }
 
 // decodeTaskTemplateRequest decodes the body into req and returns the set of
@@ -136,6 +139,8 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		CategoryID:     req.CategoryID,
 		InterceptRules: rules,
 		Constraints:    req.Constraints,
+		PlannerGoal:    derefOptStr(req.PlannerGoal),
+		Goals:          derefTemplateGoals(req.Goals),
 	})
 	if err != nil {
 		writeTaskTemplateErr(w, err)
@@ -167,11 +172,19 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	_, rulesPresent := present["intercept_rules"]
 	_, constraintsPresent := present["constraints"]
 	_, targetsPresent := present["targets"]
-	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !constraintsPresent && !targetsPresent {
+	_, plannerGoalPresent := present["planner_goal"]
+	_, goalsPresent := present["goals"]
+	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !constraintsPresent && !targetsPresent && !plannerGoalPresent && !goalsPresent {
 		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、targets、goal、category_id、intercept_rules 或 constraints")
 		return
 	}
 	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
+	if plannerGoalPresent {
+		patch.PlannerGoal = req.PlannerGoal
+	}
+	if goalsPresent {
+		patch.Goals = req.Goals
+	}
 	if targetsPresent {
 		patch.Targets = req.Targets
 	}
@@ -227,4 +240,20 @@ func stringValue(value *string) string {
 		return ""
 	}
 	return *value
+}
+
+// derefOptStr 空指针 → 空串（仅用于必填参数位）。
+func derefOptStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// derefTemplateGoals nil → 空列表。
+func derefTemplateGoals(p *[]db.TemplateGoal) []db.TemplateGoal {
+	if p == nil {
+		return []db.TemplateGoal{}
+	}
+	return *p
 }

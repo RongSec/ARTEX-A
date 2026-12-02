@@ -166,10 +166,49 @@ func renderExistingConstraints(items []db.Constraint) string {
 	return b.String()
 }
 
+// ExtractScopesOnly 是「目标已由模板给定」时的第 0 轮：只登记测试范围，不再拆目标。
+// 复用拆解器的上下文（目标+描述），但工具只挂 add_task_scope、提示明确禁止 set_goals。
+func ExtractScopesOnly(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) {
+	if prov == nil || as == nil || taskID <= 0 {
+		return
+	}
+	if ts != nil {
+		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-scope", ts.ID()))
+	}
+	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
+	sys := scopeOnlyPrompt + goalsScopeTail
+	tools := []actool.CoreTool{tsx.addTaskScope()}
+	userMsg := "任务目标：\n" + strings.TrimSpace(goalText)
+	if d := strings.TrimSpace(desc); d != "" {
+		userMsg += "\n\n任务描述（背景信息，可能含靶标范围；仅供参考）：\n" + d
+	}
+	captureEmit := func(r db.Activity) {
+		if emit != nil {
+			r.Worker = "planner"
+			emit(r)
+		}
+	}
+	captureRun(ctx, agentcore.Options{
+		Provider:               prov,
+		SystemPrompt:           []string{sys},
+		Tools:                  tools,
+		PermissionMode:         acperm.ModeBypass,
+		DisableBackgroundTasks: true,
+		MaxTurns:               4,
+		NonStreaming:           nonStreaming,
+		MaxTokens:              maxTokens,
+	}, userMsg, captureEmit)
+}
+
+// scopeOnlyPrompt 是仅范围模式的系统提示：目标已成既定事实，唯一职责是登记范围。
+const scopeOnlyPrompt = `你是渗透测试范围登记器。本任务的目标已由模板固化，**禁止**拆分或新增目标，**禁止**调用 set_goals。
+
+唯一职责：从「任务目标 / 任务描述」里识别出明确给出的测试资产范围，逐条调用 add_task_scope 登记（它是本任务的授权边界，也是覆盖度分母）。`
+
 func decomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity), skipCon bool, existing []db.Constraint) []GoalSpec {
 	if prov == nil {
 		return nil
-	}	// 目标拆解是一次性调用：不挂 transcript store，所以 agentcore 不会往 ctx 上挂
+	} // 目标拆解是一次性调用：不挂 transcript store，所以 agentcore 不会往 ctx 上挂
 	// session id（它只在有 writer 时才挂，见 agentcore.Prompt）。而按 session-id 头
 	// 做提示缓存/粘性路由的网关（opencode zen 缺 x-opencode-session 直接 400
 	// MissingSessionID）读的就是 ctx 上这个值——不补就是「对话正常、拆解 400」。

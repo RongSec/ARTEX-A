@@ -521,6 +521,16 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		as = s.m.Assets()
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	// 模板已预置目标：第 0 轮降级为「仅范围」——目标不再重拆（避免模型漂移与重复
+	// goal 节点），但仍要按实际资产登记范围，否则覆盖度分母会缺。
+	if preset, _ := t.Store.ListByKind(db.KindGoal, 1); len(preset) > 0 {
+		s.engine.BeginLLMCall(t.ID)
+		rt := s.agentsForTask(t).runtime
+		agent.ExtractScopesOnly(ctx, rt, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, rt.nonStreaming(), rt.maxTokens(), emit)
+		s.engine.EndLLMCall(t.ID)
+		log.Printf("[goals] task %s 目标已由模板预置（%d 条），第 0 轮只登记范围", t.ID, len(preset))
+		return nil
+	}
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
 	// 已有约束（创建表单/模板/项目带入，或此前人工加过）→ 拆解器跳过约束抽取，

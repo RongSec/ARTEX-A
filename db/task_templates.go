@@ -38,12 +38,19 @@ type TaskTemplate struct {
 	InterceptRules []TaskInterceptRuleInput `json:"intercept_rules"`
 	// Constraints 模板自带的操作约束；应用模板时原样带进创建表单。
 	Constraints []ConstraintInput `json:"constraints"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	// PlannerGoal 是「描述解析」产出的目标全文：建任务时直接作为 task.goal，
+	// 规划者每轮读它，不再现场拆解。
+	PlannerGoal string `json:"planner_goal"`
+	// Goals 是解析出的目标条目（{text, vulnclass}），建任务时逐条种成 goal 节点。
+	Goals     []TemplateGoal `json:"goals"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
 }
 
 // TaskTemplateInput is the create/update payload after normalization.
 type TaskTemplateInput struct {
+	PlannerGoal    string
+	Goals          []TemplateGoal
 	Name           string
 	Description    string
 	Targets        string
@@ -67,15 +74,29 @@ type TaskTemplatePatch struct {
 	SetInterceptRules bool
 	Constraints       []ConstraintInput
 	SetConstraints    bool
+	// PlannerGoal/Goals 是「解析描述」的产物；nil=不改。
+	PlannerGoal *string
+	Goals       *[]TemplateGoal
 }
 
-const taskTemplateCols = `id, name, nkey, description, targets, goal, category_id, intercept_rules, constraints, created_at, updated_at`
+// TemplateGoal 是模板预拆解的一条目标（与 agent.GoalSpec 同构，避免循环依赖）。
+type TemplateGoal struct {
+	Text      string `json:"text"`
+	VulnClass string `json:"vulnclass,omitempty"`
+}
+
+const taskTemplateCols = `id, name, nkey, description, targets, goal, category_id, intercept_rules, constraints, planner_goal, goals, created_at, updated_at`
 
 func scanTaskTemplate(row interface{ Scan(...any) error }) (TaskTemplate, error) {
 	var t TaskTemplate
 	var rulesRaw, constraintsRaw []byte
-	if err := row.Scan(&t.ID, &t.Name, &t.NKey, &t.Description, &t.Targets, &t.Goal, &t.CategoryID, &rulesRaw, &constraintsRaw, &t.CreatedAt, &t.UpdatedAt); err != nil {
+	var goalsRaw []byte
+	if err := row.Scan(&t.ID, &t.Name, &t.NKey, &t.Description, &t.Targets, &t.Goal, &t.CategoryID, &rulesRaw, &constraintsRaw, &t.PlannerGoal, &goalsRaw, &t.CreatedAt, &t.UpdatedAt); err != nil {
 		return t, err
+	}
+	t.Goals = []TemplateGoal{}
+	if len(goalsRaw) > 0 {
+		_ = json.Unmarshal(goalsRaw, &t.Goals)
 	}
 	t.Constraints = []ConstraintInput{}
 	if len(constraintsRaw) > 0 {
@@ -251,11 +272,18 @@ func (d *DB) CreateTaskTemplate(in TaskTemplateInput) (*TaskTemplate, error) {
 	if err != nil {
 		return nil, err
 	}
+	goalsJSON, gerr := json.Marshal(in.Goals)
+	if gerr != nil {
+		return nil, gerr
+	}
+	if in.Goals == nil {
+		goalsJSON = []byte("[]")
+	}
 	t, err := scanTaskTemplate(d.QueryRow(`
-INSERT INTO task_templates(name, nkey, description, targets, goal, category_id, intercept_rules, constraints)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+INSERT INTO task_templates(name, nkey, description, targets, goal, category_id, intercept_rules, constraints, planner_goal, goals)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
 ON CONFLICT (nkey) DO NOTHING
-RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Targets, in.Goal, in.CategoryID, rulesJSON, constraintsJSON))
+RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Targets, in.Goal, in.CategoryID, rulesJSON, constraintsJSON, in.PlannerGoal, string(goalsJSON)))
 	if err == sql.ErrNoRows {
 		return nil, ErrTaskTemplateNameConflict
 	}
@@ -331,7 +359,9 @@ SET name=CASE WHEN $2 THEN $3::text ELSE name END,
     category_id=CASE WHEN $9 THEN $10::bigint ELSE category_id END,
     intercept_rules=CASE WHEN $11 THEN $12::jsonb ELSE intercept_rules END,
     constraints=CASE WHEN $13 THEN $14::jsonb ELSE constraints END,
-    targets=CASE WHEN $15 THEN $16::text ELSE targets END
+    targets=CASE WHEN $15 THEN $16::text ELSE targets END,
+    planner_goal=CASE WHEN $17 THEN $18::text ELSE planner_goal END,
+    goals=CASE WHEN $19 THEN $20::jsonb ELSE goals END
 WHERE id=$1
 RETURNING `+taskTemplateCols,
 		id,
@@ -342,6 +372,8 @@ RETURNING `+taskTemplateCols,
 		patch.SetInterceptRules, rulesJSON,
 		patch.SetConstraints, constraintsJSON,
 		patch.Targets != nil, patch.Targets,
+		patch.PlannerGoal != nil, derefTemplateStr(patch.PlannerGoal),
+		patch.Goals != nil, templateGoalsJSON(patch.Goals),
 	))
 	if err == sql.ErrNoRows {
 		return nil, ErrTaskTemplateNotFound
@@ -409,4 +441,24 @@ ON CONFLICT DO NOTHING`, explorationID, kind, text); err != nil {
 		}
 	}
 	return tx.Commit()
+}
+
+// derefTemplateStr 取字符串指针的值（nil → 空串，仅用于 SQL 参数占位）。
+func derefTemplateStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// templateGoalsJSON 把目标列表序列化成 JSON（nil → "[]"）。
+func templateGoalsJSON(goals *[]TemplateGoal) string {
+	if goals == nil {
+		return "[]"
+	}
+	raw, err := json.Marshal(*goals)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
 }

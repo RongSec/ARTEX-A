@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.68] - 2026-12-02
+
+### 新增（MVP，API 已通，UI 待接）
+
+- **模板预拆解（仅范围模式）**：
+  - `task_templates` 新增 `planner_goal`（描述解析出的目标全文）与 `goals`（目标条目）；
+  - `POST /api/task-templates/parse`：把描述一次拆成 目标全文 + 目标列表（{target} 占位保留）；
+  - 批量下发 `common.template_id`：模板 goals 非空时建任务直接种 goal 节点（origin='template'）、
+    `task.goal = 目标全文（{target} 替换）`、描述留空；
+  - 第 0 轮降级为**仅范围**：`agent.ExtractScopesOnly` 只挂 `add_task_scope`，禁止 set_goals——
+    目标不再重拆，范围按实际资产解析。
+- 实测：模板 4 条 goals → 两个任务各 4 条 goal 节点、goal=目标全文（{target} 已替换）、
+  第 0 轮日志「目标已由模板预置，只登记范围」、scope 正确登记为 service。
+- 待办：模板编辑页的「解析」按钮 + 目标全文/目标管理展示；批量下发与建任务透传 template_id。
+
 ## [v0.3.16-hs.67] - 2026-12-02
 
 ### 修复

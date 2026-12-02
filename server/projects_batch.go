@@ -36,8 +36,11 @@ type batchCreateReq struct {
 	Targets     string `json:"targets"` // 一行一目标
 	Concurrency *int   `json:"concurrency,omitempty"`
 	Common      struct {
-		NamePrefix           string  `json:"name_prefix,omitempty"`
-		DescTemplate         string  `json:"desc_template,omitempty"` // 含 {target} 占位；空=「目标：{target}」
+		NamePrefix   string `json:"name_prefix,omitempty"`
+		DescTemplate string `json:"desc_template,omitempty"` // 含 {target} 占位；空=「目标：{target}」
+		// TemplateID 指定任务模板：模板若已预拆解（goals 非空），建任务时直接种
+		// goal 节点、task.goal 用模板的目标全文，第 0 轮只登记范围。
+		TemplateID           *int64  `json:"template_id,omitempty"`
 		CategoryID           *int64  `json:"category_id,omitempty"`
 		LLMProfileIDs        []int64 `json:"llm_profile_ids,omitempty"`
 		TimeoutSeconds       int     `json:"timeout_seconds,omitempty"`
@@ -120,6 +123,12 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 	if descTmpl == "" {
 		descTmpl = "目标：{target}"
 	}
+	var tpl *db.TaskTemplate
+	if req.Common.TemplateID != nil && *req.Common.TemplateID > 0 {
+		if t, err := s.m.PG().GetTaskTemplate(*req.Common.TemplateID); err == nil {
+			tpl = t
+		}
+	}
 	// concurrency 若随请求带上：先落项目行再调度（Step 读到的是最新额度）。
 	concurrency := proj.Concurrency
 	if req.Concurrency != nil {
@@ -135,13 +144,22 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 	var failed []string
 	for _, target := range targets {
 		desc := strings.TrimSpace(strings.ReplaceAll(descTmpl, "{target}", target))
+		if tpl != nil && strings.TrimSpace(tpl.PlannerGoal) != "" {
+			// 目标全文已带全部要求，描述再放一句「目标：xxx」纯属重复。
+			desc = ""
+		}
 		// 任务名：没给前缀时直接用目标本身（URL/IP/CIDR）——这是最能代表资产
 		// 的默认名，树状列表里一眼能认出是哪台机器；给了前缀才拼前缀。
 		name := target
 		if prefix := strings.TrimSpace(req.Common.NamePrefix); prefix != "" {
 			name = prefix + target
 		}
-		t, err := s.m.CreateTaskWithOptions(desc, target, db.TaskCreateOptions{
+		// 模板已预拆解 → task.goal 直接用模板的目标全文（{target} 替换成当前资产）。
+		goal := target
+		if tpl != nil && strings.TrimSpace(tpl.PlannerGoal) != "" {
+			goal = strings.TrimSpace(strings.ReplaceAll(tpl.PlannerGoal, "{target}", target))
+		}
+		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name:                 name,
 			CategoryID:           req.Common.CategoryID,
 			LLMProfileIDs:        req.Common.LLMProfileIDs,
@@ -159,6 +177,7 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		// 批量下发的 target 是结构化的一行一条：原样登记成测试资产（URL 不被
 		// 解析成 IP）；本批凭据按 target 匹配后写进该资产的 auth。不调 launchTask。
 		s.seedTargetAsset(t, target, authItemsFor(creds, target))
+		s.seedTemplateGoals(t, tpl, target)
 		// 项目级约束 + 本批约束：项目约束是「项目默认边界」，每个任务继承一份；
 		// 之后任务里单独增删不回写项目。两批都按 kind+text 去重。
 		if _, err := s.m.PG().CopyProjectConstraintsToTask(pid, t.ExpID); err != nil {
@@ -201,4 +220,30 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		out["failed"] = failed
 	}
 	writeJSON(w, http.StatusCreated, out)
+}
+
+// seedTemplateGoals 把模板预拆解的目标种成 goal 节点（{target} 已替换）。
+// origin='template' 便于事后区分「模板给的」与「模型拆的」。
+func (s *Server) seedTemplateGoals(t *Task, tpl *db.TaskTemplate, target string) {
+	if tpl == nil || len(tpl.Goals) == 0 || t.Store == nil {
+		return
+	}
+	for _, g := range tpl.Goals {
+		text := strings.TrimSpace(strings.ReplaceAll(g.Text, "{target}", target))
+		if text == "" {
+			continue
+		}
+		payload := map[string]any{"text": text}
+		if vc := strings.TrimSpace(g.VulnClass); vc != "" {
+			payload["vulnclass"] = vc
+		}
+		id, err := t.Store.AddNode(db.KindGoal, payload, 0, "open", "template", nil)
+		if err != nil {
+			log.Printf("[batch] task %s 种模板目标失败: %v", t.ID, err)
+			continue
+		}
+		if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
+			_ = t.Store.Link(of, db.RelSpawns, id)
+		}
+	}
 }
