@@ -66,3 +66,40 @@ LIMIT $2`, since, limit)
 	}
 	return out, rows.Err()
 }
+
+// ListRecentActivitySummary 取某任务最近 N 条动作的 摘要（worker + summary），
+// 给审批前自动澄清（V13-CLARIFY）当「规划者的近期上下文」。
+// exploration_id 为空或无记录时返回空切片。
+func (d *DB) ListRecentActivitySummary(explorationID int64, limit int) ([]dbActivitySummary, error) {
+	if explorationID <= 0 {
+		return []dbActivitySummary{}, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := d.Query(`
+SELECT COALESCE(worker,''), COALESCE(summary,'')
+FROM activity
+WHERE exploration_id=$1 AND COALESCE(summary,'') <> ''
+ORDER BY id DESC
+LIMIT $2`, explorationID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]dbActivitySummary, 0, limit)
+	for rows.Next() {
+		var r dbActivitySummary
+		if err := rows.Scan(&r.Worker, &r.Summary); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// dbActivitySummary 是 ListRecentActivitySummary 的行。
+type dbActivitySummary struct {
+	Worker  string
+	Summary string
+}

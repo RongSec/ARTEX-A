@@ -58,11 +58,13 @@ export function ProjectFormDialog({
   const [constraintItems, setConstraintItems] = React.useState<ConstraintItem[]>([]);
   const [owner, setOwner] = React.useState("");
   const [concurrency, setConcurrency] = React.useState("2");
-  const [observer, setObserver] = React.useState(false);
-  const [reader, setReader] = React.useState(false);
-  const [visible, setVisible] = React.useState(false);
+  // 默认勾选（用户口径）：跨任务读者/跨项目读者/读者可视性/子任务都出报告。
+  // 汇总报告（autoReport）仍默认关。编辑模式会被项目当前值回填覆盖。
+  const [observer, setObserver] = React.useState(true);
+  const [reader, setReader] = React.useState(true);
+  const [visible, setVisible] = React.useState(true);
   const [autoReport, setAutoReport] = React.useState(false);
-  const [autoReportTasks, setAutoReportTasks] = React.useState(false);
+  const [autoReportTasks, setAutoReportTasks] = React.useState(true);
   const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
   // 项目默认任务模板（task_templates.id）：只存引用，批量下发时带出。
   const [taskTemplateID, setTaskTemplateID] = React.useState<number | null>(null);
@@ -88,10 +90,12 @@ export function ProjectFormDialog({
       setConstraintItems([]);
       setOwner("");
       setConcurrency("2");
-      setObserver(false);
-      setReader(false);
+      // 新建时重置为默认勾选；编辑模式的回填在下面覆盖这些值。
+      setObserver(true);
+      setReader(true);
+      setVisible(true);
       setAutoReport(false);
-      setAutoReportTasks(false);
+      setAutoReportTasks(true);
       setTemplateId("");
       setTaskTemplateID(null);
       api

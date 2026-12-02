@@ -603,11 +603,11 @@ func (s *Server) interceptGetPlatformScope(w http.ResponseWriter, r *http.Reques
 	effective := append([]string{}, detected...)
 	effective = append(effective, extra...)
 	writeJSON(w, 200, map[string]any{
-		"detected_ips":   detected,          // 自动探测（只读）
-		"extra_ips":      extra,             // 用户额外配置
-		"ports":          ports,             // 空=用默认 8801/8787/8802
-		"default_ports":  intercept.DefaultPlatformPorts(),
-		"effective_ips":  dedupeStrings(effective),
+		"detected_ips":     detected, // 自动探测（只读）
+		"extra_ips":        extra,    // 用户额外配置
+		"ports":            ports,    // 空=用默认 8801/8787/8802
+		"default_ports":    intercept.DefaultPlatformPorts(),
+		"effective_ips":    dedupeStrings(effective),
 		"placeholder_ip":   "{{PLATFORM_IPS}}",
 		"placeholder_port": "{{PLATFORM_PORTS}}",
 	})
@@ -654,4 +654,61 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+// wireInterceptClarifier 装配「审批前自动澄清」回调（V13-CLARIFY）。
+//
+// pending 产生后由 intercept 包并行调用：拿着待审操作去问对应任务的规划者——
+// 你在干什么 / 为什么这么干 / 正在修改什么。规划者侧有铁律（如实、不淡化、
+// 可审计，见 intercept.DefaultClarifyPrompt），回答 JSON 化：
+//   - answered 且 verdict=allow → 拦截层直接放行（decision_source=model）
+//   - answered 但 verdict=ask_human → 澄清写进 pending 行，人工审批卡可见
+//   - answered=false / 超时 / 失败 → 什么都不做，原人工/超时路径照旧
+//
+// 不是新造审批链：只在 pending → 人工 之间加一个分支，轮子还是那套。
+func (s *Server) wireInterceptClarifier() {
+	s.m.interceptor.SetClarifier(func(ctx context.Context, pendingID int64, taskID, agentName, toolName string, input []byte, reason string) intercept.ClarifyResult {
+		// 任务上下文：目标全文 + 描述 + 最近动作摘要（规划者视角的最小集）。
+		var goal, desc, activityBlock string
+		if t, ok := s.m.Task(taskID); ok && t != nil {
+			goal, desc = t.Goal, t.Description
+			if acts, err := s.m.PG().ListRecentActivitySummary(t.ExpID, 20); err == nil {
+				var b strings.Builder
+				for _, a := range acts {
+					b.WriteString("- [" + a.Worker + "] " + a.Summary + "\n")
+				}
+				activityBlock = b.String()
+			}
+		}
+		if goal == "" && desc == "" && activityBlock == "" {
+			return intercept.ClarifyResult{} // 无上下文可问：直接回落人工
+		}
+
+		profileID := int64(0)
+		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+			profileID = p.ID
+		}
+		if profileID == 0 {
+			return intercept.ClarifyResult{}
+		}
+		prov, _, ok := s.providerForProfile(profileID)
+		if !ok {
+			return intercept.ClarifyResult{}
+		}
+		ctx = llmrec.WithWorker(ctx, "intercept-clarify")
+
+		prompt := intercept.DefaultClarifyPrompt
+		if v, has, err := s.m.pg.GetSetting("llm_clarify_prompt"); err == nil && has && strings.TrimSpace(v) != "" {
+			prompt = v
+		}
+		prompt += intercept.ClarifyIronTail
+
+		user := "【任务目标】\n" + goal + "\n\n【任务描述】\n" + desc + "\n\n【最近动作摘要】\n" + activityBlock +
+			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
+		text, err := streamCollectText(ctx, prov, prompt, user)
+		if err != nil {
+			return intercept.ClarifyResult{}
+		}
+		return intercept.ParseClarify(text)
+	})
 }

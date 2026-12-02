@@ -1637,6 +1637,15 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  /** V13-CLARIFY：审批前「问规划者」的澄清问答（自动澄清分支写入）。 */
+  clarification?: {
+    what: string;
+    why: string;
+    changing: string;
+    in_scope: boolean;
+    evidence?: string;
+    verdict: "allow" | "ask_human";
+  };
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;

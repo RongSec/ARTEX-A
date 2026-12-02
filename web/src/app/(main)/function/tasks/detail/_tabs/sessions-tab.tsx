@@ -699,8 +699,13 @@ function ReaderTracePanel({
   const all = (isTask ? traces?.cross_task : traces?.cross_project) ?? [];
   // 审计分两块：已决（采纳/舍弃）与候选。候选只有 SQL 命中分，没有 LLM 相关性分；
   // 用户要求「所有候选的评分和是否采纳都能看到」，所以候选单独一组展示，不混进已决。
-  const list = all.filter((item) => item.decision !== "candidate");
-  const candidates = all.filter((item) => item.decision === "candidate");
+  // 方向拆两个页签（用户口径）：「本任务借鉴了对方」/「对方借鉴了本任务」分开看。
+  const [direction, setDirection] = React.useState<"out" | "in">("out");
+  const allDir = all.filter((item) =>
+    direction === "out" ? item.direction === "out" : item.direction === "in",
+  );
+  const list = allDir.filter((item) => item.decision !== "candidate");
+  const candidates = allDir.filter((item) => item.decision === "candidate");
   const runs = traces?.runs ?? [];
   const drills = traces?.drills ?? [];
 
@@ -727,12 +732,30 @@ function ReaderTracePanel({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+        <div className="flex min-w-0 flex-col gap-2">
           <h3 className="text-sm font-medium">{isTask ? "跨任务借鉴记录" : "跨项目借鉴记录"}</h3>
-          <p className="text-muted-foreground mt-0.5 text-xs">
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { v: "out", label: "本任务借鉴了对方" },
+                { v: "in", label: "对方借鉴了本任务" },
+              ] as const
+            ).map((t) => (
+              <Button
+                key={t.v}
+                size="sm"
+                variant={direction === t.v ? "secondary" : "ghost"}
+                className="h-6 px-2 text-xs"
+                onClick={() => setDirection(t.v)}
+              >
+                {t.label}
+              </Button>
+            ))}
+          </div>
+          <p className="text-muted-foreground text-xs">
             {isTask
-              ? "本项目内任务小结的借鉴关系：本任务借鉴了对方，或对方借鉴了本任务。只展示已决记录。"
-              : "其它项目任务小结的借鉴关系：本任务借鉴了对方，或对方借鉴了本任务。只展示已决记录。"}
+              ? "本项目内任务小结的借鉴关系，按方向分开展示。只展示已决记录。"
+              : "其它项目任务小结的借鉴关系，按方向分开展示。只展示已决记录。"}
           </p>
         </div>
         <Button size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs" onClick={onRetry} disabled={loading}>

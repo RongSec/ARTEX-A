@@ -153,6 +153,7 @@ type Interceptor struct {
 	enabledTools  map[string]bool // nil means not loaded yet
 	pending       *pendingManager
 	reviewer      Reviewer                       // nil = LLM fallback judge not wired
+	clarifier     Clarifier                      // nil = 审批前自动澄清分支关闭（见 clarify.go）
 	externalTools map[string]externalToolVerdict // 工具是否必须送判官（TTL 60s，见 tool_external.go）
 }
 
@@ -907,6 +908,14 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	i.bindResult(ctx, pendingID, audit)
 	ch := i.pending.add(pendingID)
 	defer i.pending.remove(pendingID)
+	// V13-CLARIFY：自动澄清分支——需要人审批的，先由审批者问规划者（并行），
+	// 能判明的直接放行，判不明的把澄清写进 pending 行后继续走人工。
+	// 失败/关闭时零行为，原人工/超时路径不受影响。
+	if i.ClarifyEnabled() {
+		if c := i.clarifier; c != nil {
+			go i.autoClarify(ctx, pendingID, dec, taskID, agentName, toolName, input, ch, taskEmit)
+		}
+	}
 	// Polling clients can decide after INSERT commits but before the channel is
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.

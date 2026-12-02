@@ -325,6 +325,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	s.wireInterceptClarifier() // V13-CLARIFY:pending→人工 之间的「问规划者」澄清分支
 	return s
 }
 

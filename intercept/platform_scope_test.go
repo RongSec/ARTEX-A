@@ -49,7 +49,6 @@ func TestExpandPlatformPlaceholdersNeverMatchesEverything(t *testing.T) {
 	}
 }
 
-
 // TestProcessEnvironPrecision 钉死用户指出的误拦：/proc/self/environ 是 agent
 // 自己的环境，不该拦；/proc/<pid>/environ 才是别人的。
 func TestProcessEnvironPrecision(t *testing.T) {

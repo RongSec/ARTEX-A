@@ -112,3 +112,14 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 		id, runID, toolUseID, patch)
 	return err
 }
+
+// AppendInterceptAuditField 把一段 JSON 对象合并进 pending 行的 audit 字段。
+// 审批前的自动澄清（V13-CLARIFY）用它把「问规划者」的问答写进行内，人工审批卡
+// 与历史列表都能看到。幂等无害：多次合并只是追加键。
+func (d *DB) AppendInterceptAuditField(id int, patch json.RawMessage) error {
+	if id <= 0 || len(patch) == 0 {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE intercept_pending SET audit=audit || $2::jsonb WHERE id=$1`, id, []byte(patch))
+	return err
+}

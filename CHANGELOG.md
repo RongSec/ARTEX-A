@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.73] - 2026-12-02
+
+### 安全口径修正：发现 ≠ 授权
+
+- **insert_assets 不再自动写 task_scope**：worker 扫到/连到的新主机只进资产清单
+  （情报/交接），授权边界不跟着长——修复「发现的主机被自动纳入范围导致测试越出
+  初始授权」的问题。要测范围外主机必须由规划者显式调 add_task_scope（写 reason）。
+  保留：意图 asset_ids 的自动纳入（规划者点名要测 = 显式授权）。
+- add_task_scope 工具描述同步改口径；insert_assets 描述加「登记≠授权」。
+
+### V13-CLARIFY：审批前的自动澄清分支
+
+- pending 产生后**并行**问对应任务的规划者（你在干什么/为什么/在改什么/是否在范围内），
+  三条铁律内置且不可被提示词编辑掉：如实（答不上来=无法判定）、不淡化（超范围必须
+  承认）、可审计（evidence 引用原文）。
+  - verdict=allow 且 in_scope → 自动放行（decision_source=model，reason=自动澄清放行）
+  - verdict=ask_human / answered=false / 超时 150s → 原人工/超时路径照旧
+  - 澄清问答写进 pending 行 audit 与任务会话流，人工审批卡展示四问+结论
+- 开关 `intercept_clarify_enabled`（默认开），提示词可用 `llm_clarify_prompt` 覆盖
+  （铁律尾巴代码追加，防编辑）。
+- 单测 TestParseClarify（解析/兜底/非法 verdict）。
+
+### UI
+
+- 项目创建默认勾选：跨任务读者 / 跨项目读者 / 读者可视性 / 子任务都出报告
+  （汇总报告仍默认关；编辑模式按项目实际值回填）。
+- 借鉴记录拆方向页签：「本任务借鉴了对方」/「对方借鉴了本任务」两个按钮切换。
+
 ## [v0.3.16-hs.72] - 2026-12-02
 
 ### 优化（搜索 / 跳页 / 归档重排）

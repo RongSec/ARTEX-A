@@ -375,6 +375,33 @@ export function ApprovalDetail({
             {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
           </p>
           {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
+          {audit?.clarification ? (
+            <div className="rounded-lg border bg-muted/30 p-3 text-xs">
+              <p className="font-medium">规划者澄清（自动澄清分支：能判明则自动放行，判不明转人工）</p>
+              <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
+                <dt className="text-muted-foreground">在干什么</dt>
+                <dd className="break-words">{audit.clarification.what || "—"}</dd>
+                <dt className="text-muted-foreground">为什么</dt>
+                <dd className="break-words">{audit.clarification.why || "—"}</dd>
+                <dt className="text-muted-foreground">在改什么</dt>
+                <dd className="break-words">{audit.clarification.changing || "—"}</dd>
+                <dt className="text-muted-foreground">范围内</dt>
+                <dd>{audit.clarification.in_scope ? "是" : "否"}</dd>
+                {audit.clarification.evidence ? (
+                  <>
+                    <dt className="text-muted-foreground">依据</dt>
+                    <dd className="break-words">{audit.clarification.evidence}</dd>
+                  </>
+                ) : null}
+                <dt className="text-muted-foreground">结论</dt>
+                <dd>
+                  {audit.clarification.verdict === "allow"
+                    ? "规划者能说明且在范围内 → 已自动放行"
+                    : "规划者说明不清或超范围 → 转人工审批"}
+                </dd>
+              </dl>
+            </div>
+          ) : null}
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
             <dt className="text-muted-foreground">来源</dt>
