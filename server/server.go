@@ -322,6 +322,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	// 启动恢复：补发未完成漏洞报告 + 清理中断的报告 job（2026-12-03）。
+	go s.reviveReporterBacklog()
+	go s.sweepStaleReportJobs()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定

@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.86] - 2026-12-03
+
+### 启动恢复：reporter 补发 + 中断报告清理
+
+- **reviveReporterBacklog**：启动时对「有 findings 但 report 为空」的漏洞补发
+  report_finding 触发事件（INSERT activity，30 分钟内同 finding 去重）——
+  部署重启杀掉触发会话后不再丢报告补写，且不重跑已完成的（不重置全局水位）。
+- **sweepStaleReportJobs**：启动时把上次进程中断留下的 running 报告 job 标
+  failed（"服务重启中断，请重新生成"）——此前它们会永远停在「生成中」。
+- 判官/任务不受此问题影响（判官同步调用；任务有 restoreTaskRuntimes 完整恢复）；
+  澄清 goroutine 重启丢一次，pending 留人工队列（无害，不自动重试）。
+
 ## [v0.3.16-hs.85] - 2026-12-03
 
 ### 修复：审批详情四问看不到（scan 列错位）
