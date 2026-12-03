@@ -225,7 +225,7 @@ export function ReportArchiveSection() {
   const downloadSelected = async () => {
     const ids = [...checked].filter((id) => id < TASK_OFFSET);
     if (ids.length === 0) {
-      toast.error("请先勾选要导出的报告");
+      toast.error([...checked].length > 0 ? "所选任务暂无报告可导出（请先重新生成）" : "请先勾选要导出的报告");
       return;
     }
     setDownloading(true);
@@ -271,8 +271,12 @@ export function ReportArchiveSection() {
     }
     setRegenerating(true);
     try {
-      const res = await api.regenerateReportsBatch(reportIDs);
-      // 无报告的任务条目：按任务 findings 直接建新 job（scope=task）。
+      // 有报告 → 复用原 job 重跑；无报告任务 → 按 findings 建新 job。两者都为
+      // 空时才报错——reportIDs 为空时**不能**调 regenerate（后端会 400）。
+      const res =
+        reportIDs.length > 0
+          ? await api.regenerateReportsBatch(reportIDs)
+          : { queued: [] as number[], failed: [] as { id: number; error: string }[] };
       const gen = taskIDs.length > 0 ? await api.generateTaskReports(taskIDs) : { queued: [], failed: [] };
       for (const f of [...res.failed, ...gen.failed]) toast.error(`#${f.id} 生成失败：${f.error}`);
       res.queued.push(...gen.queued);
