@@ -293,7 +293,7 @@ def _proof_blocks(finding):
     steps = rp.get("steps") or []
     if not steps:
         md = str(finding.get("report_md") or "").strip()
-        return [("text", _md_to_plain(md) if md else "（暂无逐字复现证据，请补充后重新生成）")]
+        return [("text", _md_proof_section(md) if md else "（暂无逐字复现证据，请补充后重新生成）")]
 
     blocks = []
     if rp.get("entry_point"):
@@ -322,6 +322,43 @@ def _proof_blocks(finding):
 def _proof_text(finding):
     """漏洞证明纯文本（不含插图）：块序列里 text 段的拼接。"""
     return "".join(str(v) for k, v in _proof_blocks(finding) if k == "text").strip()
+
+
+# 证明段落允许的 Markdown 章节（按标题关键词匹配）。切割点之后的章节一律丢弃，
+# 避免「修复建议/危害分析/根因」在漏洞证明单元格里二次出现。
+_PROOF_SECTION_HINTS = ("复现", "证据", "poc", "验证", "步骤")
+_PROOF_STOP_HINTS = ("修复建议", "修复方案", "修复措施", "加固建议", "处置建议",
+                     "整改建议", "危害", "影响与危害", "风险影响", "根因", "概述", "备注")
+
+# 工具侧元信息：证据绑定计数/版本号，不属于报告正文。
+_META_LINE_RE = re.compile(r"证据已绑定|version=\d+|report_version=\d+")
+
+
+def _md_proof_section(md):
+    """从详细报告 Markdown 里只取「复现/证据」章节，剥掉其余章节与元信息行。"""
+    lines = str(md or "").splitlines()
+    out, keep = [], True
+    for raw in lines:
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("# ").strip().lower()
+            if any(h in title for h in _PROOF_STOP_HINTS):
+                keep = False
+                continue
+            if any(h in title for h in _PROOF_SECTION_HINTS) or not title:
+                keep = True
+                continue
+            # 其它章节（如「受影响范围」）不进证明正文，但继续扫描后续可能的
+            # 复现/证据章节，所以这里只跳过该章节的标题行。
+            keep = False
+            continue
+        if _META_LINE_RE.search(stripped):
+            continue
+        if keep:
+            out.append(line)
+    text = "\n".join(out).strip()
+    return text if text.strip() else _md_to_plain(md)
 
 
 def _md_to_plain(md):
@@ -390,6 +427,54 @@ def _fill_cover_date(doc, generated_at):
         if re.fullmatch(r"\s*\d{4}年\d{1,2}月\d{1,2}日\s*", p.text or ""):
             _set_para_text(p, date_text)
             return
+
+
+# 审阅/修订/检测时间里的静态日期：模板原件写死 2026年8月17日，填充时必须
+# 刷成报告生成当天（用户口径 2026-12-03）。只改这三处已定位的位置，不动正文。
+_DATE_RE = re.compile(r"\d{4}年\d{1,2}月\d{1,2}日")
+
+
+def _fill_report_dates(doc, generated_at):
+    date_text = _fmt_date(generated_at)
+    if not date_text:
+        return
+    for table in doc.tables:
+        header_texts = []
+        for row in table.rows:
+            header_texts.extend(c.text.strip() for c in _unique_cells(row))
+        # 文档审阅信息：列「审阅时间」；文档修订信息：列「日期」。
+        if "审阅时间" in header_texts:
+            _replace_date_column(table, "审阅时间", date_text)
+        if "日期" in header_texts and "作者" in header_texts:
+            _replace_date_column(table, "日期", date_text)
+    # 1.4 检测时间：「系统测试时间：YYYY年M月D日」
+    for p in _iter_body_paragraphs(doc):
+        text = p.text or ""
+        if text.strip().startswith("系统测试时间") and _DATE_RE.search(text):
+            _set_para_text(p, _DATE_RE.sub(date_text, text, count=1))
+
+
+def _replace_date_column(table, header_label, date_text):
+    """把某表头列下方的日期单元格统一替换为 date_text。"""
+    col_idx = None
+    for row in table.rows:
+        cells = _unique_cells(row)
+        for i, c in enumerate(cells):
+            if c.text.strip() == header_label:
+                col_idx = i
+                break
+        if col_idx is not None:
+            break
+    if col_idx is None:
+        return
+    for row in table.rows:
+        cells = _unique_cells(row)
+        if col_idx >= len(cells):
+            continue
+        cell = cells[col_idx]
+        txt = cell.text.strip()
+        if _DATE_RE.search(txt) and txt != header_label:
+            _set_cell_text(cell, _DATE_RE.sub(date_text, txt, count=1))
 
 
 def _fill_info_table(doc, data, system_name):
@@ -461,7 +546,9 @@ def _fill_detail_table(doc, findings, system_name):
         cells = _unique_cells(table.rows[-1])
         values = [
             i + 1,
-            f.get("asset") or system_name,
+            # 系统名称列用「系统名」，不用 finding.asset（资产 label 常是 URL，
+            # 用户口径 2026-12-03：这列要写系统名而不是地址）。
+            system_name,
             f.get("name") or "未分类",
             _sev_label(f.get("severity")),
         ]
@@ -584,8 +671,10 @@ def _add_picture_paragraph(cell, img, figure_no=0):
 
 
 # 报文文本框（V9-SHOT5）：浅灰底 + 0.5pt 细边框 + 等宽字体，和正文区分开。
-PACKET_FILL = "F6F7F9"
-PACKET_BORDER = "D5DBE3"
+# 2026-12-03：原底纹/边框过淡，用户反馈「文本框没生效」——加深到肉眼可辨、
+# 打印也不失真的程度（浅灰底 + 中灰 1pt 细框）。
+PACKET_FILL = "EDF0F5"
+PACKET_BORDER = "9AA5B1"
 PACKET_FONT = "Consolas"
 PACKET_SIZE_PT = 9.0
 
@@ -819,6 +908,7 @@ def fill(template_path, data, output_path):
     _fill_cover_title(doc, data, system_name)
     _replace_system_name(doc, system_name)
     _fill_cover_date(doc, data.get("generated_at"))
+    _fill_report_dates(doc, data.get("generated_at"))
     _fill_info_table(doc, data, system_name)
     _fill_targets_table(doc, data, system_name)
     _fill_stats_table(doc, findings)
