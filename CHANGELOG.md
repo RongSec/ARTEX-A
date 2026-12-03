@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.94] - 2026-12-03
+
+### 方案 A：报告模板 skill 随包携带 docx 原件
+
+- 导出（to-skill）：模板原件复制到 `<skill>/assets/<文件名>`，template.json 新增
+  `docx_file` 字段；复制失败只告警不影响配置导出。
+- 导入（from-skill）：读 docx_file（限定在 skill 目录内，防穿越）→ 落盘到
+  `data/templates/<skill>-<文件名>.docx` → draft.docx_path 带回，前端导入时
+  自动写进模板（前端已支持）。
+- 此前 skill 只带配置不带原件，跨机导入后报告降级为「按章节重建」、版式丢失。
+- 实测：导出后 assets/1-xx系统渗透测试报告.docx（71625B）+ docx_file ✓；
+  from-skill 返回 templates/<skill>-<文件名>.docx 且文件已落盘 ✓。
+
 ## [v0.3.16-hs.93] - 2026-12-03
 
 ### 报告模板填充（template_filler）五项修复

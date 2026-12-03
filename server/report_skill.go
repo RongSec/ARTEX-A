@@ -77,6 +77,10 @@ type reportSkillTemplateView struct {
 	Personnel   json.RawMessage    `json:"personnel"`
 	CVSSEnabled bool               `json:"cvss_enabled"`
 	Remark      string             `json:"remark"`
+	// DocxFile 是随 skill 一起导出的模板原件相对路径（assets/xxx.docx）。
+	// 用户口径 2026-12-03：此前 skill 只带配置不带原件，跨机导入后报告降级为
+	// 「按章节重建」、版式全丢——原件必须随包走。
+	DocxFile string `json:"docx_file,omitempty"`
 }
 
 // skillSlugFor 把模板名规范成 skill 目录名（设计 §1.2F：纯 ASCII 才用名称
@@ -197,6 +201,22 @@ func (s *Server) reportTemplateToSkill(w http.ResponseWriter, r *http.Request) {
 		Name: t.Name, OutputLang: t.OutputLang, Skeleton: t.Skeleton,
 		Style: t.Style, Prompts: t.Prompts, Issuer: t.Issuer,
 		Personnel: t.Personnel, CVSSEnabled: t.CVSSEnabled, Remark: t.Remark,
+	}
+	// 模板原件随 skill 一起导出（assets/<文件名>）：没有它，导入方只能按章节
+	// 重建，版式会丢。复制失败只告警，不影响配置导出。
+	if rel := strings.TrimSpace(t.DocxPath); rel != "" {
+		src := filepath.Join(s.m.dir, filepath.FromSlash(rel))
+		if fi, statErr := os.Stat(src); statErr == nil && !fi.IsDir() {
+			assetsDir := filepath.Join(dir, "assets")
+			if err := os.MkdirAll(assetsDir, 0o755); err == nil {
+				base := filepath.Base(src)
+				if err := copyFile(src, filepath.Join(assetsDir, base)); err == nil {
+					view.DocxFile = "assets/" + base
+				} else {
+					log.Printf("[report-skill] 复制模板原件失败: %v", err)
+				}
+			}
+		}
 	}
 	tmplJSON, err := json.MarshalIndent(view, "", "  ")
 	if err != nil {
@@ -546,9 +566,32 @@ func (s *Server) reportTemplateFromSkill(w http.ResponseWriter, r *http.Request)
 	} else if !strings.Contains(remark, marker) {
 		remark += "；" + marker
 	}
+	// 原件随包落盘：复制到 dataDir/templates/<skill>-<文件名>，draft 里带回
+	// docx_path（前端导入时会写进模板）。源路径限定在 skill 目录内，防穿越。
+	importedDocx := ""
+	if rel := strings.TrimSpace(v.DocxFile); rel != "" {
+		src := filepath.Join(dir, filepath.FromSlash(rel))
+		if abs, aerr := filepath.Abs(src); aerr == nil {
+			root, _ := filepath.Abs(dir)
+			if strings.HasPrefix(abs, root+string(os.PathSeparator)) {
+				if fi, statErr := os.Stat(abs); statErr == nil && !fi.IsDir() {
+					tdir := filepath.Join(s.m.dir, "templates")
+					if err := os.MkdirAll(tdir, 0o755); err == nil {
+						dstName := name + "-" + filepath.Base(abs)
+						if err := copyFile(abs, filepath.Join(tdir, dstName)); err == nil {
+							importedDocx = filepath.ToSlash(filepath.Join("templates", dstName))
+						} else {
+							log.Printf("[report-skill] 落盘模板原件失败: %v", err)
+						}
+					}
+				}
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"draft": map[string]any{
 			"name":         v.Name,
+			"docx_path":    importedDocx,
 			"output_lang":  v.OutputLang,
 			"skeleton":     v.Skeleton,
 			"style":        v.Style,
