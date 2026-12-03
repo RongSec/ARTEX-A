@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.81] - 2026-12-03
+
+### 修复：LLM 性能卡「该窗口内没有模型调用」
+
+- series SQL 内联 bucket 时括号不平衡（(floor(...)/75*75)::bigint 少一层闭合）
+  → API 500 → 卡片空。修正为 (floor(...)/75)*75。
+- **排查发现更深一层**：清库+id 归零时 scheduler_state 水位没清——
+  last_toolcall_id=153506 远大于清库后 activity max（83327）→ reporter 的
+  on_tool_call 触发器（report_finding）永远不 fire → 120 个 finding 的
+  report 列全空 → 报告没有影响/修复建议。已重置全部水位
+  （last_toolcall_id/last_finding_id/last_projgraph_id/last_intel_rev/
+  last_taskcreate_id/fired_goals），reporter 并发 5 补写历史报告。
+- 教训：TRUNCATE 业务表必须连 scheduler_state 水位一起清。
+
 ## [v0.3.16-hs.80] - 2026-12-02
 
 ### 凭据「显示完整」+ 报告脱敏约束

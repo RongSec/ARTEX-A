@@ -194,7 +194,7 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, args...)
 		seriesArgs = append(seriesArgs, pn)
 	}
 	srows, err := d.QueryContext(ctx, `
-SELECT (floor(extract(epoch from ts)/`+bucketLiteral+`*`+bucketLiteral+`)::bigint AS b,
+SELECT (floor(extract(epoch from ts)/`+bucketLiteral+`)*`+bucketLiteral+`)::bigint AS b,
        count(*),
        count(*) FILTER (WHERE error <> ''),
        COALESCE(sum(input_tokens+output_tokens),0),
