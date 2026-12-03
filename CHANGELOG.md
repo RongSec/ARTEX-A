@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.88] - 2026-12-03
+
+### 修复部署后「看不到改动」：静态资源缓存策略
+
+- 内嵌 SPA 此前无 Cache-Control，浏览器按启发式缓存 HTML——部署后浏览器
+  仍加载旧 HTML/旧 chunk，用户看到的是旧界面（2026-12-03 实测）。
+- 现在：`_next/static/*`（hash 资源）→ max-age=31536000 immutable；
+  其余（HTML/路由页）→ no-cache, must-revalidate。部署后无需手动强刷。
+
 ## [v0.3.16-hs.87] - 2026-12-03
 
 ### 归档页：删报告后任务条目可见可勾选

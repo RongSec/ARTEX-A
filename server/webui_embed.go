@@ -35,6 +35,15 @@ func (s *Server) webuiHandler() http.Handler {
 		// 2) route dir → <p>/index.html (trailingSlash export)
 		// 3) <p>.html
 		// 4) SPA 兜底 → index.html（交给客户端路由）
+		//
+		// 缓存策略（用户口径 2026-12-03「部署后看不到改动」）：hash 命名的
+		// _next/static 资源长缓存；**HTML 一律 no-cache**——否则浏览器按启发式
+		// 缓存旧 HTML，部署后用户看到的还是旧页面（且旧 chunk 已被替换）。
+		if strings.HasPrefix(p, "_next/static/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		}
 		for _, cand := range []string{p, p + "/index.html", p + ".html"} {
 			if serveFileIfExists(w, r, root, cand) {
 				return
