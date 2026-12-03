@@ -202,9 +202,12 @@ class Builder:
         return p
 
     def body(self, text):
-        """正文段：仿宋 12pt、首行缩进 2 字符（规范①）。"""
+        """正文段：仿宋 12pt、首行缩进 2 字符（规范①）。
+
+        显式左对齐（用户口径 2026-12-03）：继承模板样式的两端对齐会把
+        「入口点：POST」这类短行拉伸出大空隙，观感差，一律左对齐。"""
         s = self.s
-        return self.para(text, size=s["body_size"],
+        return self.para(text, size=s["body_size"], align=WD_ALIGN_PARAGRAPH.LEFT,
                          indent=(s["body_size"] * 2) if s["first_line_indent"] else None)
 
     def h1(self, text):
@@ -227,24 +230,62 @@ class Builder:
             r.font.color.rgb = RGBColor(0, 0, 0)
         return p
 
-    def code_block(self, code):
-        """request/response 等宽代码块段落（规范③）：灰底、逐字不省略。"""
+    def code_block(self, code, title=None):
+        """request/response 报文框（样式二，用户口径 2026-12-03）：
+        1x2 表格实现「灰底标题条 + 白底等宽正文」的细线文本框，替代旧灰底段落。
+        左对齐、行距 1.0、逐字不省略。V9-SHOT 自动补渲截图已停用（截图由
+        用户自行提供时走 images 通道），报文证据统一走这里。"""
         s = self.s
-        p = self.doc.add_paragraph()
-        pf = p.paragraph_format
-        pf.line_spacing = 1.0
-        pf.left_indent = Cm(0.5)
-        shd = OxmlElement("w:shd")
-        shd.set(qn("w:val"), "clear")
-        shd.set(qn("w:color"), "auto")
-        shd.set(qn("w:fill"), s["code_bg"])
-        p._p.get_or_add_pPr().append(shd)
-        for i, line in enumerate(str(code).split("\n")):
+        t = self.doc.add_table(rows=2, cols=1)
+        t.alignment = WD_TABLE_ALIGNMENT.LEFT
+        tbl = t._tbl
+        # 全宽
+        tblPr = tbl.tblPr
+        w = OxmlElement("w:tblW")
+        w.set(qn("w:w"), "5000")
+        w.set(qn("w:type"), "pct")
+        tblPr.append(w)
+        # 细灰边框
+        borders = OxmlElement("w:tblBorders")
+        for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            e = OxmlElement("w:" + side)
+            e.set(qn("w:val"), "single")
+            e.set(qn("w:sz"), "4")
+            e.set(qn("w:space"), "0")
+            e.set(qn("w:color"), "999999")
+            borders.append(e)
+        tblPr.append(borders)
+        # 标题条（浅灰底）
+        c0 = t.cell(0, 0)
+        shd0 = OxmlElement("w:shd")
+        shd0.set(qn("w:val"), "clear")
+        shd0.set(qn("w:color"), "auto")
+        shd0.set(qn("w:fill"), "EFEFEF")
+        c0._tc.get_or_add_tcPr().append(shd0)
+        p0 = c0.paragraphs[0]
+        p0.paragraph_format.line_spacing = 1.0
+        r0 = p0.add_run(title or "报文")
+        self._fmt_run(r0, size=9, bold=True)
+        # 内容（白底、等宽、逐字）
+        c1 = t.cell(1, 0)
+        p1 = c1.paragraphs[0]
+        p1.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        p1.paragraph_format.line_spacing = 1.0
+        lines = str(code).split("\n")
+        for i, line in enumerate(lines):
             if i > 0:
-                p.add_run().add_break()
-            r = p.add_run(line)
+                p1.add_run().add_break()
+            r = p1.add_run(line)
             self._fmt_run(r, size=s["code_size"], mono=True)
-        return p
+        # 表后留空段，避免连续框贴死
+        sp = self.doc.add_paragraph()
+        sp.paragraph_format.space_after = Pt(2)
+        sp.paragraph_format.line_spacing = 1.0
+        for r_ in sp.runs:
+            pass
+        sp.add_run("")
+        self._fmt_run(sp.runs[-1] if sp.runs else sp.add_run(""), size=4)
+        return t
 
     def empty(self, n=1):
         # 防御：样式表里的空段数可能是字符串或 float（JSON 数字解析结果），
@@ -444,9 +485,9 @@ class Builder:
                 desc = st.get("expected") or st.get("proves") or ""
                 self.body("步骤{0}{1}".format(i + 1, "：{0}".format(desc) if desc else ""))
                 if st.get("request"):
-                    self.code_block(st["request"])
+                    self.code_block(st["request"], title="请求 / Request")
                 if st.get("response"):
-                    self.code_block(st["response"])
+                    self.code_block(st["response"], title="响应 / Response")
                 # 证据图按 step_index 穿插（step_index 从 1 计，0=漏洞级）。
                 for img in v.get("images") or []:
                     if img.get("step_index") == i + 1 or (i == 0 and img.get("step_index") == 0):
@@ -456,7 +497,7 @@ class Builder:
             # 保留逐字内容；不引入 MD 富渲染以保持交付规范一致性）。
             for block in _md_to_plain_blocks(v["report_md"]):
                 if block.startswith("```"):
-                    self.code_block(block.strip("` \n"))
+                    self.code_block(block.strip("` \n"), title="输出 / Output")
                 else:
                     self.body(block)
         else:
