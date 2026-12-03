@@ -45,6 +45,11 @@ func tplScriptRel(t *db.ReportTemplate) string {
 	if p := strings.TrimSpace(t.ScriptPath); p != "" {
 		return p
 	}
+	// 用户口径：脚本存到「对应 skill 同目录」——模板已蒸馏过 skill 就放在
+	// skills/<skill>/build_report.py（随 skill 一起迁移/备份）。
+	if sk := strings.TrimSpace(t.SkillName); sk != "" {
+		return filepath.ToSlash(filepath.Join("skills", sk, tplScriptFileName))
+	}
 	return filepath.ToSlash(filepath.Join("skills", fmt.Sprintf("report-t%d", t.ID), tplScriptFileName))
 }
 
@@ -214,8 +219,10 @@ func (s *Server) reportTemplateChatScript(w http.ResponseWriter, r *http.Request
 		return
 	}
 	next := ""
+	appliedN := 0
 	if edited, n := applyScriptEdits(current, text); edited != "" {
 		next = edited
+		appliedN = n
 		log.Printf("[report-script] tpl=%d 应用编辑指令 %d 处", t.ID, n)
 	} else {
 		next = extractPythonBlock(text)
@@ -229,10 +236,16 @@ func (s *Server) reportTemplateChatScript(w http.ResponseWriter, r *http.Request
 		writeErr(w, 502, "模型没有返回可用的脚本代码，请换个说法再试")
 		return
 	}
-	writeJSON(w, 200, map[string]any{
-		"content": next, "model": model,
-		"note": strings.TrimSpace(stripPythonBlock(text))[:minInt(len(stripPythonBlock(text)), 600)],
-	})
+	// note 只给一句人话（模型自带的解释性文字可能有，但不要把 edits JSON 原样
+	// 丢给用户看）：应用了几处修改。
+	note := fmt.Sprintf("已应用 %d 处修改（未保存，可预览后保存）", appliedN)
+	if appliedN == 0 {
+		note = strings.TrimSpace(stripJSONBlock(stripPythonBlock(text)))
+		if len(note) > 400 {
+			note = note[:400]
+		}
+	}
+	writeJSON(w, 200, map[string]any{"content": next, "model": model, "note": note})
 }
 
 // POST /api/report-templates/{id}/script/preview  body {task_id?, script?}
@@ -355,6 +368,12 @@ func extractPythonBlock(text string) string {
 		return t
 	}
 	return ""
+}
+
+// stripJSONBlock 去掉 json 代码块（避免把编辑指令原样展示给用户）。
+func stripJSONBlock(text string) string {
+	re := regexp.MustCompile("(?is)````(?:json)?\\s*\\r?\\n.*?````")
+	return re.ReplaceAllString(text, "")
 }
 
 // stripPythonBlock 去掉代码块，保留模型的说明文字（前端提示用）。

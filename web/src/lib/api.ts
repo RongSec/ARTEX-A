@@ -1882,6 +1882,48 @@ export const api = {
   // V9-RPT2：批量重新生成（复用生成管道；失败报告也允许）。
   regenerateReportsBatch: (ids: number[]) =>
     post<ReportRegenerateBatchResult>("/reports/regenerate-batch", { report_ids: ids }),
+  /** 读模板专属渲染脚本（首次访问由服务端用内置渲染器初始化）。 */
+  reportTemplateScript: (id: number) =>
+    get<{ path: string; abs_path: string; content: string; bytes: number; updated_at?: string }>(
+      `/report-templates/${id}/script`,
+    ),
+  /** 保存模板脚本（写入 skill 同目录，旧版自动备份）。 */
+  reportTemplateSaveScript: (id: number, content: string) =>
+    http<{ ok: boolean; path: string; backup?: string; bytes: number }>(`/report-templates/${id}/script`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+  /** 对话改脚本：LLM 只回替换片段，服务端应用后返回完整新脚本（不落盘）。 */
+  reportTemplateChatScript: (id: number, message: string, current?: string) =>
+    post<{ content: string; model?: string; note?: string }>(`/report-templates/${id}/script/chat`, {
+      message,
+      current,
+    }),
+  /** 用（未保存的）脚本试渲染 → PDF blob（服务端临时目录，不保留文件）。 */
+  reportTemplatePreviewScript: async (id: number, body: { script?: string; task_id?: number }) => {
+    if (MOCK) throw new Error("mock 模式不支持脚本预览");
+    const token = getToken();
+    const r = await fetch(`/api/report-templates/${id}/script/preview`, {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+      let msg = `预览失败（HTTP ${r.status}）`;
+      try {
+        const p = (await r.json()) as { error?: string };
+        if (p.error) msg = p.error;
+      } catch {
+        /* 非 JSON 响应：保留默认文案 */
+      }
+      throw new Error(msg);
+    }
+    return r.blob();
+  },
   /** 按任务生成报告（无原报告行；归档页「无报告」任务条目勾选后重新生成）。 */
   /** 一键清理项目数据（危险操作；confirm 必须为「清理」）。 */
   resetProjectData: (confirm: string) =>

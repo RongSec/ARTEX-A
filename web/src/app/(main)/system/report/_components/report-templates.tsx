@@ -53,6 +53,7 @@ import { api } from "@/lib/api";
 import type { ReportJob, ReportSection, ReportTemplate, ReportTemplateInput, Task } from "@/lib/types";
 
 import { TemplateChat } from "./template-chat";
+import { TemplateScriptPanel } from "./template-script-panel";
 import { ReportSettingsDialog } from "./report-settings-dialog";
 import { TemplatePreview, type PreviewDebugForm, type PreviewSource } from "./template-preview";
 
@@ -111,6 +112,8 @@ function ReportTemplatesInner() {
     locale: "zh-CN",
   });
   const [chatTick, setChatTick] = React.useState(0); // 对话应用补丁 +1 → 预览立即重渲
+  // 右栏模式：脚本（一模板一脚本，默认）/ 模板配置（旧对话改配置）。
+  const [rightTab, setRightTab] = React.useState<"script" | "config">("script");
 
   // 模板原件上传（新建/替换共用）：选文件 → import-docx → PATCH 绑定。
   const fileRef = React.useRef<HTMLInputElement | null>(null);
@@ -702,10 +705,34 @@ function ReportTemplatesInner() {
             </CardContent>
           </Card>
 
-          {/* 右：对话调模板（合并结果直接落库） */}
+          {/* 右：对话改脚本（一模板一脚本）/ 对话调模板配置 */}
           <div className="flex min-h-0 flex-col gap-4">
             <Card className="flex min-h-[40vh] flex-col lg:min-h-0 lg:flex-1">
-              <CardContent className="flex min-h-0 flex-1 flex-col p-3">
+              <CardContent className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+                <div className="flex gap-1">
+                  <Button
+                    size="sm"
+                    variant={rightTab === "script" ? "default" : "ghost"}
+                    className="h-7 text-xs"
+                    onClick={() => setRightTab("script")}
+                  >
+                    对话改脚本
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={rightTab === "config" ? "default" : "ghost"}
+                    className="h-7 text-xs"
+                    onClick={() => setRightTab("config")}
+                  >
+                    模板配置
+                  </Button>
+                </div>
+                {rightTab === "script" ? (
+                  <TemplateScriptPanel
+                    templateId={selectedId}
+                    taskId={previewSource === "task" ? Number(previewForm.task_id) || undefined : undefined}
+                  />
+                ) : (
                 <TemplateChat
                   templateId={selectedId}
                   draft={draft}
@@ -729,6 +756,7 @@ function ReportTemplatesInner() {
                           }
                   }
                 />
+                )}
               </CardContent>
             </Card>
           </div>

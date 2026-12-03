@@ -108,8 +108,12 @@ def _force_left(p):
 
 
 def _set_para_text(p, text):
-    """覆盖段落文本：保留首 run 的 rPr，删除其余 run。"""
-    _force_left(p)
+    """覆盖段落文本：保留首 run 的 rPr 与段落原对齐，删除其余 run。
+
+    注意：**不要把对齐写死成左对齐**——封面标题/封面日期是居中的，强制左对齐
+    会让日期跑偏（2026-12-03 实测反馈）。正文段落需要左对齐的地方由调用方
+    单独调用 _force_left。
+    """
     runs = p.runs
     if not runs:
         p.add_run(str(text))
