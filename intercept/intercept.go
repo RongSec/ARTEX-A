@@ -350,6 +350,7 @@ const (
 	settingJudgeTimeoutSecs      = "llm_judge_timeout_seconds"
 	settingJudgeFailAction       = "llm_judge_fail_action"
 	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
+	settingClarifyTimeoutSecs    = "clarify_timeout_seconds"
 	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
 	settingJudgeAskPolicy        = "intercept_judge_ask_policy"
 )
@@ -382,7 +383,10 @@ type JudgeConfig struct {
 	TimeoutSeconds    int    `json:"timeout_seconds"`
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
-	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+	// ClarifyTimeoutSeconds 澄清（问规划者）单次最长等待；0=默认 150s（用户口径
+	// 2026-12-03：超时可设置，就叫「澄清超时」）。
+	ClarifyTimeoutSeconds int    `json:"clarify_timeout_seconds"`
+	AskTimeoutAction      string `json:"ask_timeout_action"` // allow|deny
 	// AskPolicy 决定判官自己给出 ask 时的收敛方式（V6-AUTO）：
 	//   auto（默认）—— 立即按规则自带的 timeout_action 落定终局，不进人工；
 	//   human       —— 保留旧行为，回落人工审批。
@@ -428,13 +432,14 @@ func judgeFailAction(stored string) string {
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	failStored, _, _ := i.db.GetSetting(settingJudgeFailAction)
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
-		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
-		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        judgeFailAction(failStored),
-		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
-		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
-		AskPolicy:         i.getSettingChoice(settingJudgeAskPolicy, judgeAskPolicyAuto, judgeAskPolicyAuto, judgeAskPolicyHuman),
+		Enabled:               i.db.GetBool(settingJudgeEnabled, false),
+		ProfileID:             int64(i.getSettingInt(settingJudgeProfileID, 0)),
+		TimeoutSeconds:        i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		FailAction:            judgeFailAction(failStored),
+		AskTimeoutSeconds:     i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		AskTimeoutAction:      i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		AskPolicy:             i.getSettingChoice(settingJudgeAskPolicy, judgeAskPolicyAuto, judgeAskPolicyAuto, judgeAskPolicyHuman),
+		ClarifyTimeoutSeconds: i.getSettingInt(settingClarifyTimeoutSecs, ClarifyTimeoutSecs),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
 	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
@@ -447,6 +452,9 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	}
 	if c.AskTimeoutSeconds <= 0 {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
+	}
+	if c.ClarifyTimeoutSeconds < 30 || c.ClarifyTimeoutSeconds > 900 {
+		c.ClarifyTimeoutSeconds = ClarifyTimeoutSecs
 	}
 	return c
 }
@@ -503,6 +511,9 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 		return err
 	}
 	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
+		return err
+	}
+	if err := i.db.SetSetting(settingClarifyTimeoutSecs, strconv.Itoa(c.ClarifyTimeoutSeconds)); err != nil {
 		return err
 	}
 	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {

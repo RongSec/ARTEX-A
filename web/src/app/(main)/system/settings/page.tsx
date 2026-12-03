@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CameraIcon, CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { CameraIcon, CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -882,7 +882,73 @@ export default function SystemSettingsPage() {
             </Select>
           </CardContent>
         </Card>
+
+        {/* 危险操作：一键清理项目数据（配置保留） */}
+        <Card className="border-rose-300/60">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base text-rose-600">
+              <ShieldAlertIcon className="size-4" /> 危险操作
+            </CardTitle>
+            <CardDescription>
+              一键清理：删除除配置外的一切项目数据（项目 / 任务 / 发现 / 报告 / 资产 / 活动 / 会话 / 审批 /
+              统计），保留系统配置、模型、agent、模板、拦截规则与漏洞情报库。清理后建议立即重启服务。
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ResetProjectDataCard />
+          </CardContent>
+        </Card>
       </div>
+    </div>
+  );
+}
+
+// ResetProjectDataCard 一键清理（二次确认：输入「清理」）。
+function ResetProjectDataCard() {
+  const [open, setOpen] = React.useState(false);
+  const [confirm, setConfirm] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-3">
+        <Button variant="destructive" size="sm" onClick={() => setOpen(true)} disabled={busy}>
+          <Trash2Icon className="size-4" /> 一键清理项目数据
+        </Button>
+        <span className="text-muted-foreground text-xs">清理不可恢复，配置类数据不会被动</span>
+      </div>
+      {open && (
+        <div className="rounded-md border border-rose-300 bg-rose-50/50 p-3">
+          <p className="mb-2 text-xs text-rose-700">
+            这是不可恢复操作。请在下方输入「清理」以确认：
+          </p>
+          <div className="flex items-center gap-2">
+            <Input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder="输入：清理" className="h-8 w-40" />
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={busy || confirm !== "清理"}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const r = await api.resetProjectData("清理");
+                  toast.success(r.notice || "项目数据已清空");
+                  setOpen(false);
+                  setConfirm("");
+                } catch (e) {
+                  toast.error("清理失败：" + (e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {busy ? "清理中…" : "确认清理"}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => { setOpen(false); setConfirm(""); }} disabled={busy}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.87] - 2026-12-03
+
+### 归档页：删报告后任务条目可见可勾选
+
+- 根因：点击项目名不展开（只有箭头可点）——用户以为「任务点不了」。项目名点击
+  改为展开/收起；项目行 counts=0 时显示「N 个任务」而非 0。验收：sdwan 展开
+  5 个任务条目、「无报告」徽章、复选框可用。
+
+### 系统配置「一键清理项目数据」
+
+- 危险操作卡片（二次确认：输入「清理」）→ POST /api/system/reset-project-data：
+  TRUNCATE 全部项目数据表（RESTART IDENTITY CASCADE）+ 重置 scheduler_state 水位
+  + 清 data 子目录（tasks/transcripts/traffic/reports/files/tmp/uploads）。
+  保留：settings/模型/agent/工具/触发器/报告模板/拦截规则/公司/漏洞情报库。
+- 替代手工清库（此前手工清库踩过水位/task_ids/旧会话三个坑）。
+
+### 澄清超时可配
+
+- JudgeConfig 新增 clarify_timeout_seconds（30-900，默认 150），拦截规则 →
+  模型配置 → 人工审批卡新增「澄清超时（秒）」输入框；autoClarify 按设置值超时。
+
+### 脱敏来源排查结论
+
+- **报告里的 `***` 是目标系统自身脱敏返回**（实测直连某目标系统的应用配置
+  接口，返回体本身就是 `"clientSecret":"***"`，上游产品行为）；平台代码无
+  JSON 值打码逻辑。
+  `...` 是 worker 写复现时的省略（prompt 已约束，后续可用抓包原文自动补全）。
+
 ## [v0.3.16-hs.86] - 2026-12-03
 
 ### 启动恢复：reporter 补发 + 中断报告清理

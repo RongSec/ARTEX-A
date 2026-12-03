@@ -673,6 +673,7 @@ func dedupeStrings(in []string) []string {
 //
 // 不是新造审批链：只在 pending → 人工 之间加一个分支，轮子还是那套。
 func (s *Server) wireInterceptClarifier() {
+
 	s.m.interceptor.SetClarifier(func(ctx context.Context, pendingID int64, taskID, agentName, toolName string, input []byte, reason string) intercept.ClarifyResult {
 		// 任务上下文：目标全文 + 描述 + 最近动作摘要（规划者视角的最小集）。
 		var goal, desc, activityBlock string

@@ -1883,6 +1883,9 @@ export const api = {
   regenerateReportsBatch: (ids: number[]) =>
     post<ReportRegenerateBatchResult>("/reports/regenerate-batch", { report_ids: ids }),
   /** 按任务生成报告（无原报告行；归档页「无报告」任务条目勾选后重新生成）。 */
+  /** 一键清理项目数据（危险操作；confirm 必须为「清理」）。 */
+  resetProjectData: (confirm: string) =>
+    post<{ ok: boolean; dirs: string[]; notice: string }>("/system/reset-project-data", { confirm }),
   generateTaskReports: (taskIds: number[]) =>
     post<ReportRegenerateBatchResult>("/reports/generate-task-batch", { task_ids: taskIds }),
   // 同步渲染模板调试小样（60s 超时；不落库不进队列）。X-Report-Warning 透传

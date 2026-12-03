@@ -65,8 +65,21 @@ func (i *Interceptor) ClarifyEnabled() bool {
 // SettingClarifyEnabled 是自动澄清的总开关（settings KV）。
 const SettingClarifyEnabled = "intercept_clarify_enabled"
 
-// ClarifyTimeoutSecs 单次澄清的最长等待；超过即放弃澄清，回落人工/超时路径。
+// ClarifyTimeoutSecs 单次澄清的最长等待（默认值）；超过即放弃澄清，回落人工/超时路径。
+// 运行期可由设置项 clarify_timeout_secs 覆盖（用户口径 2026-12-03：设置页可调）。
 const ClarifyTimeoutSecs = 150
+
+// ClarifyTimeoutSeconds 返回当前生效的澄清超时（秒）；读设置项，0/越界=默认。
+func (i *Interceptor) ClarifyTimeoutSeconds() int {
+	if i == nil || i.db == nil {
+		return ClarifyTimeoutSecs
+	}
+	n := i.getSettingInt(settingClarifyTimeoutSecs, ClarifyTimeoutSecs)
+	if n < 30 || n > 900 {
+		return ClarifyTimeoutSecs
+	}
+	return n
+}
 
 // DefaultClarifyPrompt 是澄清问答的内置系统提示（四问口径，管理员可用
 // setting llm_clarify_prompt 覆盖——铁律段落仍由代码追加，不可编辑掉）。
@@ -151,7 +164,11 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 	if clarifier == nil {
 		return
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ClarifyTimeoutSecs*time.Second)
+	timeout := ClarifyTimeoutSecs * time.Second
+	if n := i.ClarifyTimeoutSeconds(); n > 0 {
+		timeout = time.Duration(n) * time.Second
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
 	res := clarifier(cctx, pendingID, taskID, agentName, toolName, input, dec.Message)

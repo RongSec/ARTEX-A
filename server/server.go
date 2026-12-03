@@ -45,6 +45,7 @@ type Server struct {
 	ctx    context.Context
 
 	skillDir string // root directory for skill subdirectories
+	dataDir  string // data root (tasks/transcripts/traffic/reports dirs live under it)
 	// jwtKey 是 HS256 签名 key（loadOrCreateJWTKey 生成/读取）。改密码时
 	// rotateJWTKey 会换掉它让全部旧 token 失效，所以读写一律走
 	// currentJWTKey()/jwtKeyMu，不要直接字段读。
@@ -186,7 +187,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, keyDir: keyDir, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, jwtKey: key, keyDir: keyDir, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -1135,6 +1136,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/reports/delete-batch", s.reportsDeleteBatch)
 	mux.HandleFunc("POST /api/reports/regenerate-batch", s.reportsRegenerateBatch)
 	mux.HandleFunc("POST /api/reports/generate-task-batch", s.reportsGenerateTaskBatch)
+	mux.HandleFunc("POST /api/system/reset-project-data", s.systemResetProjectData)
 
 	// ==== T16(3/3) 发现证据截图（/api/findings 前缀，与 /api/exploration/findings
 	// 原版路由零重叠）：上传/列表/删除/原图服务。{id}=findings 表 id。====

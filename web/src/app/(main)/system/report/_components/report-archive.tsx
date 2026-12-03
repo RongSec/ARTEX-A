@@ -553,7 +553,7 @@ function ProjectNode(props: {
   onPreviewProject: () => void;
   onToggleTask: (ids: number[]) => void;
 }) {
-  const { project, expanded, onToggleExpand, checkState, onToggle, onPreview, onPreviewProject, onToggleTask } = props;
+  const { project, expanded, onToggleExpand, checkState, onToggle, onPreview, onToggleTask } = props;
   const ids = projectReportIDs(project);
   return (
     <div>
@@ -565,12 +565,19 @@ function ProjectNode(props: {
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium"
-          onClick={onPreviewProject}
+          onClick={onToggleExpand}
+          title="点击展开 / 收起"
         >
           <FolderIcon className="text-muted-foreground size-4 shrink-0" />
           <span className="truncate">{project.name}</span>
         </button>
-        <CountsBadges counts={project.counts} />
+        {project.counts.total === 0 ? (
+          <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground shrink-0 text-[10px]">
+            {project.tasks.length} 个任务
+          </Badge>
+        ) : (
+          <CountsBadges counts={project.counts} />
+        )}
       </div>
       {expanded && (
         <div className="ml-4 border-l pl-1">

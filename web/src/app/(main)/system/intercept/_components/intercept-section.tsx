@@ -210,6 +210,7 @@ const defaultJudge = (): JudgeConfig => ({
   fail_action: "allow",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
+  clarify_timeout_seconds: 150,
 });
 
 function JudgeCard() {
@@ -417,6 +418,18 @@ function JudgeCard() {
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
                       if (n > 0) patch({ ask_timeout_seconds: n });
+                    }}
+                  />
+                </Field>
+                <Field label="澄清超时（秒）">
+                  <Input
+                    type="number"
+                    min={30}
+                    max={900}
+                    value={cfg.clarify_timeout_seconds}
+                    onChange={(e) => {
+                      const n = parseInt(e.target.value, 10);
+                      if (n > 0) patch({ clarify_timeout_seconds: n });
                     }}
                   />
                 </Field>
