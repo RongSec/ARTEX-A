@@ -80,9 +80,17 @@ type docxRenderPlan struct {
 	ScriptName string // 落盘脚本名（错误信息里可读）
 	Script     string // 脚本源码
 	UseFill    bool   // true=以模板原件填充；false=按章节重建
+	// Custom=true 表示来自模板专属脚本（CustomScript 路径），由调用方读盘
+	// 塞进 Script；执行参数与 UseFill 相同（模板原件/输入/输出三参）。
+	Custom bool
 }
 
 func planDocxRender(in *ReportInput) docxRenderPlan {
+	// 一模板一脚本：自定义脚本优先（内容由调用方读盘后传入）。
+	if in != nil && strings.TrimSpace(in.CustomScript) != "" && templateDocxUsable(in.TemplateDocx) {
+		// 脚本内容由 GenerateDocx/GenerateDocxWithScript 读盘后放入 in.customScriptBody。
+		return docxRenderPlan{ScriptName: filepath.Base(in.CustomScript), Script: in.customScriptBody, UseFill: true, Custom: true}
+	}
 	if in != nil && templateDocxUsable(in.TemplateDocx) {
 		return docxRenderPlan{ScriptName: "template_filler.py", Script: templateFillerPy, UseFill: true}
 	}
@@ -166,6 +174,15 @@ func PythonAvailable() bool {
 // 填充）；否则 template_filler 不可用 → report_builder.py（按章节重建，旧
 // 行为）。两条分支都写 <script> + input.json 到临时目录后跑 python。
 func GenerateDocx(ctx context.Context, in *ReportInput, outPath string) error {
+	// 模板专属脚本：读盘塞进内存（路径来自 DB 相对路径解析，调用方已校验）。
+	if in != nil && strings.TrimSpace(in.CustomScript) != "" {
+		if raw, err := os.ReadFile(in.CustomScript); err == nil && strings.TrimSpace(string(raw)) != "" {
+			in.customScriptBody = string(raw)
+		} else {
+			log.Printf("[docxgen] 模板脚本读取失败，回退内置渲染: %v", err)
+			in.CustomScript = ""
+		}
+	}
 	py := findPython()
 	if py == "" {
 		return fmt.Errorf("未找到可用的 python3（docx 渲染需要 python3 + python-docx）")
@@ -191,7 +208,11 @@ func GenerateDocx(ctx context.Context, in *ReportInput, outPath string) error {
 	args := []string{scriptPath, inPath, outPath}
 	if plan.UseFill {
 		args = []string{scriptPath, in.TemplateDocx, inPath, outPath}
-		log.Printf("[docxgen] 模板填充渲染: template=%s out=%s", in.TemplateDocx, outPath)
+		if plan.Custom {
+			log.Printf("[docxgen] 模板专属脚本渲染: script=%s template=%s out=%s", in.CustomScript, in.TemplateDocx, outPath)
+		} else {
+			log.Printf("[docxgen] 模板填充渲染: template=%s out=%s", in.TemplateDocx, outPath)
+		}
 	} else {
 		log.Printf("[docxgen] 按章节重建渲染（无可用模板原件）: out=%s", outPath)
 	}
@@ -237,4 +258,22 @@ func tailUTF8Runes(s string, n int) string {
 		return s
 	}
 	return "…" + string(r[len(r)-n:])
+}
+
+// GenerateDocxWithScript 用指定的模板脚本渲染（试渲染通道）。scriptPath 是
+// 脚本绝对路径；模板原件取自 in.TemplateDocx（调用方经 buildReportInput 组装）。
+func GenerateDocxWithScript(ctx context.Context, in *ReportInput, scriptPath, outPath string) (string, error) {
+	if in == nil {
+		return "", fmt.Errorf("报告输入为空")
+	}
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return "", fmt.Errorf("读取脚本失败: %w", err)
+	}
+	in.CustomScript = scriptPath
+	in.customScriptBody = string(raw)
+	if err := GenerateDocx(ctx, in, outPath); err != nil {
+		return "", err
+	}
+	return outPath, nil
 }

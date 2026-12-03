@@ -109,6 +109,13 @@ type ReportInput struct {
 	// server 填）。非空 → docx 走 template_filler.py 在原件上填充；空 → 走
 	// report_builder.py 按章节重建。不进 pybuilder 数据契约（脚本以 argv 收）。
 	TemplateDocx string `json:"template_docx,omitempty"`
+	// CustomScript 是模板专属渲染脚本的绝对路径（一模板一脚本）。非空则由该
+	// 脚本渲染（argv: script template.docx input.json out.docx），不再走内置两条。
+	CustomScript string `json:"custom_script,omitempty"`
+
+	// customScriptBody 是 CustomScript 的源码（GenerateDocx 读盘后填充，
+	// 不进 JSON 契约）。
+	customScriptBody string
 
 	Chapters []db.ReportSection `json:"chapters"` // 章节骨架（含 enabled=false 的关闭章节，渲染端过滤）
 	Tasks    []TaskMeta         `json:"tasks"`    // 来源任务（任务级 1 个；项目级多个）

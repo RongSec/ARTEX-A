@@ -9,18 +9,18 @@ import "encoding/json"
 // 按任务时间窗回填（宁缺毋滥：多义/零命中留空，view-time 再兜底解析），也是
 // T16 证据图穿插（step_index）的挂点。
 type Reproduction struct {
-	EntryPoint    string      `json:"entry_point"`    // 触发漏洞的关键接口（方法+URL）
-	Prerequisites []string    `json:"prerequisites"`  // 前置：账号/角色/前序步骤（测试账号写清如何注册）
-	Steps         []ReproStep `json:"steps"`          // 有序复现步骤
-	Provenance    string      `json:"provenance"`     // 攻击链来源/依赖
+	EntryPoint    string      `json:"entry_point"`   // 触发漏洞的关键接口（方法+URL）
+	Prerequisites []string    `json:"prerequisites"` // 前置：账号/角色/前序步骤（测试账号写清如何注册）
+	Steps         []ReproStep `json:"steps"`         // 有序复现步骤
+	Provenance    string      `json:"provenance"`    // 攻击链来源/依赖
 }
 
 // ReproStep 是一步复现：逐字请求 + 逐字响应 + 预期 + 证明了什么。
 type ReproStep struct {
-	Request    string `json:"request"`
-	Response   string `json:"response"`
-	Expected   string `json:"expected"`
-	Proves     string `json:"proves"`
+	Request  string `json:"request"`
+	Response string `json:"response"`
+	Expected string `json:"expected"`
+	Proves   string `json:"proves"`
 	// ExchangeID 是自动关联的真实流量 id（traffic exchanges.id）。空=未关联。
 	// 由 T14(2/2) 落库后异步回填（唯一候选才绑，多义/零命中 abstain）；view-
 	// time 兜底解析（不落库）。report.ReproStep 的 JSON 键 = "exchange_id"。

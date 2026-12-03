@@ -1137,6 +1137,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/reports/regenerate-batch", s.reportsRegenerateBatch)
 	mux.HandleFunc("POST /api/reports/generate-task-batch", s.reportsGenerateTaskBatch)
 	mux.HandleFunc("POST /api/system/reset-project-data", s.systemResetProjectData)
+	mux.HandleFunc("GET /api/report-templates/{id}/script", s.reportTemplateGetScript)
+	mux.HandleFunc("PUT /api/report-templates/{id}/script", s.reportTemplatePutScript)
+	mux.HandleFunc("POST /api/report-templates/{id}/script/chat", s.reportTemplateChatScript)
+	mux.HandleFunc("POST /api/report-templates/{id}/script/preview", s.reportTemplatePreviewScript)
 
 	// ==== T16(3/3) 发现证据截图（/api/findings 前缀，与 /api/exploration/findings
 	// 原版路由零重叠）：上传/列表/删除/原图服务。{id}=findings 表 id。====

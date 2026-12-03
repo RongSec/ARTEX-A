@@ -838,3 +838,16 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	}
 	return out, rows.Err()
 }
+
+// RecentTaskWithFindings 返回最近一个有漏洞的任务 id（试渲染挑数据用）。
+func (d *DB) RecentTaskWithFindings() (int64, error) {
+	var id int64
+	err := d.QueryRow(`
+SELECT f.task_id FROM findings f JOIN tasks t ON t.id = f.task_id
+WHERE t.deleted_at IS NULL
+ORDER BY f.created_at DESC LIMIT 1`).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}

@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.102] - 2026-12-03
+
+### 一模板一脚本：模板专属渲染脚本 + 对话式修改（端到端打通）
+
+- DB：report_templates 新增 script_path（相对 dataDir，默认 skills/report-t<id>/
+  build_report.py）；schema.sql 建表 + ALTER 兼容旧库。
+- 生成：buildReportInput 检测模板脚本 → GenerateDocx 优先用该脚本
+  （argv 三个绝对路径），失败/缺失回退内置渲染器。
+- API：GET/PUT /api/report-templates/{id}/script（读写、旧版自动备份）、
+  POST .../script/chat（对话改脚本：输出 edits JSON 差异指令，服务端逐条
+  应用并校验唯一命中）、POST .../script/preview（用未保存脚本试渲染 → PDF）。
+- 关键修复：LLM 输出上限 1024→32768（此前 37KB 脚本必被截断）；差异式编辑
+  替代整份重写（模型输出 375 字即可改一处）。
+- 端到端实测（模板 #17「脚本验证模板」）：GET 初始化脚本 → 对话把
+  「3.2.N」改成「【漏洞 N】」→ 试渲染 PDF 标题已变 → 保存（37608B + .bak）
+  → 按模板生成报告 #39（日志「模板专属脚本渲染」，PDF 5 处【漏洞、0 处 3.2.）。
+
 ## [v0.3.16-hs.97] - 2026-12-03
 
 ### 报文框改为「样式二」+ 过滤自动合成图 + 左对齐

@@ -1634,6 +1634,7 @@ CREATE TABLE IF NOT EXISTS report_templates (
     remark       TEXT NOT NULL DEFAULT '',                   -- 备注（模板用途说明等）
     docx_path    TEXT NOT NULL DEFAULT '',                   -- 用户上传的模板原件（相对 dataDir；非空=填充式渲染、保留原版式）
     skill_name   TEXT NOT NULL DEFAULT '',                   -- 该模板蒸馏出的 skill 目录名（report_templates→skills/ 绑定；空=从未蒸馏）
+    script_path  TEXT NOT NULL DEFAULT '',                   -- 该模板专属生成脚本（相对 dataDir，如 skills/report-t1/build_report.py；空=用内置渲染器）
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -2007,3 +2008,6 @@ CREATE TABLE IF NOT EXISTS vuln_poc_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_vuln_poc_entries_cve ON vuln_poc_entries(cve_id);
 CREATE INDEX IF NOT EXISTS idx_vuln_poc_entries_stars ON vuln_poc_entries(stars DESC);
+
+-- 模板专属脚本（2026-12-03）：一个模板一个脚本，报告中心对话迭代修改。
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS script_path TEXT NOT NULL DEFAULT '';

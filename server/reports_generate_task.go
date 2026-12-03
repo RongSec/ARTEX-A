@@ -24,6 +24,8 @@ func (s *Server) reportsGenerateTaskBatch(w http.ResponseWriter, r *http.Request
 	}
 	var body struct {
 		TaskIDs []int64 `json:"task_ids"`
+		// TemplateID 可选：指定报告模板（0=默认解析链/报告设置）。
+		TemplateID int64 `json:"template_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.TaskIDs) == 0 {
 		writeErr(w, 400, "task_ids 为空")
@@ -59,9 +61,11 @@ func (s *Server) reportsGenerateTaskBatch(w http.ResponseWriter, r *http.Request
 		}
 		// 模板：走默认解析链（模板 id 0 → 报告设置/默认模板）——否则报告会用
 		// 内置重建样式，丢掉上传件的版式（用户口径 2026-12-03）。
-		tmplID := int64(0)
-		if tm, err := s.m.pg.ResolveTemplateIDBySettings(0); err == nil && tm != nil {
-			tmplID = tm.ID
+		tmplID := body.TemplateID
+		if tmplID <= 0 {
+			if tm, err := s.m.pg.ResolveTemplateIDBySettings(0); err == nil && tm != nil {
+				tmplID = tm.ID
+			}
 		}
 		// 约束 ck_reports_scope_key：scope=task 时 project_id 必须为 NULL（归属
 		// 由 COALESCE(r.project_id, t.project_id) 在树查询里推导）——传 0 即可。

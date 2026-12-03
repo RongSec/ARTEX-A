@@ -74,11 +74,17 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 // low temperature, bounded output) and returns the concatenated text. The
 // budget includes the explanation and complete closing JSON delimiters.
 func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
+	return streamCollectTextMax(ctx, prov, system, user, 1024)
+}
+
+// streamCollectTextMax 同 streamCollectText，但可指定输出上限——脚本改写这类
+// 长输出必须调大（默认 1024 会把 30KB+ 的脚本截断，2026-12-03 实测）。
+func streamCollectTextMax(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
 		System:      []string{system},
 		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
+		MaxTokens:   maxTokens,
 		Temperature: &temp,
 		Thinking:    "disabled",
 	}

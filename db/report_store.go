@@ -138,9 +138,13 @@ type ReportTemplate struct {
 	DocxPath string `json:"docx_path"`
 	// SkillName = 该模板蒸馏出的 skill 目录名。空=从未蒸馏；再次蒸馏时
 	// 前端/接口以此判断「已有对应 skill，是否覆盖」，避免每次生成新 skill。
-	SkillName string    `json:"skill_name"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	SkillName string `json:"skill_name"`
+	// ScriptPath = 该模板专属生成脚本（相对 dataDir，如
+	// skills/report-t1/build_report.py）。非空且文件存在时报告用该脚本渲染，
+	// 否则回退内置渲染器（2026-12-03：一模板一脚本，报告中心对话迭代）。
+	ScriptPath string    `json:"script_path"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // ReportTemplateVersion 是 report_template_versions 的一行：模板结构变更前的
@@ -182,7 +186,7 @@ const reportTemplateCols = `id, name, COALESCE(version,1), is_default, output_la
 	COALESCE(skeleton, '[]'::jsonb), COALESCE(style, '{}'::jsonb), COALESCE(prompts, '{}'::jsonb),
 	COALESCE(issuer, ''), COALESCE(logo_path, ''), COALESCE(personnel, '[]'::jsonb),
 	COALESCE(cvss_enabled, false), COALESCE(remark, ''), COALESCE(docx_path, ''),
-	COALESCE(skill_name, ''), created_at, updated_at`
+	COALESCE(skill_name, ''), COALESCE(script_path, ''), created_at, updated_at`
 
 func scanReportTemplate(row interface{ Scan(...any) error }) (*ReportTemplate, error) {
 	t := &ReportTemplate{}
@@ -190,7 +194,7 @@ func scanReportTemplate(row interface{ Scan(...any) error }) (*ReportTemplate, e
 	if err := row.Scan(&t.ID, &t.Name, &t.Version, &t.IsDefault, &t.OutputLang,
 		&skel, &style, &prompts,
 		&t.Issuer, &t.LogoPath, &personnel,
-		&t.CVSSEnabled, &t.Remark, &t.DocxPath, &t.SkillName, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		&t.CVSSEnabled, &t.Remark, &t.DocxPath, &t.SkillName, &t.ScriptPath, &t.CreatedAt, &t.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if t.Version <= 0 {
@@ -927,6 +931,19 @@ func (d *DB) ResolveTemplateIDBySettings(explicit int64) (*ReportTemplate, error
 // name 为空表示解除绑定（skill 目录被删或改用其它名称导出后由调用方决定）。
 // 单独一个方法而不是走 UpdateReportTemplate：后者会触发骨架版本快照，
 // 只是换一个绑定名不该产生历史版本。
+// SetReportTemplateScriptPath 记录模板专属脚本的相对路径（空=回退内置渲染）。
+func (d *DB) SetReportTemplateScriptPath(id int64, path string) error {
+	res, err := d.Exec(`UPDATE report_templates SET script_path=$2 WHERE id=$1`,
+		id, strings.TrimSpace(path))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrReportTemplateNotFound
+	}
+	return nil
+}
+
 func (d *DB) SetReportTemplateSkill(id int64, name string) error {
 	res, err := d.Exec(`UPDATE report_templates SET skill_name=$2 WHERE id=$1`,
 		id, strings.TrimSpace(name))

@@ -12,11 +12,11 @@ func TestSensitiveValue(t *testing.T) {
 		want string
 	}{
 		{"", ""},
-		{"short", "*****"},                                 // 5 < 12 全星
-		{"1234567890", "**********"},                       // 10 < 12 全星
-		{"abcdefghijkl", "abcd...jkl"},                      // 12 = 前4…后3
-		{"abcdefghijklmnopqrs", "abcd...qrs"},               // 17 < 20 弱打
-		{"abcdefghijklmnopqrst", "abcdefg...qrst"},          // 20 ≥20 前7…后4
+		{"short", "*****"},                         // 5 < 12 全星
+		{"1234567890", "**********"},               // 10 < 12 全星
+		{"abcdefghijkl", "abcd...jkl"},             // 12 = 前4…后3
+		{"abcdefghijklmnopqrs", "abcd...qrs"},      // 17 < 20 弱打
+		{"abcdefghijklmnopqrst", "abcdefg...qrst"}, // 20 ≥20 前7…后4
 		{"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.full.body", "eyJhbGc...body"}, // 长 JWT（前7…后4=body）
 	}
 	for _, c := range cases {
@@ -42,19 +42,19 @@ func TestSensitiveValue(t *testing.T) {
 // TestShouldMosaic ≥12、无空白、字母数字(+常见密文字符)占比≥70% 才判密文。
 func TestShouldMosaic(t *testing.T) {
 	yes := []string{
-		"abcdefghijklmnop",            // 16 全字母
-		"a1b2c3d4e5f6g7h8",            // 16 字母数字
-		"eyJhbGciOiJIUzI1NiIsInR5",    // JWT 段
-		"deadbeefcafebabe12345678",    // hex 长串
+		"abcdefghijklmnop",         // 16 全字母
+		"a1b2c3d4e5f6g7h8",         // 16 字母数字
+		"eyJhbGciOiJIUzI1NiIsInR5", // JWT 段
+		"deadbeefcafebabe12345678", // hex 长串
 	}
 	no := []string{
 		"",
-		"short",                     // <12
-		"12345678901",               // 11 <12
-		"has a space here",          // 含空格
-		"a b c d e f g h i j k l",   // 含空格
-		"GET /v1/users HTTP/1.1",    // 含空格
-		"!@#$%^&*()_+[]{}|;:,.<>?",  // 无空格但符号占比高
+		"short",                    // <12
+		"12345678901",              // 11 <12
+		"has a space here",         // 含空格
+		"a b c d e f g h i j k l",  // 含空格
+		"GET /v1/users HTTP/1.1",   // 含空格
+		"!@#$%^&*()_+[]{}|;:,.<>?", // 无空格但符号占比高
 	}
 	for _, s := range yes {
 		if !ShouldMosaic(s) {

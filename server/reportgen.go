@@ -1392,6 +1392,12 @@ func (s *Server) buildReportInput(ctx context.Context, job *db.Report) (*report.
 		in.Prompts = tmpl.Prompts
 		// V9-TPL：模板有可用原件 → docx 走填充渲染（保留上传件版式）。
 		in.TemplateDocx = report.ResolveDocxTemplatePath(s.m.dir, tmpl)
+		// 一模板一脚本（2026-12-03）：模板配置了渲染脚本则优先用它。
+		if rel, err := s.tplScriptAbs(tplScriptRel(tmpl)); err == nil {
+			if st, serr := os.Stat(rel); serr == nil && !st.IsDir() && st.Size() > 0 {
+				in.CustomScript = rel
+			}
+		}
 		// logo 存相对 dataDir 路径；pybuilder 插图只认绝对路径，这里解析并在
 		// 缺文件时留空（封面跳过插图，不影响其余渲染）。
 		if rel := strings.TrimSpace(tmpl.LogoPath); rel != "" {
