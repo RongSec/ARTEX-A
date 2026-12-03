@@ -99,8 +99,17 @@ def _set_cell_text(cell, text):
         r._element.getparent().remove(r._element)
 
 
+def _force_left(p):
+    """段落强制左对齐：模板里的两端对齐会把「入口点：POST」这类短行拉出大空隙。"""
+    try:
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    except Exception:
+        pass
+
+
 def _set_para_text(p, text):
     """覆盖段落文本：保留首 run 的 rPr，删除其余 run。"""
+    _force_left(p)
     runs = p.runs
     if not runs:
         p.add_run(str(text))
@@ -118,6 +127,7 @@ def _fill_prefixed_cell(cell, value):
     的两个空行因此原样保留（与交付规范③一致）。
     """
     p = cell.paragraphs[0]
+    _force_left(p)
     runs = list(p.runs)
     if not runs:
         p.add_run(str(value))
@@ -310,11 +320,9 @@ def _proof_blocks(finding):
         blocks.append(("text", "".join(buf)))
         # 报文单独成块：填充时套浅灰底细边框的「文本框」，与正文区分开。
         if str(st.get("request") or "").strip():
-            blocks.append(("text", "请求：\n"))
-            blocks.append(("packet", str(st["request"]).strip()))
+            blocks.append(("packet", {"type": "req", "text": str(st["request"]).strip()}))
         if str(st.get("response") or "").strip():
-            blocks.append(("text", "响应：\n"))
-            blocks.append(("packet", str(st["response"]).strip()))
+            blocks.append(("packet", {"type": "resp", "text": str(st["response"]).strip()}))
         blocks.append(("img", no))
     return blocks
 
@@ -673,10 +681,12 @@ def _add_picture_paragraph(cell, img, figure_no=0):
 # 报文文本框（V9-SHOT5）：浅灰底 + 0.5pt 细边框 + 等宽字体，和正文区分开。
 # 2026-12-03：原底纹/边框过淡，用户反馈「文本框没生效」——加深到肉眼可辨、
 # 打印也不失真的程度（浅灰底 + 中灰 1pt 细框）。
-PACKET_FILL = "EDF0F5"
-PACKET_BORDER = "9AA5B1"
+# 样式二（burp-shot-styles.html）：白底 + #999 细框 + 灰底标题条。
+PACKET_TITLE_FILL = "EFEFEF"
+PACKET_BORDER = "999999"
 PACKET_FONT = "Consolas"
 PACKET_SIZE_PT = 9.0
+PACKET_TITLE_SIZE_PT = 8.0
 
 # w:tblPr 子元素的 schema 顺序：乱序 Word 会判为损坏文档。
 _TBLPR_SEQ = [
@@ -699,15 +709,36 @@ def _insert_tblpr(tblPr, el):
     tblPr.append(el)
 
 
-def _add_packet_box(cell, text):
-    """把一个 1x1 嵌套表格当「文本框」放报文，返回其后可续写文字的段落。
+def _packet_title(payload):
+    """样式二标题条文案：请求 / Request；响应 / Response — HTTP 200 OK。"""
+    if isinstance(payload, dict):
+        kind = str(payload.get("type") or "")
+        text = str(payload.get("text") or "")
+    else:
+        kind, text = "", str(payload or "")
+    if kind == "resp":
+        status = ""
+        first = (text.splitlines() or [""])[0].strip()
+        if first.upper().startswith("HTTP/"):
+            status = " — " + first
+        return "响应 / Response" + status
+    return "请求 / Request"
 
-    用嵌套表格而不是形状/文本框：Word 与 LibreOffice 都能稳定渲染，边框和
-    底纹不会因为跨页而断开，也不会随页面缩放错位。
+
+def _add_packet_box(cell, payload):
+    """样式二「Word 白底线框」报文框（burp-shot-styles.html 样式二）：
+    外层 1px 中灰细框 + 灰底标题条（请求 / Request、响应 / Response — 状态行）
+    + 白底等宽正文。返回其后可续写文字的段落。
+
+    用 1x2 嵌套表格实现（标题行 / 内容行），Word 与 LibreOffice 渲染一致、
+    不受跨页影响；黑白打印也不失真。
     """
     from docx.oxml import OxmlElement
 
-    tbl = cell.add_table(rows=1, cols=1)
+    text = str(payload.get("text") if isinstance(payload, dict) else payload or "")
+    title = _packet_title(payload)
+
+    tbl = cell.add_table(rows=2, cols=1)
     tblPr = tbl._tbl.tblPr
 
     tblW = tblPr.find(qn("w:tblW"))
@@ -721,7 +752,7 @@ def _add_packet_box(cell, text):
     for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
         e = OxmlElement("w:" + edge)
         e.set(qn("w:val"), "single")
-        e.set(qn("w:sz"), "4")
+        e.set(qn("w:sz"), "6")          # 0.75pt ≈ 1px
         e.set(qn("w:space"), "0")
         e.set(qn("w:color"), PACKET_BORDER)
         borders.append(e)
@@ -732,46 +763,64 @@ def _add_packet_box(cell, text):
     _insert_tblpr(tblPr, layout)
 
     mar = OxmlElement("w:tblCellMar")
-    for edge, width in (("top", 80), ("left", 120), ("bottom", 80), ("right", 120)):
+    for edge, width in (("top", 40), ("left", 120), ("bottom", 40), ("right", 120)):
         e = OxmlElement("w:" + edge)
         e.set(qn("w:w"), str(width))
         e.set(qn("w:type"), "dxa")
         mar.append(e)
     _insert_tblpr(tblPr, mar)
 
-    box = tbl.cell(0, 0)
-    tcPr = box._tc.get_or_add_tcPr()
+    # 标题条：灰底（#EFEFEF）+ 下边框由表格 insideH 提供。
+    title_cell = tbl.cell(0, 0)
+    tcPr = title_cell._tc.get_or_add_tcPr()
     shd = OxmlElement("w:shd")
     shd.set(qn("w:val"), "clear")
     shd.set(qn("w:color"), "auto")
-    shd.set(qn("w:fill"), PACKET_FILL)
+    shd.set(qn("w:fill"), PACKET_TITLE_FILL)
     tcPr.append(shd)
+    tp = title_cell.paragraphs[0]
+    _reset_box_para(tp)
+    t_run = tp.add_run(title)
+    t_run.font.size = Pt(PACKET_TITLE_SIZE_PT)
+    t_run.font.bold = True
+    _set_run_font(t_run, "Microsoft YaHei")
 
-    para = box.paragraphs[0]
-    pf = para.paragraph_format
-    pf.first_line_indent = Pt(0)   # 正文样式带「首行缩进 2 字符」，必须清掉
-    pf.left_indent = Pt(0)
-    pf.right_indent = Pt(0)
-    pf.space_before = Pt(2)
-    pf.space_after = Pt(2)
-    pf.line_spacing = 1.0
-    para.alignment = WD_ALIGN_PARAGRAPH.LEFT
-
+    # 内容：白底 + 等宽。
+    body_cell = tbl.cell(1, 0)
+    para = body_cell.paragraphs[0]
+    _reset_box_para(para)
     run = para.add_run(text)
     run.font.size = Pt(PACKET_SIZE_PT)
-    rpr = run._element.get_or_add_rPr()
-    rfonts = rpr.find(qn("w:rFonts"))
-    if rfonts is None:
-        rfonts = OxmlElement("w:rFonts")
-        rpr.insert(0, rfonts)
-    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
-        rfonts.set(qn(attr), PACKET_FONT)
+    _set_run_font(run, PACKET_FONT)
 
     # 表格后面需要一段可继续写字的段落（单元格必须以段落收尾）。
     for tail in reversed(cell.paragraphs):
         if tail._p.getprevious() is tbl._tbl:
             return tail
     return cell.add_paragraph()
+
+
+def _reset_box_para(p):
+    """清掉继承来的正文缩进/行距，报文框段落左对齐、无首行缩进。"""
+    pf = p.paragraph_format
+    pf.first_line_indent = Pt(0)
+    pf.left_indent = Pt(0)
+    pf.right_indent = Pt(0)
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+    pf.line_spacing = 1.15
+    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+
+def _set_run_font(run, font_name):
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        from docx.oxml import OxmlElement
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), font_name)
 
 
 def _fill_proof_cell(cell, finding, fig):
@@ -820,10 +869,11 @@ def _fill_proof_cell(cell, finding, fig):
         _lock_table_layout(cell)
     for kind, value in _proof_blocks(finding):
         if kind == "text":
+            _force_left(cur)
             add_text(cur, str(value))
             continue
         if kind == "packet":
-            cur = _add_packet_box(cell, str(value))
+            cur = _add_packet_box(cell, value)
             continue
         if kind == "img":
             for im in by_step.get(int(value), []):

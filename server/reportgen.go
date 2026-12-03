@@ -1424,6 +1424,12 @@ func (s *Server) loadEvidenceImages(fs []*db.DBFinding) map[int64][]report.Evide
 			continue
 		}
 		for _, e := range list {
+			// source=auto 是 V9-SHOT 时代自动补渲的「左请求/右响应」报文合成图——
+			// 报文证据现在统一走样式二文本框，再插图会重复（用户口径 2026-12-03）。
+			// 只保留人工上传的截图。
+			if strings.EqualFold(strings.TrimSpace(e.Source), "auto") {
+				continue
+			}
 			abs := filepath.Join(s.m.dir, filepath.FromSlash(e.Filename))
 			if fi, err := os.Stat(abs); err != nil || fi.IsDir() {
 				continue // 表行有、盘上无 → 跳过（不留占位）
