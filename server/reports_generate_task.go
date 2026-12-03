@@ -57,9 +57,15 @@ func (s *Server) reportsGenerateTaskBatch(w http.ResponseWriter, r *http.Request
 		for _, f := range fs {
 			ids = append(ids, f.ID)
 		}
+		// 模板：走默认解析链（模板 id 0 → 报告设置/默认模板）——否则报告会用
+		// 内置重建样式，丢掉上传件的版式（用户口径 2026-12-03）。
+		tmplID := int64(0)
+		if tm, err := s.m.pg.ResolveTemplateIDBySettings(0); err == nil && tm != nil {
+			tmplID = tm.ID
+		}
 		// 约束 ck_reports_scope_key：scope=task 时 project_id 必须为 NULL（归属
 		// 由 COALESCE(r.project_id, t.project_id) 在树查询里推导）——传 0 即可。
-		newJob, err := s.m.pg.InsertReport(db.ReportScopeTask, tid, 0, 0, "zh-CN", "docx", ids)
+		newJob, err := s.m.pg.InsertReport(db.ReportScopeTask, tid, 0, tmplID, "zh-CN", "docx", ids)
 		if err != nil {
 			failed = append(failed, reportBatchFailure{ID: tid, Error: err.Error()})
 			continue

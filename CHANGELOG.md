@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.92] - 2026-12-03
+
+### 修复：按任务生成的报告没用模板（按章节重建）
+
+- 根因：buildReportInput 只在 job.TemplateID>0 时取模板；generate-task-batch
+  直接 InsertReport(template_id=0) 跳过了默认模板解析 → tmpl=nil → 报告走
+  「按章节重建」（内置样式），丢掉上传件版式。
+- 修复：buildReportInput 在 template_id 缺省时回退 ResolveTemplateIDBySettings(0)；
+  generate-task-batch 入队时显式解析默认模板写入 job。
+- 实测：任务 7 重新生成 → 报告 #23（template_id=1）日志「模板填充渲染:
+  template=/app/data/templates/1-xx系统渗透测试报告.docx」✓。
+- 旧 #19-#22（无模板版式）需删除后重新生成。
+
 ## [v0.3.16-hs.91] - 2026-12-03
 
 ### 修复：批量重新生成报「report_ids 为空」

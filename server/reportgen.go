@@ -1340,9 +1340,17 @@ func (s *Server) buildReportInput(ctx context.Context, job *db.Report) (*report.
 	title = coverTitleFromSystem(systemName)
 
 	// 5) 模板元信息。
+	// template_id 缺省（0/nil）时回退「默认模板解析链」——此前只有 POST /reports
+	// 入口做过这一步，generate-task-batch 等直接 InsertReport(0) 的 job 会拿到
+	// nil 模板 → 报告按章节重建、丢掉上传件版式（2026-12-03 用户反馈）。
 	var tmpl *db.ReportTemplate
 	if job.TemplateID != nil && *job.TemplateID > 0 {
 		tmpl, _ = s.m.pg.GetReportTemplate(*job.TemplateID)
+	}
+	if tmpl == nil {
+		if t, err := s.m.pg.ResolveTemplateIDBySettings(0); err == nil {
+			tmpl = t
+		}
 	}
 	chapters := db.ParseSkeletonJSON(nil)
 	personnel := json.RawMessage("[]")
