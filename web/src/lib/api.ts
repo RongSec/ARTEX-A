@@ -360,6 +360,8 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   const query = new URLSearchParams({ page: String(page), size: String(size) });
   if (filter.status) query.set("status", filter.status);
   if (filter.decision_source) query.set("decision_source", filter.decision_source);
+  // 澄清状态筛选（V13-CLARIFY 列）——漏传它筛选就是摆设（2026-12-03 用户反馈）。
+  if (filter.clarify) query.set("clarify", filter.clarify);
   return query.toString();
 }
 

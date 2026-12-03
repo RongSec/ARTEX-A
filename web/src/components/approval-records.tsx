@@ -611,9 +611,9 @@ function ApprovalTable({
           <TableHead className="hidden w-14 sm:table-cell">#</TableHead>
           <TableHead className="w-28">工具</TableHead>
           <TableHead className="hidden md:table-cell">来源</TableHead>
+          <TableHead className="hidden w-24 md:table-cell">澄清</TableHead>
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
-          <TableHead className="hidden w-24 xl:table-cell">澄清</TableHead>
           <TableHead className="w-24">状态</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
@@ -659,14 +659,14 @@ function ApprovalTable({
                     </span>
                   </div>
                 </TableCell>
+                <TableCell className="hidden md:table-cell">
+                  {clarifyBadgeFor(row.clarify_state)}
+                </TableCell>
                 <TableCell className="hidden lg:table-cell">
                   <MatchCell row={row} />
                 </TableCell>
                 <TableCell className="hidden xl:table-cell">
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
-                </TableCell>
-                <TableCell className="hidden xl:table-cell">
-                  {clarifyBadgeFor(row.clarify_state)}
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={row.status} />

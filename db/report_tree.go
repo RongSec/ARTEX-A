@@ -89,6 +89,8 @@ FROM tasks t
 LEFT JOIN projects p ON p.id = t.project_id
 WHERE t.deleted_at IS NULL
   AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.scope='task' AND r.task_ids = t.id)
+  -- 只列「产出过漏洞」的任务：没有 findings 的任务没有可重新生成的内容，列了也是噪音。
+  AND EXISTS (SELECT 1 FROM findings f WHERE f.task_id = t.id)
 ORDER BY COALESCE(t.project_id, 0), t.id DESC`)
 	if err != nil {
 		return nil, err
