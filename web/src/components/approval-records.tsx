@@ -613,6 +613,7 @@ function ApprovalTable({
           <TableHead className="hidden md:table-cell">来源</TableHead>
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
+          <TableHead className="hidden w-24 xl:table-cell">澄清</TableHead>
           <TableHead className="w-24">状态</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
@@ -664,6 +665,9 @@ function ApprovalTable({
                 <TableCell className="hidden xl:table-cell">
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
                 </TableCell>
+                <TableCell className="hidden xl:table-cell">
+                  {clarifyBadgeFor(row.clarify_state)}
+                </TableCell>
                 <TableCell>
                   <StatusBadge status={row.status} />
                 </TableCell>
@@ -707,7 +711,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
-  const filtered = Boolean(filter.status || filter.decision_source);
+  const filtered = Boolean(filter.status || filter.decision_source || filter.clarify);
 
   // A task can stay mounted while the user switches between task details.
   // Reset the cursor so the new scope always starts at its newest records.
@@ -861,6 +865,32 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           </Select>
         </Field>
         <Field className="w-full sm:w-40">
+          <FieldLabel htmlFor={`${filterID}-clarify`}>澄清状态</FieldLabel>
+          <Select
+            value={filter.clarify ?? "all"}
+            onValueChange={(value) =>
+              changeFilter({
+                ...filter,
+                clarify: value === "all" ? undefined : (value as InterceptApprovalFilter["clarify"]),
+              })
+            }
+          >
+            <SelectTrigger id={`${filterID}-clarify`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="all">全部澄清</SelectItem>
+                <SelectItem value="allow">澄清放行</SelectItem>
+                <SelectItem value="deny">澄清拒绝</SelectItem>
+                <SelectItem value="ask_human">澄清转人工</SelectItem>
+                <SelectItem value="failed">澄清失败</SelectItem>
+                <SelectItem value="none">未触发澄清</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
+        <Field className="w-full sm:w-40">
           <FieldLabel htmlFor={`${filterID}-source`}>判定来源</FieldLabel>
           <Select
             value={filter.decision_source ?? "all"}
@@ -960,13 +990,20 @@ function ClarifyBadge({ c }: { c?: InterceptAuditCl }) {
   if (!c) return null;
   if (c.answered === false)
     return <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground">澄清失败</Badge>;
-  switch (c.verdict) {
+  return clarifyBadgeFor(c.verdict);
+}
+
+/** clarifyStateBadge：列表行徽章（clarify_state 字符串来自 SQL 提取列）。 */
+export function clarifyBadgeFor(state: string | undefined) {
+  switch (state) {
     case "allow":
       return <Badge variant="outline" className="border-emerald-500 text-emerald-600">澄清放行</Badge>;
     case "deny":
       return <Badge variant="outline" className="border-rose-500 text-rose-600">澄清拒绝</Badge>;
     case "ask_human":
       return <Badge variant="outline" className="border-amber-400 text-amber-600">澄清转人工</Badge>;
+    case "failed":
+      return <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground">澄清失败</Badge>;
     default:
       return null;
   }

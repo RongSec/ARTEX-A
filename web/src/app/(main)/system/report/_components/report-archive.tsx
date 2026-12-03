@@ -294,7 +294,10 @@ export function ReportArchiveSection() {
   };
 
   return (
-    <section data-section="report-archive" className="flex flex-col gap-4">
+    <section
+      data-section="report-archive"
+      className="flex h-[calc(100vh-150px)] min-h-[620px] flex-col gap-4"
+    >
       {/* 预览区直接顶到 tabs 齐平：大标题/描述删掉，搜索/状态/刷新与预览信息
           全部收进左栏（箭头口径），右侧整块让给报告正文。 */}
       <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[384px_minmax(0,1fr)] lg:gap-6">
@@ -637,6 +640,11 @@ function TaskNode(props: {
           <span className="text-muted-foreground shrink-0 font-mono text-xs">#{task.id}</span>
           <span className="truncate">{task.name}</span>
         </button>
+        {task.reports.length === 0 && (
+          <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground shrink-0 text-[10px]">
+            无报告
+          </Badge>
+        )}
         <CountsBadges counts={task.counts} />
       </div>
       <div className="ml-6 flex flex-col">

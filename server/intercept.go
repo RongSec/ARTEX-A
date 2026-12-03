@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -321,11 +322,16 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
-	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source")}
+	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source"), Clarify: q.Get("clarify")}
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
 		return filter, fmt.Errorf("status 必须是 pending、allowed、denied 或 timeout")
+	}
+	switch filter.Clarify {
+	case "", "allow", "deny", "ask_human", "failed", "none":
+	default:
+		return filter, fmt.Errorf("clarify 必须是 allow、deny、ask_human、failed、none 或空")
 	}
 	switch filter.DecisionSource {
 	case "", "model", "rule", "unknown", "shortcircuit":
@@ -681,6 +687,8 @@ func (s *Server) wireInterceptClarifier() {
 			}
 		}
 		if goal == "" && desc == "" && activityBlock == "" {
+			// 无上下文可问：回落人工，但要在日志里留痕（否则「为什么澄清失败」无从排查）。
+			log.Printf("[clarify] pending #%d task %s 澄清失败：任务上下文为空（无 goal/desc/activity）", pendingID, taskID)
 			return intercept.ClarifyResult{} // 无上下文可问：直接回落人工
 		}
 
@@ -689,10 +697,12 @@ func (s *Server) wireInterceptClarifier() {
 			profileID = p.ID
 		}
 		if profileID == 0 {
+			log.Printf("[clarify] pending #%d task %s 澄清失败：无可用 LLM profile", pendingID, taskID)
 			return intercept.ClarifyResult{}
 		}
 		prov, _, ok := s.providerForProfile(profileID)
 		if !ok {
+			log.Printf("[clarify] pending #%d task %s 澄清失败：profile %d provider 构建失败", pendingID, taskID, profileID)
 			return intercept.ClarifyResult{}
 		}
 		ctx = llmrec.WithWorker(ctx, "intercept-clarify")
@@ -707,8 +717,22 @@ func (s *Server) wireInterceptClarifier() {
 			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
 		text, err := streamCollectText(ctx, prov, prompt, user)
 		if err != nil {
+			log.Printf("[clarify] pending #%d task %s 澄清失败：LLM 调用错误 %v", pendingID, taskID, err)
 			return intercept.ClarifyResult{}
 		}
-		return intercept.ParseClarify(text)
+		res := intercept.ParseClarify(text)
+		if !res.Answered {
+			log.Printf("[clarify] pending #%d task %s 澄清失败：模型输出无法解析（答不上来/格式无效），输出前 200 字：%s", pendingID, taskID, truncRunes(text, 200))
+		}
+		return res
 	})
+}
+
+// truncRunes 按 rune 截断（日志用），超长补省略号与原长。
+func truncRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + fmt.Sprintf("…(共 %d 字)", len(r))
 }

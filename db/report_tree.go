@@ -70,3 +70,37 @@ func (d *DB) ListReportTreeRows(status, q string) ([]*ReportTreeRow, error) {
 	}
 	return out, rows.Err()
 }
+
+// TaskNoReport 是一个「没有 task 级报告」的任务（归档树补条目用）。
+type TaskNoReport struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	ProjectID   int64  `json:"project_id"`
+	ProjectName string `json:"project_name"`
+}
+
+// ListTasksWithoutTaskReports 返回没有 task 级报告的任务（用户口径 2026-12-03：
+// 删除报告只删报告行，任务条目仍留在归档树上，除非任务本身被删）。
+func (d *DB) ListTasksWithoutTaskReports() ([]TaskNoReport, error) {
+	rows, err := d.Query(`
+SELECT t.id, COALESCE(NULLIF(t.name,''), '任务#' || t.id::text),
+       COALESCE(t.project_id, 0), COALESCE(p.name, '')
+FROM tasks t
+LEFT JOIN projects p ON p.id = t.project_id
+WHERE t.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.scope='task' AND r.task_ids = t.id)
+ORDER BY COALESCE(t.project_id, 0), t.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskNoReport{}
+	for rows.Next() {
+		var r TaskNoReport
+		if err := rows.Scan(&r.ID, &r.Name, &r.ProjectID, &r.ProjectName); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

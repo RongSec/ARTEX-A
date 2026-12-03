@@ -158,7 +158,34 @@ func (s *Server) reportsTree(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "读取报告树失败: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, groupReportTree(rows))
+	tree := groupReportTree(rows)
+	// 用户口径（2026-12-03）：删除报告只删报告行，任务条目仍留在树上——
+	// 把「无 task 级报告」的任务补进对应项目组（空 Reports + 零计数），
+	// 便于直接从树上重新生成报告。任务已删的条目自然消失（走 orphans）。
+	if noRep, err := s.m.pg.ListTasksWithoutTaskReports(); err == nil {
+		projIdx := map[int64]*reportTreeProject{}
+		for _, p := range tree.Projects {
+			projIdx[p.ID] = p
+		}
+		for _, t := range noRep {
+			pid := t.ProjectID
+			if pid <= 0 {
+				continue // 无项目的任务不进项目组（保持树结构简单）
+			}
+			p := projIdx[pid]
+			if p == nil {
+				name := strings.TrimSpace(t.ProjectName)
+				if name == "" {
+					name = fmt.Sprintf("项目#%d", pid)
+				}
+				p = &reportTreeProject{ID: pid, Name: name, Reports: []*db.Report{}, Tasks: []*reportTreeTask{}}
+				projIdx[pid] = p
+				tree.Projects = append(tree.Projects, p)
+			}
+			p.Tasks = append(p.Tasks, newReportTreeTask(t.ID, t.Name))
+		}
+	}
+	writeJSON(w, 200, tree)
 }
 
 // GET /api/reports/{id}/preview — 用报告来源数据 + 模板重建 HTML（纯 Go）。

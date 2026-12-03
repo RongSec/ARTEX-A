@@ -215,13 +215,16 @@ type InterceptApprovalRow struct {
 	ConvTitle    string `json:"conv_title"`
 	ConvAgentKey string `json:"conv_agent_key"`
 	RuleName     string `json:"rule_name"`
+	// ClarifyState 澄清状态（V13-CLARIFY 列表列）：allow=澄清放行 /
+	// deny=澄清拒绝 / ask_human=转人工 / failed=澄清失败 / ""=未触发澄清。
+	ClarifyState string `json:"clarify_state"`
 }
 
 func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
 	return rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
-		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
+		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName, &r.ClarifyState,
 	)
 }
 
@@ -234,7 +237,12 @@ const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, i
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(c.title,'') AS conv_title,
        COALESCE(c.agent_key,'') AS conv_agent_key,
-       COALESCE(ir.name,'') AS rule_name`
+       COALESCE(ir.name,'') AS rule_name,
+       CASE
+         WHEN ip.audit->'clarification' IS NULL THEN ''
+         WHEN COALESCE(ip.audit->'clarification'->>'answered','true') = 'false' THEN 'failed'
+         ELSE COALESCE(ip.audit->'clarification'->>'verdict','')
+       END AS clarify_state`
 
 const approvalRowJoins = `
 FROM intercept_pending ip
@@ -323,6 +331,8 @@ func (d *DB) CountRecentInterceptAsks(agentName, toolName string, since time.Tim
 type InterceptApprovalFilter struct {
 	Status         string
 	DecisionSource string
+	// Clarify 澄清状态筛选：allow|deny|ask_human|failed|none（未触发）|""（不过滤）。
+	Clarify string
 }
 
 // ListAllInterceptsPage returns one 1-based page and the total matching count.
@@ -376,6 +386,21 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	add("ip.task_id", taskID)
 	add("ip.status", filter.Status)
 	add(approvalDecisionSource, filter.DecisionSource)
+	if filter.Clarify != "" {
+		// 澄清状态筛选（V13-CLARIFY 列）：与 approvalRowColumns 的 CASE 同口径。
+		// 'none'（未触发澄清）对应 CASE 的空串结果。
+		expr := `CASE
+			WHEN ip.audit->'clarification' IS NULL THEN ''
+			WHEN COALESCE(ip.audit->'clarification'->>'answered','true') = 'false' THEN 'failed'
+			ELSE COALESCE(ip.audit->'clarification'->>'verdict','')
+		END`
+		if filter.Clarify == "none" {
+			conditions = append(conditions, "("+expr+") = ''")
+		} else {
+			args = append(args, filter.Clarify)
+			conditions = append(conditions, "("+expr+")=$"+fmt.Sprint(len(args)))
+		}
+	}
 	where := ""
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")

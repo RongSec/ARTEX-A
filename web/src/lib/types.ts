@@ -1490,6 +1490,8 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "shortcircuit" | "unknown";
+  /** 澄清状态筛选（V13-CLARIFY）：allow/deny/ask_human/failed/none（未触发） */
+  clarify?: "allow" | "deny" | "ask_human" | "failed" | "none";
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1497,6 +1499,8 @@ export interface InterceptApprovalRow extends InterceptPending {
   conv_title: string; // "" if no linked conversation
   conv_agent_key: string; // "" if no linked conversation
   rule_name: string; // "" if rule was deleted
+  /** 澄清状态列：allow=放行 deny=拒绝 ask_human=转人工 failed=失败 ""=未触发 */
+  clarify_state?: "" | "allow" | "deny" | "ask_human" | "failed";
 }
 
 // ── 资产同步 (ScopeSentry 数据源) ──────────────────────────────────────────────
