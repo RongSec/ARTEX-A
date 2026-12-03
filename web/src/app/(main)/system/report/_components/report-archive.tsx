@@ -9,6 +9,10 @@
 // POST /api/reports/delete-batch、POST /api/reports/regenerate-batch。
 // 预览走 fetch+blob（iframe 带不了 JWT 头）。
 
+// TASK_OFFSET：无报告任务在勾选集合里的伪 id（真实报告 id 远小于 1e9）。
+// 全选删除报告后，任务条目仍可勾选 →「重新生成」按任务 findings 建新 job。
+const TASK_OFFSET = 1_000_000_000;
+
 import * as React from "react";
 
 import {
@@ -187,9 +191,6 @@ export function ReportArchiveSection() {
     [],
   );
 
-  // TASK_OFFSET：无报告任务在勾选集合里的伪 id（真实报告 id 远小于 1e9）。
-  // 全选删除报告后，任务条目仍可勾选 → 「重新生成」按任务 findings 建新 job。
-  const TASK_OFFSET = 1_000_000_000;
   const allIDs = React.useMemo(() => {
     const ids: number[] = [];
     if (!tree) return ids;
@@ -746,6 +747,8 @@ function projectReportIDs(p: ReportTreeProject): number[] {
 }
 
 function taskReportIDs(t: ReportTreeTask): number[] {
+  // 无报告任务用伪 id 参与勾选（「重新生成」需要能选到它）。
+  if (t.reports.length === 0 && t.id > 0) return [TASK_OFFSET + t.id];
   return t.reports.map((r) => r.id);
 }
 

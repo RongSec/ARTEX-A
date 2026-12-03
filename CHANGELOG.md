@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.90] - 2026-12-03
+
+### 修复：归档页无报告任务复选框选不中（两个 bug 叠加）
+
+- 伪 id 钩子没生效：taskReportIDs 的补丁只改了组件内副本，模块级函数仍是
+  旧实现（ids 为空数组）→ toggleMany([]) 空转，点复选框毫无反应。
+  TASK_OFFSET 提为模块级常量，模块级 taskReportIDs 正确返回伪 id。
+- 后端约束：generate-task-batch 给 scope=task 传了 project_id，违反
+  ck_reports_scope_key（task 级必须 project_id IS NULL）→ 生成报告报 500。
+  传 0 后实测：任务 7 → 报告 #18 队列生成，8 秒 done。
+- 浏览器实测：勾选 #7 → 复选框 checked、父项目变 indeterminate ✓。
+
+## [v0.3.16-hs.89] - 2026-12-03
+
+### 修复：复选框伪 id 钩子未生效（hs.87 同因）
+
+- 见 hs.90 合并说明（两次提交同一问题的前后半）。
+
 ## [v0.3.16-hs.88] - 2026-12-03
 
 ### 修复部署后「看不到改动」：静态资源缓存策略

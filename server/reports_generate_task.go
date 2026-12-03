@@ -57,11 +57,9 @@ func (s *Server) reportsGenerateTaskBatch(w http.ResponseWriter, r *http.Request
 		for _, f := range fs {
 			ids = append(ids, f.ID)
 		}
-		var projectID int64
-		if t.ProjectID != nil {
-			projectID = *t.ProjectID
-		}
-		newJob, err := s.m.pg.InsertReport(db.ReportScopeTask, tid, projectID, 0, "zh-CN", "docx", ids)
+		// 约束 ck_reports_scope_key：scope=task 时 project_id 必须为 NULL（归属
+		// 由 COALESCE(r.project_id, t.project_id) 在树查询里推导）——传 0 即可。
+		newJob, err := s.m.pg.InsertReport(db.ReportScopeTask, tid, 0, 0, "zh-CN", "docx", ids)
 		if err != nil {
 			failed = append(failed, reportBatchFailure{ID: tid, Error: err.Error()})
 			continue
