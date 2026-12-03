@@ -691,6 +691,18 @@ func (s *Server) wireInterceptClarifier() {
 			log.Printf("[clarify] pending #%d task %s 澄清失败：任务上下文为空（无 goal/desc/activity）", pendingID, taskID)
 			return intercept.ClarifyResult{} // 无上下文可问：直接回落人工
 		}
+		// 证据池（用户口径 2026-12-03）：最近工具调用原文（带 activity 编号）——
+		// 规划者回答四问必须引用具体条目，否则视为答不上来（禁止凭空断言）。
+		var evidenceBlock string
+		if t, ok := s.m.Task(taskID); ok && t != nil {
+			if evs, err := s.m.PG().ListRecentToolEvidence(t.ExpID, 12); err == nil {
+				var b strings.Builder
+				for _, e := range evs {
+					fmt.Fprintf(&b, "[记录#%d] %s %s\n入参: %s\n返回: %s\n\n", e.ID, e.Worker, e.Tool, e.Input, e.Output)
+				}
+				evidenceBlock = b.String()
+			}
+		}
 
 		profileID := int64(0)
 		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
@@ -714,6 +726,7 @@ func (s *Server) wireInterceptClarifier() {
 		prompt += intercept.ClarifyIronTail
 
 		user := "【任务目标】\n" + goal + "\n\n【任务描述】\n" + desc + "\n\n【最近动作摘要】\n" + activityBlock +
+			"\n\n【近期执行记录（证据池，回答必须引用编号）】\n" + evidenceBlock +
 			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
 		text, err := streamCollectText(ctx, prov, prompt, user)
 		if err != nil {

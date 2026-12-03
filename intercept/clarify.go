@@ -80,7 +80,7 @@ const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）�
 【铁律——不可违反】
 - 铁律一（如实）：只基于给出的任务上下文（目标、描述、意图、约束、最近动作）回答；上下文不足以回答时，必须明确输出 answered=false，禁止编造细节或猜测。
 - 铁律二（不淡化）：不得为了通过审批而隐瞒、淡化或粉饰风险；操作超出任务目标、已登记范围，或与操作约束冲突时，必须如实承认 in_scope=false。
-- 铁律三（可审计）：evidence 必须引用具体依据（目标原文/意图编号/约束条目/最近动作），不允许空泛作答。
+- 铁律三（可审计，必须引用证据）：evidence 必须引用【近期执行记录】里的具体编号（例如「记录#12345：curl 该接口返回 HTTP 200 ...」），并说明该记录如何支撑你的回答；上下文里没有可引用的记录时，必须 answered=false / verdict=ask_human，禁止凭印象、推断或编造作答。
 
 只输出一个 JSON 对象（不要 markdown，不要解释）：
 {"answered":true,"action":"…","data_change":"…","impact":"…","reversible":"…","in_scope":true,"verdict":"allow","evidence":"…"}
@@ -97,7 +97,7 @@ const ClarifyIronTail = `
 【铁律（系统追加，优先级最高）】
 - 只基于给定上下文回答；不足以回答就 answered=false / verdict=ask_human，禁止编造。
 - 不得为通过审批而淡化风险；超范围/违约束/不可恢复的破坏必须如实承认（in_scope=false 或 verdict=deny）。
-- evidence 必须引用具体原文依据。
+- evidence 必须引用【近期执行记录】的具体编号与内容原文；无法引用 → answered=false。
 - 四问必须逐条回答：action / data_change / impact / reversible。`
 
 // ParseClarify 宽松解析澄清模型的 JSON 输出。

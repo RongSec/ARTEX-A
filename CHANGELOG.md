@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [v0.3.16-hs.85] - 2026-12-03
+
+### 修复：审批详情四问看不到（scan 列错位）
+
+- hs.84 给 approvalRowColumns 加 clarify_state 后，GetInterceptDetail 的手写
+  Scan 没同步 → "expected 17 destination arguments in Scan, not 16"，详情整卡
+  加载失败（四问/裁决全空，红色报错条）。补 &out.ClarifyState 后详情恢复，
+  #15190 详情 API 已返回完整四问+依据。
+
+### 归档页：无报告任务可勾选重新生成 + 默认收起
+
+- 新端点 POST /api/reports/generate-task-batch：按任务 findings 直接建 job
+  （无原报告行也能生成）；无报告任务在勾选集合里用 TASK_OFFSET+id 伪 id，
+  导出/删除自动过滤伪 id。
+- 归档树默认收起（不再打开就全部展开）。
+
+### 澄清四问强制证据（不允许凭空断言）
+
+- 澄清上下文新增【近期执行记录（证据池）】：最近 12 条工具调用原文（带
+  activity 编号，输入/输出各截 400 字）。
+- prompt 铁律三强化：evidence 必须引用【近期执行记录】的具体编号并说明如何
+  支撑回答；无记录可引 → answered=false。ParseClarify 侧强制：evidence 为空
+  直接按「没答上来」处理。
+
 ## [v0.3.16-hs.84] - 2026-12-03
 
 ### 修复：澄清筛选没生效（api 漏传 clarify 参数）

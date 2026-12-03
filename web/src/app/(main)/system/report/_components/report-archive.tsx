@@ -108,12 +108,7 @@ export function ReportArchiveSection() {
     try {
       const data = await api.reportsTree({ status, q: debounced || undefined });
       setTree(data);
-      // 首次加载默认展开全部项目。
-      setExpanded((cur) => {
-        const next = new Set(cur);
-        for (const p of data.projects) next.add(p.id);
-        return next;
-      });
+      // 用户口径 2026-12-03：打开归档页默认收起（项目多时全部展开太长）。
     } catch (e) {
       toast.error(`加载报告树失败：${(e as Error).message}`);
     } finally {
@@ -192,6 +187,9 @@ export function ReportArchiveSection() {
     [],
   );
 
+  // TASK_OFFSET：无报告任务在勾选集合里的伪 id（真实报告 id 远小于 1e9）。
+  // 全选删除报告后，任务条目仍可勾选 → 「重新生成」按任务 findings 建新 job。
+  const TASK_OFFSET = 1_000_000_000;
   const allIDs = React.useMemo(() => {
     const ids: number[] = [];
     if (!tree) return ids;
@@ -224,7 +222,7 @@ export function ReportArchiveSection() {
   };
 
   const downloadSelected = async () => {
-    const ids = [...checked];
+    const ids = [...checked].filter((id) => id < TASK_OFFSET);
     if (ids.length === 0) {
       toast.error("请先勾选要导出的报告");
       return;
@@ -242,7 +240,7 @@ export function ReportArchiveSection() {
 
   // 批量删除：二次确认后执行；失败项逐条提示原因；随后刷新树与列表。
   const deleteSelected = async () => {
-    const ids = [...checked];
+    const ids = [...checked].filter((id) => id < TASK_OFFSET);
     if (ids.length === 0) return;
     setDeleting(true);
     try {
@@ -263,15 +261,20 @@ export function ReportArchiveSection() {
   // 批量重新生成：新 job 入队后刷新（新行显示「生成中」），每 3s 轮询 job
   // 状态，全部终态或满 2 分钟后再刷新一次。
   const regenerateSelected = async () => {
-    const ids = [...checked];
-    if (ids.length === 0) {
-      toast.error("请先勾选要重新生成的报告");
+    const all = [...checked];
+    const reportIDs = all.filter((id) => id < TASK_OFFSET);
+    const taskIDs = all.filter((id) => id >= TASK_OFFSET).map((id) => id - TASK_OFFSET);
+    if (all.length === 0) {
+      toast.error("请先勾选要重新生成的报告或任务");
       return;
     }
     setRegenerating(true);
     try {
-      const res = await api.regenerateReportsBatch(ids);
-      for (const f of res.failed) toast.error(`#${f.id} 重新生成失败：${f.error}`);
+      const res = await api.regenerateReportsBatch(reportIDs);
+      // 无报告的任务条目：按任务 findings 直接建新 job（scope=task）。
+      const gen = taskIDs.length > 0 ? await api.generateTaskReports(taskIDs) : { queued: [], failed: [] };
+      for (const f of [...res.failed, ...gen.failed]) toast.error(`#${f.id} 生成失败：${f.error}`);
+      res.queued.push(...gen.queued);
       if (res.queued.length === 0) {
         toast.error("没有可重新生成的报告");
         return;

@@ -1131,6 +1131,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/reports/download-batch", s.reportsDownloadBatch)
 	mux.HandleFunc("POST /api/reports/delete-batch", s.reportsDeleteBatch)
 	mux.HandleFunc("POST /api/reports/regenerate-batch", s.reportsRegenerateBatch)
+	mux.HandleFunc("POST /api/reports/generate-task-batch", s.reportsGenerateTaskBatch)
 
 	// ==== T16(3/3) 发现证据截图（/api/findings 前缀，与 /api/exploration/findings
 	// 原版路由零重叠）：上传/列表/删除/原图服务。{id}=findings 表 id。====

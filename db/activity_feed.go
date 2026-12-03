@@ -103,3 +103,45 @@ type dbActivitySummary struct {
 	Worker  string
 	Summary string
 }
+
+// ActivityEvidence 是澄清证据池的一行：工具调用 + 输入/输出片段（带 id 供规划者引用）。
+type ActivityEvidence struct {
+	ID      int64  `json:"id"`
+	Worker  string `json:"worker"`
+	Tool    string `json:"tool"`
+	Input   string `json:"input"`
+	Output  string `json:"output"`
+	IsError bool   `json:"is_error"`
+}
+
+// ListRecentToolEvidence 取某任务最近 N 条工具调用（tool_result + 对应 tool_use），
+// 供澄清四问的证据引用（用户口径 2026-12-03：规划者回答必须引用真实执行记录，
+// 不允许凭空断言）。输入/输出各截断到 400 字——给证据不给全文，避免上下文爆炸。
+func (d *DB) ListRecentToolEvidence(explorationID int64, limit int) ([]ActivityEvidence, error) {
+	if explorationID <= 0 {
+		return []ActivityEvidence{}, nil
+	}
+	if limit <= 0 {
+		limit = 12
+	}
+	rows, err := d.Query(`
+SELECT r.id, COALESCE(r.worker,''), COALESCE(r.tool,''),
+       COALESCE(left(u.detail, 400), ''), COALESCE(left(r.detail, 400), ''), COALESCE(r.is_error,false)
+FROM activity r
+LEFT JOIN activity u ON u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind='tool_use'
+WHERE r.exploration_id=$1 AND r.kind='tool_result' AND COALESCE(r.tool,'') <> ''
+ORDER BY r.id DESC LIMIT $2`, explorationID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ActivityEvidence, 0, limit)
+	for rows.Next() {
+		var e ActivityEvidence
+		if err := rows.Scan(&e.ID, &e.Worker, &e.Tool, &e.Input, &e.Output, &e.IsError); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
