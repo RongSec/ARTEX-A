@@ -33,7 +33,7 @@ services:
     build:
       context: ..
       dockerfile: local-deploy/Dockerfile.minimal
-    image: artex-local:latest
+    image: artex-local:full
     container_name: artex-local
     restart: unless-stopped
     depends_on:

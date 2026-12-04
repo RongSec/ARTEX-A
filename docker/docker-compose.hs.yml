@@ -121,5 +121,25 @@ services:
       # 流量录制代理只给本机用，不对外暴露
       - "127.0.0.1:${ARTEX_PROXY_PORT:-8802}:${ARTEX_PROXY_PORT:-8802}"
 
+
+  # Web 搜索后端（SearXNG）。默认随 compose 一起起，agent 的 web_search 工具
+  # 走它（设置里 backend=searxng）。容器内网地址 http://searxng:8080，
+  # 宿主只绑回环，不对外暴露。
+  searxng:
+    image: ${ARTEX_SEARXNG_IMAGE:-searxng/searxng:latest}
+    container_name: ${ARTEX_SEARXNG_NAME:-artex-searxng}
+    profiles: ["search"]
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: "http://localhost:${ARTEX_SEARXNG_PORT:-18080}/"
+      SEARXNG_SECRET: "${ARTEX_SEARXNG_SECRET:-artex-local-secret-change-me}"
+    ports:
+      - "127.0.0.1:${ARTEX_SEARXNG_PORT:-18080}:8080"  # 与代码默认 searxng_url=http://127.0.0.1:18080 一致
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
 volumes:
   dbdata:

@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+## [v0.3.16] - 2026-12-05
+
+### 新增
+- **磁盘水位守护**：定时检查 data 分区，低于阈值（默认 12G）按「清 LLM 原始报文 → 删超期审批 → 删最久远流量录制」逐级降级清理，三级后仍不足只告警不删业务数据。起因：磁盘写满导致 PostgreSQL checkpoint 损坏、数据库只能重建（2026-12-04）。
+- **LLM 录制页自动清理**：开关 + 保留天数 + 「近 24 小时新增占用 / 总计」显示 + 磁盘水位告警条；保存后立即按新策略清理一次。
+- **镜像自带 SearXNG**：compose 增加 `searxng` 服务（profile `search`），默认绑 `127.0.0.1:18080`，与设置项 `searxng_url` 默认值一致；用户 `compose up` 即自带网页搜索后端。
+- README 增加「只用镜像（不克隆源码）」部署方式与版本约定。
+
+### 修复
+- **Dockerfile 构建顺序**：`go mod download` 前先 `COPY third_party/norma`，修复从干净仓库构建时报 `reading third_party/norma/go.mod: no such file`。
+- **LLM Base URL 去重**：`base_url` 已以 `/v1` 结尾时（内网网关常见写法）不再重复拼 `/v1`，修复 `/v1/v1/models`。
+- **澄清输出**：max_tokens 提到 4096 + 空输出重试一次 + 截断 JSON 的按字段容错解析（`parseClarifyFields`），修复「待审批看不到四问」。
+
+### 工程
+- `.gitignore` 忽略本地交叉编译产物；新增 `local-deploy/`（Docker Desktop 本地部署）。
+- 镜像 tag 改为语义化版本发布（`v0.3.16` + `latest`），不再使用 `hs.XX` 临时号。
+
+
 ## [v0.3.16-hs.105] - 2026-12-03
 
 ### 报告中心「对话改脚本」面板上线 + 日期跑偏修复

@@ -474,8 +474,8 @@ func extractJSONBlock(text string) string {
 }
 
 // replaceUniqueBlock 在脚本里定位 find 并替换，两段式匹配：
-//  1) 精确子串唯一命中 → 直接替换；
-//  2) 否则按行模糊匹配：find 拆成非空行，脚本里找唯一一段「逐行 strip 相等」
+//  1. 精确子串唯一命中 → 直接替换；
+//  2. 否则按行模糊匹配：find 拆成非空行，脚本里找唯一一段「逐行 strip 相等」
 //     的连续行，替换该区间（容忍缩进/行尾空白/换行符差异——模型常在这些细节
 //     上与原文不完全一致）。
 func replaceUniqueBlock(script, find, replace string) (string, bool) {

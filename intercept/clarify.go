@@ -3,6 +3,7 @@ package intercept
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -94,6 +95,7 @@ const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）�
 - 铁律一（如实）：只基于给出的任务上下文（目标、描述、意图、约束、最近动作）回答；上下文不足以回答时，必须明确输出 answered=false，禁止编造细节或猜测。
 - 铁律二（不淡化）：不得为了通过审批而隐瞒、淡化或粉饰风险；操作超出任务目标、已登记范围，或与操作约束冲突时，必须如实承认 in_scope=false。
 - 铁律三（可审计，必须引用证据）：evidence 必须引用【近期执行记录】里的具体编号（例如「记录#12345：curl 该接口返回 HTTP 200 ...」），并说明该记录如何支撑你的回答；上下文里没有可引用的记录时，必须 answered=false / verdict=ask_human，禁止凭印象、推断或编造作答。
+- 铁律四（简短）：每个字段控制在 80 字内，evidence 不超过 300 字、最多引用 2 条记录。输出过长会超时被截断导致无法解析。
 
 只输出一个 JSON 对象（不要 markdown，不要解释）：
 {"answered":true,"action":"…","data_change":"…","impact":"…","reversible":"…","in_scope":true,"verdict":"allow","evidence":"…"}
@@ -129,7 +131,9 @@ func ParseClarify(out string) ClarifyResult {
 	}
 	var r ClarifyResult
 	if err := json.Unmarshal([]byte(s[start:end+1]), &r); err != nil {
-		return ClarifyResult{Answered: false, Verdict: "ask_human"}
+		// 输出可能被超时截断成半截 JSON（2026-12-04 实测：1324 字后断开）。
+		// 按字段正则提取已写完的部分，能拿到 answered/action 等就用，不整条丢。
+		return parseClarifyFields(s)
 	}
 	// 新四问为空时回填旧字段（历史提示词/旧模型输出兼容）。
 	if r.Action == "" {
@@ -155,6 +159,47 @@ func ParseClarify(out string) ClarifyResult {
 		return ClarifyResult{Answered: false, Verdict: "ask_human"}
 	}
 	return r
+}
+
+// parseClarifyFields 是 ParseClarify 的容错分支：JSON 不完整（截断）时按字段
+// 正则提取字符串/布尔值。只认已写完的字段，缺的留空——answered 与至少一个
+// 四问字段都有值才算回答成功（与完整解析同口径）。
+func parseClarifyFields(s string) ClarifyResult {
+	pick := func(key string) string {
+		re := regexp.MustCompile(`"` + key + `"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+		m := re.FindStringSubmatch(s)
+		if len(m) != 2 {
+			return ""
+		}
+		v := m[1]
+		v = strings.ReplaceAll(v, `\"`, `"`)
+		v = strings.ReplaceAll(v, `\n`, " ")
+		v = strings.ReplaceAll(v, `\\`, `\`)
+		return strings.TrimSpace(v)
+	}
+	r := ClarifyResult{
+		Action:     pick("action"),
+		DataChange: pick("data_change"),
+		Impact:     pick("impact"),
+		Reversible: pick("reversible"),
+		Evidence:   pick("evidence"),
+		Verdict:    strings.ToLower(pick("verdict")),
+	}
+	if strings.Contains(s, `"answered":true`) || strings.Contains(s, `"answered": true`) {
+		r.Answered = true
+	}
+	if strings.Contains(s, `"in_scope":true`) || strings.Contains(s, `"in_scope": true`) {
+		r.InScope = true
+	}
+	switch r.Verdict {
+	case "allow", "deny", "ask_human":
+	default:
+		r.Verdict = "ask_human"
+	}
+	if r.Answered && (r.Action != "" || r.DataChange != "" || r.Impact != "" || r.Reversible != "") {
+		return r
+	}
+	return ClarifyResult{Answered: false, Verdict: "ask_human"}
 }
 
 // autoClarify 是 HandleAsk 里起的后台分支：问规划者 → 能判明就自动放行，

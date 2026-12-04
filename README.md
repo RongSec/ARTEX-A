@@ -37,6 +37,29 @@ cd ARTEX-A
 | 起服务 | 应用 + 自带 PostgreSQL（只绑 `127.0.0.1:55432`，不抢宿主 5432） |
 | 补工具 | 单文件二进制落 `data/hostbin`（卷），系统级 apt 包补进容器，deb 缓存在卷里 |
 
+
+### 只用镜像（不克隆源码）
+
+镜像已包含 Go 二进制、内嵌前端、LibreOffice、python-docx、中文字体与常用渗透工具，
+**新用户不需要本地编译**：
+
+```bash
+docker pull rongsec/artex-a:v0.3.16
+mkdir -p artex && cd artex
+curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/docker-compose.hs.yml
+curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/.env.example
+cp .env.example .env            # 改 ARTEX_PG_DSN 口令 / ARTEX_INIT_PASSWORD
+echo "ARTEX_IMAGE=rongsec/artex-a:v0.3.16" >> .env
+mkdir -p data state
+docker compose -f docker-compose.hs.yml --profile db --profile host --profile search up -d
+```
+
+`--profile search` 会一并拉起 **SearXNG**（web_search 后端，绑 `127.0.0.1:18080`，
+与设置里 `searxng_url` 的默认值一致）；不需要网页搜索可以省略这个 profile。
+
+**版本约定**：镜像 tag 用语义化版本（`v0.3.16`、`latest` 指向最新稳定版）。
+每次发版由维护者构建并推送，用户侧只 `pull` + `compose up`，不在本地构建。
+
 装好打开 **http://\<host\>:8801**，用户名 `ARTEX`，密码在 `docker/.env` 的
 `ARTEX_INIT_PASSWORD`（首次启动会直接打印一次，登录后请改）。
 

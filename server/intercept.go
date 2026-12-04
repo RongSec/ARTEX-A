@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -735,14 +736,27 @@ func (s *Server) wireInterceptClarifier() {
 		user := "【任务目标】\n" + goal + "\n\n【任务描述】\n" + desc + "\n\n【最近动作摘要】\n" + activityBlock +
 			"\n\n【近期执行记录（证据池，回答必须引用编号）】\n" + evidenceBlock +
 			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
-		text, err := streamCollectText(ctx, prov, prompt, user)
+		// 澄清输出是中文 JSON（四问 + evidence 引用），1024 tokens 会被截断成
+		// 半截 JSON 解析失败——2026-12-04 实测 pending #32052 就是这种。
+		text, err := streamCollectTextMax(ctx, prov, prompt, user, 4096)
 		if err != nil {
 			log.Printf("[clarify] pending #%d task %s 澄清失败：LLM 调用错误 %v", pendingID, taskID, err)
 			return intercept.ClarifyResult{}
 		}
 		res := intercept.ParseClarify(text)
+		if !res.Answered && strings.TrimSpace(text) == "" {
+			// 空输出（偶发流式失败）：隔 1 秒重试一次，仍空则回落人工。
+			log.Printf("[clarify] pending #%d task %s 输出为空，重试一次（prompt %d 字）", pendingID, taskID, len([]rune(user)))
+			time.Sleep(1 * time.Second)
+			text, err = streamCollectTextMax(ctx, prov, prompt, user, 4096)
+			if err != nil {
+				log.Printf("[clarify] pending #%d task %s 重试失败：%v", pendingID, taskID, err)
+				return intercept.ClarifyResult{}
+			}
+			res = intercept.ParseClarify(text)
+		}
 		if !res.Answered {
-			log.Printf("[clarify] pending #%d task %s 澄清失败：模型输出无法解析（答不上来/格式无效），输出前 200 字：%s", pendingID, taskID, truncRunes(text, 200))
+			log.Printf("[clarify] pending #%d task %s 澄清失败：模型输出无法解析（答不上来/格式无效），输出 %d 字，前 200 字：%s", pendingID, taskID, len([]rune(text)), truncRunes(text, 200))
 		}
 		return res
 	})
