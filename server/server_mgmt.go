@@ -2076,7 +2076,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			baseURL = "https://api.anthropic.com"
 		}
 		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
-		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
+		// base 已经带 /v1（内网网关常见写法 https://host/v1）时不再重复追加，
+		// 否则拼成 /v1/v1/models（2026-12-04 实测用户报错）。
+		if strings.HasSuffix(b, "/v1") {
+			candidates = append(candidates, candidate{b + "/models", anthropicHdr()})
+		} else {
+			candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
+		}
 		// Fallback for Anthropic-compatible third parties whose model list lives on
 		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
 		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {

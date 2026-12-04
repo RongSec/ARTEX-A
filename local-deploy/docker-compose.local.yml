@@ -1,0 +1,62 @@
+# 本地（Windows Docker Desktop）部署：控制台 + 自带 PostgreSQL。
+#
+# 与服务器 docker-compose.hs.yml 的差异：
+#   - 不用 host 网络（Docker Desktop 不支持），改 bridge + 端口映射；
+#   - DB 用容器名 artex-db（bridge 内 DNS），不用 127.0.0.1；
+#   - 只暴露 8801（控制台），流量代理 8802 不对宿主开放；
+#   - 数据落在 ./data 与 ./state（与服务器同名目录结构，方便直接拷贝迁移）。
+#
+# 用法：
+#   cd artex-hs
+#   docker compose -f local-deploy/docker-compose.local.yml up -d --build
+#   浏览器打开 http://localhost:8801
+
+services:
+  db:
+    image: postgres:18
+    container_name: artex-local-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: artex
+      POSTGRES_PASSWORD: artexlocal
+      POSTGRES_DB: artex
+      TZ: Asia/Shanghai
+    volumes:
+      - dbdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artex -d artex"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  artex:
+    build:
+      context: ..
+      dockerfile: local-deploy/Dockerfile.minimal
+    image: artex-local:latest
+    container_name: artex-local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8801:8801"
+    environment:
+      ARTEX_PG_DSN: postgres://artex:artexlocal@db:5432/artex?sslmode=disable
+      ARTEX_LISTEN_ADDR: ":8801"
+      ARTEX_PROXY_ADDR: "127.0.0.1:8802"
+      # 首次启动的初始化管理员密码（登录后可在系统配置里改）。
+      ARTEX_INIT_PASSWORD: "Artex@Local2026"
+      ARTEX_DATA_DIR: /app/data
+      ARTEX_KEY_DIR: /app/state
+      ARTEX_SKILL_DIR: /app/data/skills
+      ARTEX_HOSTBIN: /app/data/hostbin
+      ARTEX_HOSTPY: /app/data/pyenv
+      TZ: Asia/Shanghai
+    volumes:
+      - ../data:/app/data
+      - ../state:/app/state
+    command: ["-addr", ":8801", "-proxy", "127.0.0.1:8802"]
+
+volumes:
+  dbdata:

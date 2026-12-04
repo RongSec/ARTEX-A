@@ -1,0 +1,15 @@
+# 最小可用镜像：不做 apt 安装（本地 Docker 访问 Debian 源超时），但**自带 CA 证书**
+# （ca-certificates.crt 从 certifi 提取）——不装 CA 时所有 HTTPS 出站都会
+# x509 unknown authority（2026-12-04 实测：LLM 测试连接直接失败）。
+# docx 报告渲染仍需 python3-docx + LibreOffice，网络恢复后改用 Dockerfile.local。
+FROM debian:bookworm-slim
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/app \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+RUN mkdir -p /etc/ssl/certs
+COPY local-deploy/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+WORKDIR /app
+COPY artex-linux /app/artex
+RUN chmod +x /app/artex
+EXPOSE 8801 8802
+ENTRYPOINT ["/app/artex"]
