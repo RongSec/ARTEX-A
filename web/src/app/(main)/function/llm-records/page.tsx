@@ -24,6 +24,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
+import { toast } from "sonner";
+
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -134,6 +136,43 @@ export default function LLMRecordsPage() {
   // backend records nothing.
   const [recEnabled, setRecEnabled] = React.useState(false);
   const [recBusy, setRecBusy] = React.useState(false);
+
+  // 自动清理（2026-12-04 用户口径）：定期把超过 N 天的原始报文置空，避免磁盘写满。
+  const [retention, setRetention] = React.useState<{ enabled: boolean; days: number; min_free_gb: number } | null>(null);
+  const [stats, setStats] = React.useState<{ count: number; total_bytes: number; last24h_bytes: number; raw_bytes: number } | null>(null);
+  const [disk, setDisk] = React.useState<{ free_gb: number; used_pct: number; min_free_gb: number; alarm: boolean } | null>(null);
+  const [retBusy, setRetBusy] = React.useState(false);
+
+  const loadRetention = React.useCallback(async () => {
+    try {
+      const [r, st, dk] = await Promise.all([api.llmRecordsRetention(), api.llmRecordsStats(), api.systemDisk()]);
+      setRetention(r);
+      setStats(st);
+      setDisk(dk);
+    } catch {
+      /* 统计失败不阻塞列表 */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadRetention();
+  }, [loadRetention]);
+
+  const saveRetention = async (body: { enabled?: boolean; days?: number }) => {
+    setRetBusy(true);
+    try {
+      const r = await api.llmRecordsSetRetention(body);
+      setRetention((v) => (v ? { ...v, enabled: r.enabled, days: r.days } : v));
+      toast.success("已保存清理策略，已按新策略清理一次");
+      void loadRetention();
+    } catch (e) {
+      toast.error("保存失败：" + (e as Error).message);
+    } finally {
+      setRetBusy(false);
+    }
+  };
+
+  const fmtGB = (n: number) => (n / 1073741824).toFixed(n > 10 * 1073741824 ? 1 : 2) + "G";
 
   // Inline detail panel (Burp-style split, not a dialog)
   const [selected, setSelected] = React.useState<LLMRecordItem | null>(null);
@@ -343,6 +382,42 @@ export default function LLMRecordsPage() {
           >
             {recEnabled ? "录制中" : "已关闭"}
           </label>
+        </div>
+
+        {/* 自动清理策略：开关 + 保留天数 + 近 24h 占用（磁盘水位低于阈值时后端也会按此策略清理） */}
+        <div className="bg-muted/40 flex items-center gap-2 rounded-md border px-2.5 py-1">
+          <Switch
+            id="llm-retention-toggle"
+            size="sm"
+            checked={!!retention?.enabled}
+            disabled={retBusy || !retention}
+            onCheckedChange={(v) => void saveRetention({ enabled: v })}
+          />
+          <label htmlFor="llm-retention-toggle" className="cursor-pointer text-xs font-medium select-none">
+            自动清理
+          </label>
+          <Input
+            type="number"
+            min={1}
+            max={90}
+            value={retention?.days ?? 3}
+            disabled={retBusy || !retention}
+            onChange={(e) => {
+              const d = Number(e.target.value);
+              if (d >= 1) setRetention((v) => (v ? { ...v, days: d } : v));
+            }}
+            onBlur={(e) => void saveRetention({ days: Number(e.target.value) || 3 })}
+            className="h-7 w-14 text-center text-xs"
+          />
+          <span className="text-muted-foreground text-xs">天前的原始报文</span>
+          {stats && (
+            <span className="text-muted-foreground ml-1 text-xs tabular-nums">
+              近 24h 新增 <b className="text-foreground">{fmtGB(stats.last24h_bytes)}</b> / 总计 {fmtGB(stats.total_bytes)}
+            </span>
+          )}
+          {disk?.alarm && (
+            <span className="text-amber-600 text-xs">磁盘仅剩 {disk.free_gb.toFixed(1)}G（阈值 {disk.min_free_gb}G）</span>
+          )}
         </div>
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">

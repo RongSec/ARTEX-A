@@ -1522,6 +1522,22 @@ export const api = {
     return get<{ records: LLMRecordItem[]; total: number }>(`/llm/records?${sp}`);
   },
   llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
+  /** LLM 录制占用统计：总量、近 24 小时新增、原始报文字节。 */
+  llmRecordsStats: () =>
+    get<{ count: number; total_bytes: number; last24h_bytes: number; raw_bytes: number }>("/llm/records/stats"),
+  /** 自动清理设置（开关 + 保留天数）。 */
+  llmRecordsRetention: () =>
+    get<{ enabled: boolean; days: number; min_free_gb: number }>("/llm/records/retention"),
+  llmRecordsSetRetention: (body: { enabled?: boolean; days?: number }) =>
+    http<{ ok: boolean; enabled: boolean; days: number }>("/llm/records/retention", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  /** 磁盘水位（低于阈值会触发自动清理）。 */
+  systemDisk: () =>
+    get<{ path: string; total_gb: number; free_gb: number; used_pct: number; min_free_gb: number; alarm: boolean }>(
+      "/system/disk",
+    ),
   llmTasks: () => get<{ tasks: LLMTask[] }>(`/llm/records/tasks`),
   llmRecordsDeleteTask: (task: string) => del<{ deleted: number }>(`/llm/records?task=${encodeURIComponent(task)}`),
   // 按模型聚合本任务的 token 用量（来自常开的 llm_usage 计量账本，逐次调用精确，
