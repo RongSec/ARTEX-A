@@ -37,6 +37,12 @@ ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
+# go.mod 里有 `replace github.com/Autumn-27/norma => ./third_party/norma`
+# （vendored 依赖）。必须先把 third_party 拷进来再 download，否则
+# `go mod download` 会报 reading third_party/norma/go.mod: no such file
+# ——2026-12-04 用 GitHub 源码构建时暴露（历史本地构建都有 third_party，
+# 掩盖了这个顺序 bug）。
+COPY third_party ./third_party
 RUN go mod download
 COPY . .
 # embedui 读 server/webui/dist；.dockerignore 排除了本地产物，这里用真实构建覆盖。
