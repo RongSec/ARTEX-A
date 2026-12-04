@@ -100,3 +100,9 @@ web/.next.bak.*/
 
 # 本地验收用的运行时数据（容器挂载的 data 目录）
 /_verify_data/
+
+# 本地交叉编译产物（发版镜像在 CI/服务器 docker build，本地不留二进制）
+/artex-linux
+/artex-*-linux
+/artex-*.tgz
+/artex-hs-src.tgz
