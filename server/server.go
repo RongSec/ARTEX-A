@@ -330,6 +330,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	s.wireInterceptClarifier() // V13-CLARIFY:pending→人工 之间的「问规划者」澄清分支
+	// 磁盘水位守护：低于阈值时按「LLM 原始报文 → 超期审批 → 最久远流量」降级清理
+	// （2026-12-04：磁盘写满曾导致 PG checkpoint 损坏、数据库只能重建）。
+	s.startDiskGuard(s.ctx)
 	return s
 }
 
@@ -911,6 +914,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
+	mux.HandleFunc("GET /api/system/disk", s.systemDiskStatus)
+	mux.HandleFunc("GET /api/llm/records/stats", s.llmRecordsStats)
+	mux.HandleFunc("GET /api/llm/records/retention", s.llmRecordsGetRetention)
+	mux.HandleFunc("PUT /api/llm/records/retention", s.llmRecordsSetRetention)
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
 	mux.HandleFunc("DELETE /api/llm/records", s.pgDeleteLLMRecords)
 	mux.HandleFunc("GET /api/llm/records/tasks", s.pgLLMTasks)

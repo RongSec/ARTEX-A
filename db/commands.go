@@ -451,3 +451,86 @@ func nullIfEmpty(s string) any {
 	}
 	return s
 }
+
+// ---------- 磁盘水位守护（2026-12-04 用户口径）----------
+//
+// 磁盘快满时的降级顺序：先删 LLM 记录的原始报文（保留元数据与 token 统计），
+// 再删超期审批记录，最后删最久远的流量录制。三个方法各自返回释放的行数/字节。
+
+// LLMRecordsStats 统计 LLM 录制的体积与增量（设置页展示"近 24 小时新增占用"）。
+type LLMRecordsStats struct {
+	Count      int64 `json:"count"`
+	TotalBytes int64 `json:"total_bytes"`
+	Last24h    int64 `json:"last24h_bytes"`
+	RawBytes   int64 `json:"raw_bytes"` // 仅原始请求/响应字段
+}
+
+// LLMRecordsStats 返回录制总量与最近 24 小时新增（表 + TOAST 的实际占用）。
+func (d *DB) LLMRecordsStats() (*LLMRecordsStats, error) {
+	st := &LLMRecordsStats{}
+	if err := d.QueryRow(`
+SELECT count(*),
+       COALESCE(sum(pg_column_size(raw_request)+pg_column_size(raw_response)+
+                   pg_column_size(request_body)+pg_column_size(response_body)),0)
+FROM llm_records`).Scan(&st.Count, &st.TotalBytes); err != nil {
+		return nil, err
+	}
+	_ = d.QueryRow(`
+SELECT COALESCE(sum(pg_column_size(raw_request)+pg_column_size(raw_response)+
+                   pg_column_size(request_body)+pg_column_size(response_body)),0)
+FROM llm_records WHERE ts > now() - interval '24 hours'`).Scan(&st.Last24h)
+	_ = d.QueryRow(`SELECT COALESCE(sum(pg_column_size(raw_request)+pg_column_size(raw_response)),0) FROM llm_records`).Scan(&st.RawBytes)
+	return st, nil
+}
+
+// TrimLLMRecordsRaw 把超过 days 天的原始报文置空（保留行、token、耗时等元数据）。
+// 返回被清空的行数与估算释放的字节数。
+func (d *DB) TrimLLMRecordsRaw(days int) (int64, int64, error) {
+	if days < 1 {
+		days = 1
+	}
+	var before int64
+	_ = d.QueryRow(`SELECT COALESCE(sum(pg_column_size(raw_request)+pg_column_size(raw_response)),0)
+		FROM llm_records WHERE ts < now() - ($1 || ' days')::interval`, days).Scan(&before)
+	res, err := d.Exec(`UPDATE llm_records SET raw_request=NULL, raw_response=NULL
+		WHERE ts < now() - ($1 || ' days')::interval
+		  AND (raw_request IS NOT NULL OR raw_response IS NOT NULL)`, days)
+	if err != nil {
+		return 0, 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, before, nil
+}
+
+// DeleteInterceptPendingOlderThan 删除超过 days 天的审批记录（人工审批已无追溯价值时）。
+func (d *DB) DeleteInterceptPendingOlderThan(days int) (int64, error) {
+	if days < 1 {
+		days = 1
+	}
+	res, err := d.Exec(`DELETE FROM intercept_pending WHERE created_at < now() - ($1 || ' days')::interval`, days)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// OldestTrafficHosts 返回录制时间最早的 host（供磁盘守护按时间淘汰流量）。
+func (d *DB) OldestTrafficHosts(limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := d.Query(`SELECT host FROM traffic_hosts ORDER BY COALESCE(last_seen_at, first_seen_at) ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
