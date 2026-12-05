@@ -16,11 +16,11 @@
 #     宿主浏览器连 127.0.0.1 是空的，只能用 bridge + 端口映射。
 # 两者其余配置逐字相同，用 YAML 锚点共用一份，避免改一处漏一处。
 # run.sh / update.sh 会按系统自动带上 --profile host 或 --profile desktop。
-name: artex-hs
+name: artex-a
 
 x-artex-common: &artex-common
   image: ${ARTEX_IMAGE:-rongsec/artex-a:latest}
-  container_name: ${ARTEX_CONTAINER_NAME:-artex-hs}
+  container_name: ${ARTEX_CONTAINER_NAME:-artex-a}
   environment:
     ARTEX_PG_DSN: "${ARTEX_PG_DSN:?缺少 ARTEX_PG_DSN：先运行 bash docker/init-env.sh（./run.sh 会自动做）}"
     # 仅首次启动建管理员（用户名 ARTEX）；之后改这里无效，去页面改密码。
@@ -142,4 +142,8 @@ services:
       retries: 10
 
 volumes:
+  # 卷名固定为 artex-hs_dbdata：项目名从 artex-hs 改成 artex-a 之后，
+  # 若跟着改名会变成一份新空卷，已有数据库就"不见了"（数据还在旧卷里）。
+  # 显式固定名字，改项目名不影响数据。
   dbdata:
+    name: ${ARTEX_DB_VOLUME:-artex-hs_dbdata}

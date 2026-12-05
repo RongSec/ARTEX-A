@@ -154,9 +154,9 @@ load_env() {
       esac ;;
   esac
   IMAGE="${ARTEX_IMAGE:-rongsec/artex-a:latest}"
-  # 服务名随网络形态走（artex-host / artex-desktop），容器名始终是 artex-hs。
+  # 服务名随网络形态走（artex-host / artex-desktop），容器名始终是 artex-a。
   SERVICE="artex-$PROFILE"
-  CONTAINER="${ARTEX_CONTAINER_NAME:-artex-hs}"
+  CONTAINER="${ARTEX_CONTAINER_NAME:-artex-a}"
   if [ -n "${ARTEX_LISTEN_ADDR:-}" ]; then
     PORT="${ARTEX_LISTEN_ADDR##*:}"
   else
