@@ -691,6 +691,26 @@ const (
 	defaultSearxngURL = "http://127.0.0.1:18080"
 )
 
+// ensureSearxngSetting 在启动时把 SearXNG 地址落成一条可见的设置项。
+// 已经有值（用户手改过）就绝不动。
+func (s *Server) ensureSearxngSetting() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if v, has, err := s.m.pg.GetSetting(settingSearxngURL); err == nil && has && strings.TrimSpace(v) != "" {
+		return
+	}
+	u := strings.TrimSpace(os.Getenv("ARTEX_SEARXNG_URL"))
+	if u == "" {
+		u = defaultSearxngURL
+	}
+	if err := s.m.pg.SetSetting(settingSearxngURL, u); err != nil {
+		log.Printf("[searxng] 预填地址失败: %v", err)
+		return
+	}
+	log.Printf("[searxng] 已预填搜索后端地址: %s", u)
+}
+
 // searxngURL 返回当前 SearXNG 地址（设置里空=默认本机实例）。设置页的
 // 「测试搜索」与 agent 工具读同一份，避免两处各算一次。
 func (s *Server) searxngURL() string {

@@ -34,6 +34,8 @@ RUN npm run build
 FROM golang:1.26 AS build
 # 国内网络默认走 goproxy.cn（--build-arg GOPROXY= 可切回官方源）。
 ARG GOPROXY=https://goproxy.cn,direct
+# 版本号编进二进制（不传则显示 dev，用户反馈"系统版本是 dev"就是这里漏了）。
+ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -49,7 +51,7 @@ COPY . .
 COPY --from=web /src/web/out ./server/webui/dist
 ENV CGO_ENABLED=0 \
     GOOS=linux
-RUN go build -trimpath -tags embedui -ldflags "-s -w" -o /out/artex ./cmd/artex
+RUN go build -trimpath -tags embedui -ldflags "-s -w -X main.version=${VERSION}" -o /out/artex ./cmd/artex
 
 # ---------- 3. 运行阶段：LibreOffice + 中文字体 ----------
 FROM debian:bookworm-slim
