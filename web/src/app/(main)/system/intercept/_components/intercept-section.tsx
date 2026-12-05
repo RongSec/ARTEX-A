@@ -251,6 +251,37 @@ function JudgeCard() {
     if (cfg.enabled) loadUsage();
   }, [cfg.enabled, loadUsage]);
 
+  // 提示词编辑区当前页签：审批（判官）/ 澄清（规划者四问）。
+  const [promptTab, setPromptTab] = React.useState<"judge" | "clarify">("judge");
+  const [clarify, setClarify] = React.useState<{ prompt: string; effective: string; is_default: boolean } | null>(null);
+
+  const loadClarify = React.useCallback(async () => {
+    try {
+      const c = await api.clarifyPromptGet();
+      setClarify({ prompt: c.prompt, effective: c.effective, is_default: c.is_default });
+    } catch {
+      /* 读不到不影响判官编辑 */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadClarify();
+  }, [loadClarify]);
+
+  async function saveClarify(text: string) {
+    setSaving(true);
+    try {
+      const r = await api.clarifyPromptSet(text);
+      const c = await api.clarifyPromptGet();
+      setClarify({ prompt: c.prompt, effective: c.effective, is_default: c.is_default });
+      toast.success(r.is_default ? "已恢复澄清默认模板" : "澄清提示词已保存");
+    } catch (e) {
+      toast.error("保存失败: " + (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   function patch(p: Partial<JudgeConfig>) {
     setCfg((c) => ({ ...c, ...p }));
   }
@@ -345,23 +376,78 @@ function JudgeCard() {
           {/* 左:提示词编辑器(直接展开,主区域) */}
           <Card className="lg:col-span-3">
             <CardContent className="flex h-full flex-col gap-2 p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-medium">审批提示词</p>
-                  <p className="text-xs text-muted-foreground">模型据此判定 ALLOW / ASK / DENY，可直接编辑</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant={promptTab === "judge" ? "secondary" : "ghost"}
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => setPromptTab("judge")}
+                  >
+                    审批提示词
+                  </Button>
+                  <Button
+                    variant={promptTab === "clarify" ? "secondary" : "ghost"}
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => setPromptTab("clarify")}
+                  >
+                    澄清提示词
+                  </Button>
                 </div>
-                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={restorePrompt} disabled={saving}>
-                  恢复默认模板
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => (promptTab === "judge"
+                      ? void save()
+                      : void saveClarify((clarify?.prompt ?? "").trim() === "" ? "" : (clarify?.prompt ?? "")))}
+                    disabled={saving}
+                  >
+                    {promptTab === "judge" ? "保存审批提示词" : "保存澄清提示词"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => (promptTab === "judge" ? void restorePrompt() : void saveClarify(""))}
+                    disabled={saving}
+                  >
+                    恢复默认模板
+                  </Button>
+                </div>
               </div>
-              <Textarea
-                className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
-                value={cfg.prompt}
-                onChange={(e) => patch({ prompt: e.target.value })}
-                placeholder="留空使用内置模板"
-                spellCheck={false}
-              />
-              <p className="text-right text-[11px] text-muted-foreground">{cfg.prompt.length} 字</p>
+              <p className="text-xs text-muted-foreground">
+                {promptTab === "judge"
+                  ? "模型据此判定 ALLOW / ASK / DENY，可直接编辑"
+                  : "模型据此回答四问并给出 allow / deny / ask_human；只有 ask 才回落人工，判官故障不进入澄清"}
+              </p>
+              {promptTab === "judge" ? (
+                <>
+                  <Textarea
+                    className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
+                    value={cfg.prompt}
+                    onChange={(e) => patch({ prompt: e.target.value })}
+                    placeholder="留空使用内置模板"
+                    spellCheck={false}
+                  />
+                  <p className="text-right text-[11px] text-muted-foreground">{cfg.prompt.length} 字</p>
+                </>
+              ) : (
+                <>
+                  <Textarea
+                    className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
+                    value={clarify?.prompt ?? ""}
+                    onChange={(e) => setClarify((c) => (c ? { ...c, prompt: e.target.value } : { prompt: e.target.value, effective: e.target.value, is_default: false }))}
+                    placeholder="留空使用内置模板"
+                    spellCheck={false}
+                  />
+                  <p className="text-right text-[11px] text-muted-foreground">
+                    {(clarify?.prompt ?? "").length} 字{clarify?.is_default ? "（当前为内置默认）" : ""}
+                  </p>
+                </>
+              )}
             </CardContent>
           </Card>
 

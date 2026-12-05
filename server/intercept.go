@@ -758,6 +758,35 @@ func (s *Server) wireInterceptClarifier() {
 		if !res.Answered {
 			log.Printf("[clarify] pending #%d task %s 澄清失败：模型输出无法解析（答不上来/格式无效），输出 %d 字，前 200 字：%s", pendingID, taskID, len([]rune(text)), truncRunes(text, 200))
 		}
+
+		// 结构化追问：归属不明时只追问 data_owner 一个字段（最多一轮，避免多轮拖慢）。
+		// 2026-12-05 用户口径：预设结构化问题 → 不够就追问 → 够了就判定。
+		if res.Answered && (res.DataOwner == "" || strings.EqualFold(res.DataOwner, "unknown")) {
+			follow := "你的回答里数据归属不确定。请只依据【近期执行记录】重答一个字段：\n" +
+				"data_owner = none(纯只读) / ours(只动本次测试自己新增的产物) / target(改动目标原有数据) / unknown\n" +
+				"evidence = 引用的记录编号（如 记录#1700）。\n只输出 JSON：{\"data_owner\":\"...\",\"evidence\":\"记录#...\"}"
+			if t2, err2 := streamCollectTextMax(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800); err2 == nil {
+				if r2 := intercept.ParseClarify(t2); r2.DataOwner != "" && !strings.EqualFold(r2.DataOwner, "unknown") {
+					log.Printf("[clarify] pending #%d task %s 追问后归属=%s", pendingID, taskID, r2.DataOwner)
+					res.DataOwner = r2.DataOwner
+					if strings.TrimSpace(res.Evidence) == "" || strings.EqualFold(res.Evidence, "insufficient") {
+						res.Evidence = r2.Evidence
+					}
+				}
+			}
+		}
+
+		// 代码兜底合成 verdict：以结构化字段为准，不信任模型自评。
+		switch strings.ToLower(strings.TrimSpace(res.DataOwner)) {
+		case "target":
+			res.Verdict = "deny"
+		case "none", "ours":
+			res.Verdict = "allow"
+		default:
+			if res.Verdict == "" || res.Verdict == "allow" {
+				res.Verdict = "ask_human"
+			}
+		}
 		return res
 	})
 }

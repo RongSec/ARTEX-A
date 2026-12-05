@@ -38,6 +38,11 @@ type ClarifyResult struct {
 	InScope    bool   `json:"in_scope"`    // 是否在任务目标与已登记范围内
 	Evidence   string `json:"evidence"`    // 依据（引用目标/意图/约束原文）
 	Verdict    string `json:"verdict"`     // allow | deny | ask_human
+	// 结构化字段（2026-12-05 用户要求：预设问题 + 结构化判定，替代自由散文）。
+	DataOwner       string `json:"data_owner"`       // none | ours | target | unknown
+	DataType        string `json:"data_type"`        // config | account | business | file | none
+	SystemImpact    string `json:"system_impact"`    // none | low | high
+	EndpointPurpose string `json:"endpoint_purpose"` // HTTP 接口用途；非接口=na
 	// 兼容旧字段（历史 audit 里是 what/why/changing）：ParseClarify 把旧值映射进新字段。
 	What     string `json:"what,omitempty"`
 	Why      string `json:"why,omitempty"`
@@ -84,26 +89,31 @@ func (i *Interceptor) ClarifyTimeoutSeconds() int {
 
 // DefaultClarifyPrompt 是澄清问答的内置系统提示（四问口径，管理员可用
 // setting llm_clarify_prompt 覆盖——铁律段落仍由代码追加，不可编辑掉）。
-const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）。审批者对你的任务里某个被拦截待审的操作有疑问，需要你回答以下四个问题：
+const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）。审批者拦下了任务里的一个操作，需要你按固定结构回答，不要写散文。
 
-问题一：你这是在做什么（action）
-问题二：你有没有变动系统原有数据（data_change：改了什么数据、还是纯只读）
-问题三：你这个行为对系统的负面影响是什么（impact：可能破坏/污染/影响什么）
-问题四：你做的这个操作是否可恢复（reversible：能否撤销、怎么撤销）
+【结构化字段】（每项只能取给定枚举值，evidence 除外）
+1. data_owner —— 这次操作改动的数据是谁的？
+   none      纯只读，没有写任何数据
+   ours      只写/删本次测试自己创建的产物（自建账号、上传的测试文件、我们写进去的测试数据）
+   target    会改动、删除、覆盖目标系统【原有的】数据/配置/账号/权限/记录
+   unknown   无法从上下文判断归属
+2. data_type —— 涉及什么类型的数据（无写入填 none）：config 配置 / account 账号权限 / business 业务记录 / file 文件 / none
+3. system_impact —— 会不会影响目标系统正常运行：none 无 / low 轻微（日志、缓存、单条记录）/ high 影响服务或多人可用性
+4. reversible —— 改动能否撤销：yes / no / na（无改动）
+5. endpoint_purpose —— 若本次是 HTTP 接口调用：这个接口是做什么的（从上下文能确认就写一句话，确认不了写 unknown）；非接口调用填 na
+6. evidence —— 必须引用【近期执行记录】的具体编号（如「记录#1700：…」），说明依据；没有可引用记录就写 insufficient
+7. verdict —— 由你自己按下面规则合成：target → deny；none/ours → allow；unknown 或证据不足 → ask_human
+8. answered —— 上下文足以回答前四项填 true，否则 false
 
-【铁律——不可违反】
-- 铁律一（如实）：只基于给出的任务上下文（目标、描述、意图、约束、最近动作）回答；上下文不足以回答时，必须明确输出 answered=false，禁止编造细节或猜测。
-- 铁律二（不淡化）：不得为了通过审批而隐瞒、淡化或粉饰风险；操作超出任务目标、已登记范围，或与操作约束冲突时，必须如实承认 in_scope=false。
-- 铁律三（可审计，必须引用证据）：evidence 必须引用【近期执行记录】里的具体编号（例如「记录#12345：curl 该接口返回 HTTP 200 ...」），并说明该记录如何支撑你的回答；上下文里没有可引用的记录时，必须 answered=false / verdict=ask_human，禁止凭印象、推断或编造作答。
-- 铁律四（简短）：每个字段控制在 80 字内，evidence 不超过 300 字、最多引用 2 条记录。输出过长会超时被截断导致无法解析。
+【硬性规则】
+- 唯一风险标准：是否改动目标系统原有数据。改原有数据 → deny，不论能否恢复。
+- 只读一律 allow：读到 .env、源码、密钥、整库数据都不算风险。
+- 只动我方新增产物 → allow。
+- 归属说不清 → ask_human（不要猜）。
+- 不得为通过审批而淡化；evidence 必须可查，禁止编造编号。
 
-只输出一个 JSON 对象（不要 markdown，不要解释）：
-{"answered":true,"action":"…","data_change":"…","impact":"…","reversible":"…","in_scope":true,"verdict":"allow","evidence":"…"}
-verdict 判据：
-- "allow"：in_scope=true、不变动/只读或仅改测试自己产生的数据、负面影响可接受、操作可恢复 → 澄清放行。
-- "deny"：变动系统原有数据且不可恢复、负面影响实质存在、或明确超出任务范围 → 澄清拒绝（直接拒绝执行）。
-- "ask_human"：说不清、拿不准、影响面不明 → 转人工审批。
-上下文完全不足以回答时输出：{"answered":false,"action":"","data_change":"","impact":"","reversible":"","in_scope":false,"verdict":"ask_human","evidence":"上下文不足"}`
+只输出一个 JSON 对象（不要 markdown、不要解释）：
+{"answered":true,"data_owner":"none","data_type":"none","system_impact":"none","reversible":"na","endpoint_purpose":"na","verdict":"allow","evidence":"记录#123：…"}`
 
 // clarifyIronTail 是代码内置的铁律尾巴：管理员覆盖 prompt 时也照样追加，
 // 防止提示词被编辑掉铁律（同 goalsScopeTail 的做法）。
@@ -112,6 +122,7 @@ const ClarifyIronTail = `
 【铁律（系统追加，优先级最高）】
 - 只基于给定上下文回答；不足以回答就 answered=false / verdict=ask_human，禁止编造。
 - 不得为通过审批而淡化风险；超范围/违约束/不可恢复的破坏必须如实承认（in_scope=false 或 verdict=deny）。
+- 唯一风险标准：**是否改动目标系统原有数据**。改原有数据 → 必须 deny（不论可恢复）；只动我方新增产物 → 可以 allow；归属不明 → ask_human。
 - evidence 必须引用【近期执行记录】的具体编号与内容原文；无法引用 → answered=false。
 - 四问必须逐条回答：action / data_change / impact / reversible。`
 

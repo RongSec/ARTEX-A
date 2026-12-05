@@ -1523,6 +1523,16 @@ export const api = {
   },
   llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
   /** LLM 录制占用统计：总量、近 24 小时新增、原始报文字节。 */
+  // 澄清提示词（在「审批提示词」旁并列展示/编辑；空=内置默认）
+  clarifyPromptGet: () =>
+    get<{ prompt: string; effective: string; default_prompt: string; iron_tail: string; is_default: boolean }>(
+      "/intercept/clarify-prompt",
+    ),
+  clarifyPromptSet: (prompt: string) =>
+    http<{ ok: boolean; is_default: boolean; effective: string }>("/intercept/clarify-prompt", {
+      method: "PUT",
+      body: JSON.stringify({ prompt }),
+    }),
   llmRecordsStats: () =>
     get<{ count: number; total_bytes: number; last24h_bytes: number; raw_bytes: number }>("/llm/records/stats"),
   /** 自动清理设置（开关 + 保留天数）。 */
