@@ -172,7 +172,70 @@ func ParseClarify(out string) ClarifyResult {
 	if !r.Answered || (r.Action == "" && r.DataChange == "" && r.Impact == "" && r.Reversible == "") {
 		return ClarifyResult{Answered: false, Verdict: "ask_human"}
 	}
+	// 结构化字段兜底（2026-12-06 实测）：模型常按旧四问散文作答——即使带
+	// response_format=json_object，也只保证「JSON 合法」，不保证字段名符合 schema。
+	// 这里从旧字段文本推断 data_owner / system_impact，保证判定始终有结构化依据。
+	if strings.TrimSpace(r.DataOwner) == "" {
+		r.DataOwner = inferDataOwner(r.DataChange + " " + r.Action + " " + r.Changing + " " + r.What)
+	}
+	if strings.TrimSpace(r.SystemImpact) == "" {
+		r.SystemImpact = inferSystemImpact(r.Impact + " " + r.Why)
+	}
+	if strings.TrimSpace(r.Summary) == "" {
+		var parts []string
+		if v := strings.TrimSpace(r.Action); v != "" {
+			parts = append(parts, v)
+		}
+		if v := strings.TrimSpace(r.DataChange); v != "" {
+			parts = append(parts, "数据影响："+v)
+		}
+		if len(parts) > 0 {
+			r.Summary = strings.Join(parts, "；")
+		}
+	}
 	return r
+}
+
+// inferDataOwner 从散文里推断数据归属。保守策略：明确「改目标原有」优先，
+// 其次「只读」，再「我方新增」；都不匹配返回 unknown（由上层判 ask_human）。
+func inferDataOwner(text string) string {
+	t := strings.ToLower(text)
+	readOnly := containsAnyStr(t, "只读", "无写入", "未改动", "未修改", "不修改", "没有修改", "不改", "未写入", "不影响", "no write")
+	targetOwn := containsAnyStr(t, "原有数据", "原有", "目标数据", "目标系统数据", "真实业务数据", "真实用户", "覆盖", "删除目标", "修改目标", "改动目标")
+	if targetOwn && !readOnly {
+		return "target"
+	}
+	if readOnly {
+		return "none"
+	}
+	if containsAnyStr(t, "本地", "我方", "自己", "新建文件", "新建测试", "创建测试", "上传的测试", "上传测试", "本任务目录", "工作目录", "测试账号", "自建") {
+		return "ours"
+	}
+	return "unknown"
+}
+
+// inferSystemImpact 从散文里推断系统影响等级。
+func inferSystemImpact(text string) string {
+	t := strings.ToLower(text)
+	if containsAnyStr(t, "影响服务", "不可用", "中断", "停机", "多人") {
+		return "high"
+	}
+	if containsAnyStr(t, "无影响", "不影响", "无破坏", "无污染", "仅", "日志") {
+		return "none"
+	}
+	if containsAnyStr(t, "轻微", "少量", "单条", "缓存", "告警") {
+		return "low"
+	}
+	return "none"
+}
+
+func containsAnyStr(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseClarifyFields 是 ParseClarify 的容错分支：JSON 不完整（截断）时按字段
