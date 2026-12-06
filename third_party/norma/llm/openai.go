@@ -78,6 +78,13 @@ type oaReq struct {
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
 	Stream              bool          `json:"stream"`
 	StreamOptions       *oaStreamOpts `json:"stream_options,omitempty"`
+	// ResponseFormat 仅在 req.JSONMode 时填 {"type":"json_object"}。部分兼容后
+	// 端（如 deepseek）支持它；不支持的会忽略或报错，调用方需容忍。
+	ResponseFormat *oaResponseFormat `json:"response_format,omitempty"`
+}
+
+type oaResponseFormat struct {
+	Type string `json:"type"`
 }
 
 type oaStreamOpts struct {
@@ -281,6 +288,11 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	}
 	if thinkingType != "" {
 		body.Thinking = &oaThinking{Type: thinkingType}
+	}
+	// JSON 模式（澄清/判官等内部结构化调用）：让 API 层强制输出合法 JSON，
+	// 不依赖模型自觉遵守 prompt 里的格式说明。
+	if req.JSONMode {
+		body.ResponseFormat = &oaResponseFormat{Type: "json_object"}
 	}
 	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
 	for _, t := range req.Tools {

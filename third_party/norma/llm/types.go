@@ -188,4 +188,9 @@ type CompletionRequest struct {
 	// tokens on reasoning and never replays thinking blocks (which Anthropic
 	// rejects when thinking is off).
 	Thinking string
+	// JSONMode 要求 provider 走 JSON 输出模式（OpenAI 兼容后端：response_format=
+	// {"type":"json_object"}）。用于「必须返回结构化 JSON」的内部调用（澄清问答、
+	// 判官裁决）——2026-12-05 实测 deepseek 在纯 prompt 约束下经常回旧字段，
+	// 必须由 API 层强制。
+	JSONMode bool
 }

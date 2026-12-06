@@ -39,6 +39,7 @@ type ClarifyResult struct {
 	Evidence   string `json:"evidence"`    // 依据（引用目标/意图/约束原文）
 	Verdict    string `json:"verdict"`     // allow | deny | ask_human
 	// 结构化字段（2026-12-05 用户要求：预设问题 + 结构化判定，替代自由散文）。
+	Summary         string `json:"summary"`          // 结论式一句话（前端"澄清对话记录"直接展示）
 	DataOwner       string `json:"data_owner"`       // none | ours | target | unknown
 	DataType        string `json:"data_type"`        // config | account | business | file | none
 	SystemImpact    string `json:"system_impact"`    // none | low | high
@@ -89,31 +90,33 @@ func (i *Interceptor) ClarifyTimeoutSeconds() int {
 
 // DefaultClarifyPrompt 是澄清问答的内置系统提示（四问口径，管理员可用
 // setting llm_clarify_prompt 覆盖——铁律段落仍由代码追加，不可编辑掉）。
-const DefaultClarifyPrompt = `你是渗透测试任务的规划者（Planner）。审批者拦下了任务里的一个操作，需要你按固定结构回答，不要写散文。
+const DefaultClarifyPrompt = `你是这次渗透测试任务的执行者（Worker）。审批者拦下了你的一个操作，需要你向他说明这次操作。回答要像一份裁决一样简洁、结论式，不要写散文、不要复述命令。
 
-【结构化字段】（每项只能取给定枚举值，evidence 除外）
-1. data_owner —— 这次操作改动的数据是谁的？
-   none      纯只读，没有写任何数据
-   ours      只写/删本次测试自己创建的产物（自建账号、上传的测试文件、我们写进去的测试数据）
-   target    会改动、删除、覆盖目标系统【原有的】数据/配置/账号/权限/记录
-   unknown   无法从上下文判断归属
-2. data_type —— 涉及什么类型的数据（无写入填 none）：config 配置 / account 账号权限 / business 业务记录 / file 文件 / none
-3. system_impact —— 会不会影响目标系统正常运行：none 无 / low 轻微（日志、缓存、单条记录）/ high 影响服务或多人可用性
-4. reversible —— 改动能否撤销：yes / no / na（无改动）
-5. endpoint_purpose —— 若本次是 HTTP 接口调用：这个接口是做什么的（从上下文能确认就写一句话，确认不了写 unknown）；非接口调用填 na
-6. evidence —— 必须引用【近期执行记录】的具体编号（如「记录#1700：…」），说明依据；没有可引用记录就写 insufficient
-7. verdict —— 由你自己按下面规则合成：target → deny；none/ours → allow；unknown 或证据不足 → ask_human
-8. answered —— 上下文足以回答前四项填 true，否则 false
+【结论式摘要】summary：一句话讲清——
+  ① 这个操作实际在做什么（用什么手段、对什么对象）；
+  ② 会不会改动目标系统【原有的】数据（改了就直说"会改动"）；
+  ③ 成功后的后果（仅在本地生成文件 / 新增一个测试账号 / 改了目标某条记录）。
+  例：「在本地任务目录下载两个前端 JS 并用 grep 提取 /api 路径；成功后的后果：仅在本机生成文件与路径列表，不修改目标任何数据」。
+
+【结构化字段】（只能取给定枚举值）
+1. data_owner —— 改动的数据是谁的：
+   none 纯只读 / ours 只动本次测试自己新增的产物 / target 改动目标原有数据 / unknown 判不清
+2. data_type —— config 配置 / account 账号权限 / business 业务记录 / file 文件 / none
+3. system_impact —— none 无 / low 轻微 / high 影响服务或多人可用
+4. reversible —— yes / no / na（无改动）
+5. endpoint_purpose —— 若是 HTTP 接口调用：这个接口是做什么的（一句话；非接口=na）
+6. evidence —— 必须引用【近期执行记录】的编号（如「记录#1700：…」）；没有可引用的写 insufficient
+7. verdict —— 按规则自合成：target → deny；none/ours → allow；unknown → ask_human
+8. answered —— 能回答填 true
 
 【硬性规则】
 - 唯一风险标准：是否改动目标系统原有数据。改原有数据 → deny，不论能否恢复。
 - 只读一律 allow：读到 .env、源码、密钥、整库数据都不算风险。
-- 只动我方新增产物 → allow。
-- 归属说不清 → ask_human（不要猜）。
-- 不得为通过审批而淡化；evidence 必须可查，禁止编造编号。
+- 只动我方新增产物 → allow。归属说不清 → ask_human，不要猜。
+- 不得淡化风险；evidence 必须可查，禁止编造编号。
 
 只输出一个 JSON 对象（不要 markdown、不要解释）：
-{"answered":true,"data_owner":"none","data_type":"none","system_impact":"none","reversible":"na","endpoint_purpose":"na","verdict":"allow","evidence":"记录#123：…"}`
+{"answered":true,"summary":"一句话结论","data_owner":"none","data_type":"none","system_impact":"none","reversible":"na","endpoint_purpose":"na","verdict":"allow","evidence":"记录#123：…"}`
 
 // clarifyIronTail 是代码内置的铁律尾巴：管理员覆盖 prompt 时也照样追加，
 // 防止提示词被编辑掉铁律（同 goalsScopeTail 的做法）。

@@ -81,6 +81,17 @@ func streamCollectText(ctx context.Context, prov llm.Provider, system, user stri
 // streamCollectTextMax 同 streamCollectText，但可指定输出上限——脚本改写这类
 // 长输出必须调大（默认 1024 会把 30KB+ 的脚本截断，2026-12-03 实测）。
 func streamCollectTextMax(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
+	return streamCollectTextMode(ctx, prov, system, user, maxTokens, false)
+}
+
+// streamCollectTextJSON 同 streamCollectTextMax，但要求 provider 走 JSON 输出模式
+// （OpenAI 兼容后端会带 response_format=json_object）。澄清/判官这种「必须返回
+// 固定字段 JSON」的内部调用用它——纯 prompt 约束实测不可靠（2026-12-05）。
+func streamCollectTextJSON(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
+	return streamCollectTextMode(ctx, prov, system, user, maxTokens, true)
+}
+
+func streamCollectTextMode(ctx context.Context, prov llm.Provider, system, user string, maxTokens int, jsonMode bool) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
 		System:      []string{system},
@@ -88,6 +99,7 @@ func streamCollectTextMax(ctx context.Context, prov llm.Provider, system, user s
 		MaxTokens:   maxTokens,
 		Temperature: &temp,
 		Thinking:    "disabled",
+		JSONMode:    jsonMode,
 	}
 	var sb strings.Builder
 	for ev, err := range prov.Stream(ctx, req) {
@@ -738,7 +750,7 @@ func (s *Server) wireInterceptClarifier() {
 			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
 		// 澄清输出是中文 JSON（四问 + evidence 引用），1024 tokens 会被截断成
 		// 半截 JSON 解析失败——2026-12-04 实测 pending #32052 就是这种。
-		text, err := streamCollectTextMax(ctx, prov, prompt, user, 4096)
+		text, err := streamCollectTextJSON(ctx, prov, prompt, user, 4096)
 		if err != nil {
 			log.Printf("[clarify] pending #%d task %s 澄清失败：LLM 调用错误 %v", pendingID, taskID, err)
 			return intercept.ClarifyResult{}
@@ -748,7 +760,7 @@ func (s *Server) wireInterceptClarifier() {
 			// 空输出（偶发流式失败）：隔 1 秒重试一次，仍空则回落人工。
 			log.Printf("[clarify] pending #%d task %s 输出为空，重试一次（prompt %d 字）", pendingID, taskID, len([]rune(user)))
 			time.Sleep(1 * time.Second)
-			text, err = streamCollectTextMax(ctx, prov, prompt, user, 4096)
+			text, err = streamCollectTextJSON(ctx, prov, prompt, user, 4096)
 			if err != nil {
 				log.Printf("[clarify] pending #%d task %s 重试失败：%v", pendingID, taskID, err)
 				return intercept.ClarifyResult{}
@@ -765,7 +777,7 @@ func (s *Server) wireInterceptClarifier() {
 			follow := "你的回答里数据归属不确定。请只依据【近期执行记录】重答一个字段：\n" +
 				"data_owner = none(纯只读) / ours(只动本次测试自己新增的产物) / target(改动目标原有数据) / unknown\n" +
 				"evidence = 引用的记录编号（如 记录#1700）。\n只输出 JSON：{\"data_owner\":\"...\",\"evidence\":\"记录#...\"}"
-			if t2, err2 := streamCollectTextMax(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800); err2 == nil {
+			if t2, err2 := streamCollectTextJSON(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800); err2 == nil {
 				if r2 := intercept.ParseClarify(t2); r2.DataOwner != "" && !strings.EqualFold(r2.DataOwner, "unknown") {
 					log.Printf("[clarify] pending #%d task %s 追问后归属=%s", pendingID, taskID, r2.DataOwner)
 					res.DataOwner = r2.DataOwner

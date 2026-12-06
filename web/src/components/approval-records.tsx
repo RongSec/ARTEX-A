@@ -367,7 +367,7 @@ export function ApprovalDetail({
           {audit?.clarification ? (
             <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-medium text-xs">澄清对话记录（问规划者：①在做什么 ②有无变动系统原有数据 ③负面影响 ④是否可恢复）</h3>
+                <h3 className="font-medium text-xs">澄清结论（执行者说明这次操作在做什么）</h3>
                 <ClarifyBadge c={audit.clarification} />
               </div>
               {audit.clarification.answered === false ? (
@@ -375,15 +375,54 @@ export function ApprovalDetail({
                   已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
                 </p>
               ) : (
+                <div className="flex flex-col gap-2">
+                  {/* 结论式一句话（优先 summary；历史数据回落到旧四问拼装） */}
+                  <p className="whitespace-pre-wrap break-words text-sm leading-6">
+                    {audit.clarification.summary ||
+                      [audit.clarification.action, audit.clarification.data_change]
+                        .filter(Boolean)
+                        .join("；") ||
+                      "—"}
+                  </p>
                 <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
-                  <dt className="text-muted-foreground">①在做什么</dt>
-                  <dd className="break-words">{audit.clarification.action || (audit.clarification as { what?: string }).what || "—"}</dd>
-                  <dt className="text-muted-foreground">②变动原有数据</dt>
-                  <dd className="break-words">{audit.clarification.data_change || (audit.clarification as { changing?: string }).changing || "—"}</dd>
-                  <dt className="text-muted-foreground">③负面影响</dt>
-                  <dd className="break-words">{audit.clarification.impact || (audit.clarification as { why?: string }).why || "—"}</dd>
-                  <dt className="text-muted-foreground">④是否可恢复</dt>
+                  <dt className="text-muted-foreground">数据归属</dt>
+                  <dd className="break-words">
+                    {({
+                      none: "纯只读，未改动任何数据",
+                      ours: "只动本次测试自己新增的产物",
+                      target: "会改动目标原有数据",
+                      unknown: "归属判不清",
+                    } as Record<string, string>)[audit.clarification.data_owner ?? ""] ||
+                      (audit.clarification.data_change ?? "—")}
+                  </dd>
+                  <dt className="text-muted-foreground">数据类型</dt>
+                  <dd className="break-words">
+                    {({
+                      config: "配置",
+                      account: "账号权限",
+                      business: "业务记录",
+                      file: "文件",
+                      none: "无",
+                    } as Record<string, string>)[audit.clarification.data_type ?? ""] || "—"}
+                  </dd>
+                  <dt className="text-muted-foreground">系统影响</dt>
+                  <dd className="break-words">
+                    {({
+                      none: "无",
+                      low: "轻微（日志/缓存/单条记录）",
+                      high: "影响服务或多人可用",
+                    } as Record<string, string>)[audit.clarification.system_impact ?? ""] ||
+                      audit.clarification.impact ||
+                      "—"}
+                  </dd>
+                  <dt className="text-muted-foreground">可恢复</dt>
                   <dd className="break-words">{audit.clarification.reversible || "—"}</dd>
+                  {audit.clarification.endpoint_purpose && audit.clarification.endpoint_purpose !== "na" ? (
+                    <>
+                      <dt className="text-muted-foreground">接口用途</dt>
+                      <dd className="break-words">{audit.clarification.endpoint_purpose}</dd>
+                    </>
+                  ) : null}
                   <dt className="text-muted-foreground">范围内</dt>
                   <dd>{audit.clarification.in_scope ? "是" : "否"}</dd>
                   {audit.clarification.evidence ? (
@@ -398,9 +437,10 @@ export function ApprovalDetail({
                       ? "澄清成功，允许放行"
                       : audit.clarification.verdict === "deny"
                         ? "澄清拒绝：规划者判定超范围/不可恢复，已拒绝执行"
-                        : "规划者说明不清或影响面不明 → 转人工审批"}
+                        : "说明不清或影响面不明 → 转人工审批"}
                   </dd>
                 </dl>
+                </div>
               )}
             </div>
           ) : null}
@@ -412,6 +452,13 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
             <ClarifyBadge c={audit?.clarification} />
           </div>
+          {/* 原始判定（保留，不被澄清结果覆盖）：规则/判官最初给出的动作与理由 */}
+          {audit?.initial_action ? (
+            <p className="text-xs text-muted-foreground">
+              原始判定：{actionLabels[audit.initial_action] ?? audit.initial_action}
+              {audit.initial_reason ? ` —— ${audit.initial_reason}` : ""}
+            </p>
+          ) : null}
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
             {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
           </p>

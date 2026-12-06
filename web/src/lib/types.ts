@@ -1644,7 +1644,14 @@ export interface InterceptAudit {
   decision_reason?: string;
   /** V13-CLARIFY：审批前「问规划者」的澄清问答（自动澄清分支写入）。 */
   clarification?: {
-    answered?: boolean; // false = 问了但规划者没答上来（澄清失败/上下文不足）
+    answered?: boolean; // false = 问了但执行者没答上来（澄清失败/上下文不足）
+    /** 结论式一句话（2026-12-06）：这个操作在做什么 + 会不会动目标原有数据 */
+    summary?: string;
+    /** 结构化字段（2026-12-06 用户口径） */
+    data_owner?: "none" | "ours" | "target" | "unknown";
+    data_type?: "config" | "account" | "business" | "file" | "none";
+    system_impact?: "none" | "low" | "high";
+    endpoint_purpose?: string;
     /** 四问（2026-12-02 口径）：①在做什么 ②有无变动原有数据 ③负面影响 ④是否可恢复 */
     action?: string;
     data_change?: string;
