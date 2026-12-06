@@ -304,16 +304,22 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 		}
 		if taskEmit != nil {
 			taskEmit(db.Activity{Kind: "intercept_request",
-				Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已问规划者：无法回答，转人工审批",
-				Detail:  "澄清调用失败或上下文不足，规划者未能给出四问回答。"})
+				Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已向执行者追问：无法回答，转人工审批",
+				Detail:  "澄清调用失败或上下文不足，执行者未能给出回答。"})
 		}
 		return // 留在人工队列（reason 保留判官原文，不再覆盖）
 	}
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
+	// 落库必须带上结构化字段（2026-12-06 用户要求）：前端「澄清结论」直接展示
+	// summary + data_owner/data_type/system_impact/endpoint_purpose；只写旧四问
+	// 会让页面上全是「—」。
 	if patch, err := json.Marshal(map[string]any{
 		"clarification": map[string]any{
-			"answered": res.Answered,
-			"action":   res.Action, "data_change": res.DataChange,
+			"answered":   res.Answered,
+			"summary":    res.Summary,
+			"data_owner": res.DataOwner, "data_type": res.DataType,
+			"system_impact": res.SystemImpact, "endpoint_purpose": res.EndpointPurpose,
+			"action": res.Action, "data_change": res.DataChange,
 			"impact": res.Impact, "reversible": res.Reversible,
 			"in_scope": res.InScope, "evidence": res.Evidence, "verdict": res.Verdict,
 		},
@@ -321,11 +327,11 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 		_ = i.db.AppendInterceptAuditField(int(pendingID), patch)
 	}
 	if taskEmit != nil {
-		summary := "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已向规划者澄清："
+		summary := "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已向执行者澄清："
 		if res.Verdict == "allow" {
 			summary += "可自行说明（将自动放行）"
 		} else {
-			summary += "需要人工审批（规划者解释不清或超范围）"
+			summary += "需要人工审批（解释不清或超范围）"
 		}
 		taskEmit(db.Activity{Kind: "intercept_request", Summary: summary,
 			Detail: clarifyText(res)})
