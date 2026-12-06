@@ -913,6 +913,12 @@ func commandHasWriteIntent(input string) bool {
 			return true
 		}
 	}
+	// 执行外部脚本（内容不可见）：无法判断其写意图，视为需要人判断
+	for _, m := range []string{"python", "bash -c", "sh -c", "./"} {
+		if strings.Contains(t, m) {
+			return true
+		}
+	}
 	// 数据库/SQL 写
 	for _, m := range []string{"insert into", "update ", "delete from", "drop table", "drop database", "truncate table", "alter table"} {
 		if strings.Contains(t, m) {
