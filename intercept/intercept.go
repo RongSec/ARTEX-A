@@ -929,11 +929,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if ok {
 			switch strings.ToLower(res.Verdict) {
 			case "allow":
-				if res.InScope {
-					_, _ = i.db.ResolveIntercept(pendingID, "allowed", "allow",
-						"澄清放行：执行者说明该操作只读/只动自建产物（见澄清记录）")
-					return true
-				}
+				// verdict=allow 已由结构化字段合成（data_owner 非 target）；这里
+				// 不再用 in_scope 卡一道——实测模型常把 in_scope 填 false（它理解成
+				// 「是否需要人确认」），会把本该放行的澄清卡在人工队列（#236）。
+				_, _ = i.db.ResolveIntercept(pendingID, "allowed", "allow",
+					"澄清放行：执行者说明该操作只读/只动自建产物（见澄清记录）")
+				return true
 			case "deny":
 				if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny",
 					"澄清拒绝：执行者判定该操作会改动目标原有数据或超出范围（见澄清记录）"); err == nil && resolved {
