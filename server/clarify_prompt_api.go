@@ -91,7 +91,13 @@ func (s *Server) clarifySettingsGet(w http.ResponseWriter, r *http.Request) {
 			action = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
-	writeJSON(w, 200, map[string]any{"enabled": enabled, "timeout_seconds": secs, "timeout_action": action})
+	idle := 30
+	if v, ok, err := s.m.pg.GetSetting("clarify_idle_timeout_seconds"); err == nil && ok {
+		if n, err2 := strconv.Atoi(strings.TrimSpace(v)); err2 == nil && n >= 5 && n <= 300 {
+			idle = n
+		}
+	}
+	writeJSON(w, 200, map[string]any{"enabled": enabled, "timeout_seconds": secs, "idle_timeout_seconds": idle, "timeout_action": action})
 }
 
 // PUT /api/intercept/clarify-settings {enabled, timeout_seconds, timeout_action}
@@ -99,6 +105,7 @@ func (s *Server) clarifySettingsSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled        *bool   `json:"enabled"`
 		TimeoutSeconds *int    `json:"timeout_seconds"`
+		IdleSeconds    *int    `json:"idle_timeout_seconds"`
 		TimeoutAction  *string `json:"timeout_action"`
 	}
 	if err := decode(r, &body); err != nil {
@@ -124,6 +131,19 @@ func (s *Server) clarifySettingsSet(w http.ResponseWriter, r *http.Request) {
 			n = 900
 		}
 		if err := s.m.pg.SetSetting("clarify_timeout_seconds", strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.IdleSeconds != nil {
+		n := *body.IdleSeconds
+		if n < 5 {
+			n = 5
+		}
+		if n > 300 {
+			n = 300
+		}
+		if err := s.m.pg.SetSetting("clarify_idle_timeout_seconds", strconv.Itoa(n)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

@@ -135,6 +135,14 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 	return id, err
 }
 
+// SetInterceptStatus 轻量改 pending 状态（不改裁决字段）。澄清期间把它置为
+// "clarifying"，使这条记录不出现在「待处置」里、也不触发人工提示与审批超时
+// （用户口径 2026-12-06：澄清在人工分支之前，属自动流程）。
+func (d *DB) SetInterceptStatus(id int64, status string) error {
+	_, err := d.Exec(`UPDATE intercept_pending SET status=$2 WHERE id=$1 AND status IN ('pending','clarifying')`, id, status)
+	return err
+}
+
 // DecideInterceptPending updates a pending record's status (allowed/denied/timeout).
 func (d *DB) DecideInterceptPending(id int64, status string) error {
 	_, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW() WHERE id=$1`, id, status)

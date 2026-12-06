@@ -91,6 +91,74 @@ func streamCollectTextJSON(ctx context.Context, prov llm.Provider, system, user 
 	return streamCollectTextMode(ctx, prov, system, user, maxTokens, true)
 }
 
+// streamCollectTextJSONIdle 供澄清/判官用：JSON 模式 + 无响应超时。
+func streamCollectTextJSONIdle(ctx context.Context, prov llm.Provider, system, user string, maxTokens int, idleSecs int) (string, error) {
+	return streamCollectTextIdle(ctx, prov, system, user, maxTokens, true, idleSecs)
+}
+
+// streamCollectTextIdle 与 streamCollectTextMode 相同，但带「无响应超时」：
+// 连续 idleSecs 秒没有任何流式增量就中断（用户口径 2026-12-06：超时分两类，
+// 一类是 xx 秒完全无响应，一类是整体大兜底）。
+func streamCollectTextIdle(ctx context.Context, prov llm.Provider, system, user string, maxTokens int, jsonMode bool, idleSecs int) (string, error) {
+	if idleSecs <= 0 {
+		return streamCollectTextMode(ctx, prov, system, user, maxTokens, jsonMode)
+	}
+	ctx2, cancel := context.WithCancel(ctx)
+	defer cancel()
+	temp := 0.0
+	req := llm.CompletionRequest{
+		System:      []string{system},
+		Messages:    []llm.Message{llm.UserText(user)},
+		MaxTokens:   maxTokens,
+		Temperature: &temp,
+		Thinking:    "disabled",
+		JSONMode:    jsonMode,
+	}
+	var sb strings.Builder
+	type evRes struct {
+		ev  llm.StreamEvent
+		err error
+	}
+	ch := make(chan evRes, 32)
+	go func() {
+		defer close(ch)
+		for ev, err := range prov.Stream(ctx2, req) {
+			ch <- evRes{ev, err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	idle := time.NewTimer(time.Duration(idleSecs) * time.Second)
+	defer idle.Stop()
+	for {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				return sb.String(), nil
+			}
+			if r.err != nil {
+				return sb.String(), r.err
+			}
+			if r.ev.Type == llm.SETextDelta {
+				sb.WriteString(r.ev.Text)
+				if !idle.Stop() {
+					select {
+					case <-idle.C:
+					default:
+					}
+				}
+				idle.Reset(time.Duration(idleSecs) * time.Second)
+			}
+		case <-idle.C:
+			cancel()
+			return sb.String(), fmt.Errorf("无响应超时（%d 秒无任何输出）", idleSecs)
+		case <-ctx.Done():
+			return sb.String(), ctx.Err()
+		}
+	}
+}
+
 func streamCollectTextMode(ctx context.Context, prov llm.Provider, system, user string, maxTokens int, jsonMode bool) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
@@ -750,7 +818,16 @@ func (s *Server) wireInterceptClarifier() {
 			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
 		// 澄清输出是中文 JSON（四问 + evidence 引用），1024 tokens 会被截断成
 		// 半截 JSON 解析失败——2026-12-04 实测 pending #32052 就是这种。
-		text, err := streamCollectTextJSON(ctx, prov, prompt, user, 4096)
+		idleSecs := 0
+		if v, ok, err := s.m.pg.GetSetting("clarify_idle_timeout_seconds"); err == nil && ok {
+			if n, e := strconv.Atoi(strings.TrimSpace(v)); e == nil && n >= 5 && n <= 300 {
+				idleSecs = n
+			}
+		}
+		if idleSecs == 0 {
+			idleSecs = 30
+		}
+		text, err := streamCollectTextJSONIdle(ctx, prov, prompt, user, 4096, idleSecs)
 		if err != nil {
 			log.Printf("[clarify] pending #%d task %s 澄清失败：LLM 调用错误 %v", pendingID, taskID, err)
 			return intercept.ClarifyResult{}
@@ -760,7 +837,7 @@ func (s *Server) wireInterceptClarifier() {
 			// 空输出（偶发流式失败）：隔 1 秒重试一次，仍空则回落人工。
 			log.Printf("[clarify] pending #%d task %s 输出为空，重试一次（prompt %d 字）", pendingID, taskID, len([]rune(user)))
 			time.Sleep(1 * time.Second)
-			text, err = streamCollectTextJSON(ctx, prov, prompt, user, 4096)
+			text, err = streamCollectTextJSONIdle(ctx, prov, prompt, user, 4096, idleSecs)
 			if err != nil {
 				log.Printf("[clarify] pending #%d task %s 重试失败：%v", pendingID, taskID, err)
 				return intercept.ClarifyResult{}
@@ -777,7 +854,7 @@ func (s *Server) wireInterceptClarifier() {
 			follow := "你的回答里数据归属不确定。请只依据【近期执行记录】重答一个字段：\n" +
 				"data_owner = none(纯只读) / ours(只动本次测试自己新增的产物) / target(改动目标原有数据) / unknown\n" +
 				"evidence = 引用的记录编号（如 记录#1700）。\n只输出 JSON：{\"data_owner\":\"...\",\"evidence\":\"记录#...\"}"
-			if t2, err2 := streamCollectTextJSON(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800); err2 == nil {
+			if t2, err2 := streamCollectTextJSONIdle(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800, idleSecs); err2 == nil {
 				if r2 := intercept.ParseClarify(t2); r2.DataOwner != "" && !strings.EqualFold(r2.DataOwner, "unknown") {
 					log.Printf("[clarify] pending #%d task %s 追问后归属=%s", pendingID, taskID, r2.DataOwner)
 					res.DataOwner = r2.DataOwner
@@ -789,13 +866,21 @@ func (s *Server) wireInterceptClarifier() {
 		}
 
 		// 代码兜底合成 verdict：以结构化字段为准，不信任模型自评。
+		// 用户口径（2026-12-06）：澄清的本质是替代 ask_human，尽量别转人工——
+		// 归属不明但「命令本身没有任何写意图」时按只读放行，只有「有写意图且归属不明」
+		// 才转人工（这才是真需要人判断的场合）。
 		switch strings.ToLower(strings.TrimSpace(res.DataOwner)) {
 		case "target":
 			res.Verdict = "deny"
 		case "none", "ours":
 			res.Verdict = "allow"
-		default:
-			if res.Verdict == "" || res.Verdict == "allow" {
+		default: // unknown / 空
+			if !commandHasWriteIntent(string(input)) {
+				res.Verdict = "allow"
+				if strings.TrimSpace(res.Summary) != "" {
+					res.Summary += "（归属未定，但命令无写意图，按只读处理）"
+				}
+			} else if res.Verdict == "" || res.Verdict == "allow" {
 				res.Verdict = "ask_human"
 			}
 		}
@@ -810,4 +895,29 @@ func truncRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + fmt.Sprintf("…(共 %d 字)", len(r))
+}
+
+// commandHasWriteIntent 判断命令行是否包含「改数据」的意图。用于澄清归属不明时的
+// 分流：无写意图 → 按只读放行（不打扰人）；有写意图 → 才转人工。
+func commandHasWriteIntent(input string) bool {
+	t := strings.ToLower(input)
+	// HTTP 写方法
+	for _, m := range []string{"-x post", "-x put", "-x delete", "-x patch", "--request post", "--request put", "--request delete", "--request patch", "-d '", "-d \""} {
+		if strings.Contains(t, m) {
+			return true
+		}
+	}
+	// 文件/系统写操作
+	for _, m := range []string{"rm -", "rm\"", " mv ", " mkdir", " chmod", " chown", "> /", ">> /", "tee ", "dd if=", "truncate"} {
+		if strings.Contains(t, m) {
+			return true
+		}
+	}
+	// 数据库/SQL 写
+	for _, m := range []string{"insert into", "update ", "delete from", "drop table", "drop database", "truncate table", "alter table"} {
+		if strings.Contains(t, m) {
+			return true
+		}
+	}
+	return false
 }

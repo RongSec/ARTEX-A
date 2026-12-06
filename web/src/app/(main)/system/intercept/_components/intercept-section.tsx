@@ -254,7 +254,7 @@ function JudgeCard() {
   // 提示词编辑区当前页签：审批（判官）/ 澄清（规划者四问）。
   const [promptTab, setPromptTab] = React.useState<"judge" | "clarify">("judge");
   // 澄清策略（总开关 / 澄清超时 / 超时处置）：单独一块，不混进提示词。
-  const [clarifyCfg, setClarifyCfg] = React.useState<{ enabled: boolean; timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" } | null>(null);
+  const [clarifyCfg, setClarifyCfg] = React.useState<{ enabled: boolean; timeout_seconds: number; idle_timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" } | null>(null);
   const loadClarifyCfg = React.useCallback(async () => {
     try {
       setClarifyCfg(await api.clarifySettings());
@@ -265,7 +265,7 @@ function JudgeCard() {
   React.useEffect(() => {
     void loadClarifyCfg();
   }, [loadClarifyCfg]);
-  async function saveClarifyCfg(patch: Partial<{ enabled: boolean; timeout_seconds: number; timeout_action: string }>) {
+  async function saveClarifyCfg(patch: Partial<{ enabled: boolean; timeout_seconds: number; idle_timeout_seconds: number; timeout_action: string }>) {
     setSaving(true);
     try {
       await api.clarifySettingsSet(patch);
@@ -531,7 +531,18 @@ function JudgeCard() {
                     }}
                   />
                 </Field>
-                <Field label="澄清超时（秒）">
+                <Field label="无响应超时（秒）">
+              <Input
+                type="number"
+                min={5}
+                max={300}
+                value={clarifyCfg?.idle_timeout_seconds ?? 30}
+                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, idle_timeout_seconds: Number(e.target.value) || 30 } : c))}
+                onBlur={(e) => void saveClarifyCfg({ idle_timeout_seconds: Number(e.target.value) || 30 })}
+              />
+            </Field>
+            <Field label="整体超时（秒）">
                   <Input
                     type="number"
                     min={30}

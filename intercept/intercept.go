@@ -925,6 +925,8 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	//   deny             → 立即拒绝
 	//   ask_human/失败/超时 → 按 clarify_timeout_action 处置（默认转人工）
 	if i.ClarifyEnabled() && i.clarifier != nil {
+		// 澄清期间状态=clarifying：不出现在「待处置」、不发人工提示、不参与审批超时。
+		_ = i.db.SetInterceptStatus(pendingID, "clarifying")
 		res, ok := i.runClarifySync(ctx, pendingID, dec, taskID, agentName, toolName, input, taskEmit)
 		if ok {
 			switch strings.ToLower(res.Verdict) {
@@ -954,6 +956,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 			}
 			// ask_human：继续往下走人工等待
 		}
+		// 澄清未给出 allow/deny（上面两个 case 已 return）：恢复为待人工，
+		// 此后才出现「待处置」、人工提示与审批超时。
+		_ = i.db.SetInterceptStatus(pendingID, "pending")
 	}
 	// Polling clients can decide after INSERT commits but before the channel is
 	// registered. Re-read after registration so that decision cannot be lost;
