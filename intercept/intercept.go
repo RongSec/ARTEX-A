@@ -919,12 +919,39 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	i.bindResult(ctx, pendingID, audit)
 	ch := i.pending.add(pendingID)
 	defer i.pending.remove(pendingID)
-	// V13-CLARIFY：自动澄清分支——需要人审批的，先由审批者问规划者（并行），
-	// 能判明的直接放行，判不明的把澄清写进 pending 行后继续走人工。
-	// 失败/关闭时零行为，原人工/超时路径不受影响。
-	if i.ClarifyEnabled() {
-		if c := i.clarifier; c != nil {
-			go i.autoClarify(ctx, pendingID, dec, taskID, agentName, toolName, input, ch, taskEmit)
+	// 自动澄清（2026-12-06 重构为同步前置）：只在 ask 时接管，且必须在进入
+	// 「人工等待 + 规则超时」之前完成，避免澄清与审批超时竞速导致 allow 晚到被丢。
+	//   allow + in_scope → 立即放行（不进入人工等待）
+	//   deny             → 立即拒绝
+	//   ask_human/失败/超时 → 按 clarify_timeout_action 处置（默认转人工）
+	if i.ClarifyEnabled() && i.clarifier != nil {
+		res, ok := i.runClarifySync(ctx, pendingID, dec, taskID, agentName, toolName, input, taskEmit)
+		if ok {
+			switch strings.ToLower(res.Verdict) {
+			case "allow":
+				if res.InScope {
+					_, _ = i.db.ResolveIntercept(pendingID, "allowed", "allow",
+						"澄清放行：执行者说明该操作只读/只动自建产物（见澄清记录）")
+					return true
+				}
+			case "deny":
+				if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny",
+					"澄清拒绝：执行者判定该操作会改动目标原有数据或超出范围（见澄清记录）"); err == nil && resolved {
+					_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "澄清拒绝，未执行", false)
+				}
+				return false
+			}
+		} else {
+			// 澄清失败/超时：按独立策略处置
+			switch i.ClarifyTimeoutAction() {
+			case "allow":
+				_, _ = i.db.ResolveIntercept(pendingID, "allowed", "allow", "澄清超时/失败，按策略放行")
+				return true
+			case "deny":
+				_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "澄清超时/失败，按策略拒绝")
+				return false
+			}
+			// ask_human：继续往下走人工等待
 		}
 	}
 	// Polling clients can decide after INSERT commits but before the channel is

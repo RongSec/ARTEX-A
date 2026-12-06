@@ -8,6 +8,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/intercept"
@@ -68,4 +69,78 @@ func effectiveClarifyPrompt(cur string) string {
 		return intercept.DefaultClarifyPrompt
 	}
 	return cur
+}
+
+// GET /api/intercept/clarify-settings —— 澄清行为的总开关 + 超时 + 超时处置。
+// 用户口径（2026-12-06）：这三项单独一块配置，不混在审批提示词里。
+func (s *Server) clarifySettingsGet(w http.ResponseWriter, r *http.Request) {
+	enabled := true
+	if v, ok, err := s.m.pg.GetSetting(intercept.SettingClarifyEnabled); err == nil && ok {
+		enabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	secs := 150
+	if v, ok, err := s.m.pg.GetSetting("clarify_timeout_seconds"); err == nil && ok {
+		if n, err2 := strconv.Atoi(strings.TrimSpace(v)); err2 == nil && n >= 30 && n <= 900 {
+			secs = n
+		}
+	}
+	action := "ask_human"
+	if v, ok, err := s.m.pg.GetSetting(intercept.SettingClarifyTimeoutAction); err == nil && ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "allow", "deny":
+			action = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	writeJSON(w, 200, map[string]any{"enabled": enabled, "timeout_seconds": secs, "timeout_action": action})
+}
+
+// PUT /api/intercept/clarify-settings {enabled, timeout_seconds, timeout_action}
+func (s *Server) clarifySettingsSet(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled        *bool   `json:"enabled"`
+		TimeoutSeconds *int    `json:"timeout_seconds"`
+		TimeoutAction  *string `json:"timeout_action"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "请求格式错误: "+err.Error())
+		return
+	}
+	if body.Enabled != nil {
+		v := "0"
+		if *body.Enabled {
+			v = "1"
+		}
+		if err := s.m.pg.SetSetting(intercept.SettingClarifyEnabled, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.TimeoutSeconds != nil {
+		n := *body.TimeoutSeconds
+		if n < 30 {
+			n = 30
+		}
+		if n > 900 {
+			n = 900
+		}
+		if err := s.m.pg.SetSetting("clarify_timeout_seconds", strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.TimeoutAction != nil {
+		a := strings.ToLower(strings.TrimSpace(*body.TimeoutAction))
+		switch a {
+		case "allow", "deny", "ask_human":
+		default:
+			writeErr(w, 400, "timeout_action 只能是 ask_human / allow / deny")
+			return
+		}
+		if err := s.m.pg.SetSetting(intercept.SettingClarifyTimeoutAction, a); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	s.appendRunLog("设置", "澄清策略已更新")
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

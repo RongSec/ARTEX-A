@@ -1523,6 +1523,14 @@ export const api = {
   },
   llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
   /** LLM 录制占用统计：总量、近 24 小时新增、原始报文字节。 */
+  // 澄清策略：总开关 / 澄清超时 / 超时处置（2026-12-06 单独一块配置）
+  clarifySettings: () =>
+    get<{ enabled: boolean; timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" }>(
+      "/intercept/clarify-settings",
+    ),
+  clarifySettingsSet: (body: { enabled?: boolean; timeout_seconds?: number; timeout_action?: string }) =>
+    http<{ ok: boolean }>("/intercept/clarify-settings", { method: "PUT", body: JSON.stringify(body) }),
+
   // 澄清提示词（在「审批提示词」旁并列展示/编辑；空=内置默认）
   clarifyPromptGet: () =>
     get<{ prompt: string; effective: string; default_prompt: string; iron_tail: string; is_default: boolean }>(

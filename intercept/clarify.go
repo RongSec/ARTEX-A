@@ -72,6 +72,28 @@ func (i *Interceptor) ClarifyEnabled() bool {
 // SettingClarifyEnabled 是自动澄清的总开关（settings KV）。
 const SettingClarifyEnabled = "intercept_clarify_enabled"
 
+// SettingClarifyTimeoutAction 澄清失败/超时后的处置：ask_human（默认，转人工）/
+// allow（直接放行）/ deny（直接拒绝）。用户要求「澄清超时如何处置」独立可配。
+const SettingClarifyTimeoutAction = "clarify_timeout_action"
+
+// ClarifyTimeoutAction 返回归一化后的超时处置策略。
+func (i *Interceptor) ClarifyTimeoutAction() string {
+	if i == nil || i.db == nil {
+		return "ask_human"
+	}
+	def := "ask_human"
+	if raw, ok, err := i.db.GetSetting(SettingClarifyTimeoutAction); err == nil && ok {
+		def = strings.ToLower(strings.TrimSpace(raw))
+	}
+	v := def
+	switch v {
+	case "allow", "deny":
+		return v
+	default:
+		return "ask_human"
+	}
+}
+
 // ClarifyTimeoutSecs 单次澄清的最长等待（默认值）；超过即放弃澄清，回落人工/超时路径。
 // 运行期可由设置项 clarify_timeout_secs 覆盖（用户口径 2026-12-03：设置页可调）。
 const ClarifyTimeoutSecs = 150
@@ -281,10 +303,15 @@ func parseClarifyFields(s string) ClarifyResult {
 
 // autoClarify 是 HandleAsk 里起的后台分支：问规划者 → 能判明就自动放行，
 // 判不明就把澄清写进 pending 行（人工审批卡可见），失败则静默回落人工。
-func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Decision, taskID, agentName, toolName string, input []byte, ch chan bool, taskEmit func(db.Activity)) {
+// runClarifySync 在 HandleAsk 的「人工等待」之前**同步**执行一次澄清，返回
+// 澄清结论与是否得到可用回答。同步执行的理由（2026-12-06 重构）：原实现是
+// goroutine 并行，与规则的审批超时定时器竞速——澄清一旦慢于规则 timeout
+// （实测 #219：规则 240s，澄清 150s timeout + 模型耗时），超时先 deny，
+// 澄清的 allow 到晚了就被丢弃，命令实际未执行。同步前置后两者不再竞速。
+func (i *Interceptor) runClarifySync(ctx context.Context, pendingID int64, dec Decision, taskID, agentName, toolName string, input []byte, taskEmit func(db.Activity)) (ClarifyResult, bool) {
 	clarifier := i.clarifier
 	if clarifier == nil {
-		return
+		return ClarifyResult{}, false
 	}
 	timeout := ClarifyTimeoutSecs * time.Second
 	if n := i.ClarifyTimeoutSeconds(); n > 0 {
@@ -307,7 +334,7 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 				Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 已向执行者追问：无法回答，转人工审批",
 				Detail:  "澄清调用失败或上下文不足，执行者未能给出回答。"})
 		}
-		return // 留在人工队列（reason 保留判官原文，不再覆盖）
+		return ClarifyResult{}, false // 留在人工队列（reason 保留判官原文，不再覆盖）
 	}
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
 	// 落库必须带上结构化字段（2026-12-06 用户要求）：前端「澄清结论」直接展示
@@ -348,19 +375,15 @@ func (i *Interceptor) autoClarify(ctx context.Context, pendingID int64, dec Deci
 					Summary: "待审操作 #" + strconv.FormatInt(pendingID, 10) + " 澄清拒绝：规划者判定超范围/不可恢复，已拒绝执行",
 					Detail:  clarifyText(res)})
 			}
-			denied := false
-			ch <- denied
 		}
-		return
+		return res, true
 	}
 	if res.Verdict != "allow" || !res.InScope {
-		return // 转人工：pending 保持 pending，等待人的决策（reason 不覆盖）
+		return res, true // 转人工：pending 保持 pending，等待人的决策（reason 不覆盖）
 	}
-	// 自动放行：走与 Decide 相同的落库 + 唤醒 worker。
-	allowed := i.decideAuto(ctx, pendingID, dec, toolName, input, res)
-	if allowed != nil {
-		ch <- *allowed
-	}
+	// 自动放行：走与 Decide 相同的落库 + 审计。
+	_ = i.decideAuto(ctx, pendingID, dec, toolName, input, res)
+	return res, true
 }
 
 // decideAuto resolves the pending as allowed with an audit trail distinct from

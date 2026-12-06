@@ -253,6 +253,30 @@ function JudgeCard() {
 
   // 提示词编辑区当前页签：审批（判官）/ 澄清（规划者四问）。
   const [promptTab, setPromptTab] = React.useState<"judge" | "clarify">("judge");
+  // 澄清策略（总开关 / 澄清超时 / 超时处置）：单独一块，不混进提示词。
+  const [clarifyCfg, setClarifyCfg] = React.useState<{ enabled: boolean; timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" } | null>(null);
+  const loadClarifyCfg = React.useCallback(async () => {
+    try {
+      setClarifyCfg(await api.clarifySettings());
+    } catch {
+      /* 读不到用默认展示 */
+    }
+  }, []);
+  React.useEffect(() => {
+    void loadClarifyCfg();
+  }, [loadClarifyCfg]);
+  async function saveClarifyCfg(patch: Partial<{ enabled: boolean; timeout_seconds: number; timeout_action: string }>) {
+    setSaving(true);
+    try {
+      await api.clarifySettingsSet(patch);
+      await loadClarifyCfg();
+      toast.success("澄清策略已保存（即时生效）");
+    } catch (e) {
+      toast.error("保存失败: " + (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
   const [clarify, setClarify] = React.useState<{ prompt: string; effective: string; is_default: boolean } | null>(null);
 
   const loadClarify = React.useCallback(async () => {
@@ -533,6 +557,62 @@ function JudgeCard() {
           </Card>
         </div>
       )}
+
+      {/* 澄清策略：只在 ask 时接管；开关、超时、超时处置三者独立配置 */}
+      <Card>
+        <CardContent className="space-y-3 p-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium">澄清策略</p>
+              <p className="text-xs text-muted-foreground">
+                仅在需要人工审批（ask）时接管：先让执行者解释这个操作，判得清就直接放行/拒绝，判不清才留给人。
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="clarify-enabled"
+                checked={!!clarifyCfg?.enabled}
+                disabled={saving || !clarifyCfg}
+                onCheckedChange={(v) => void saveClarifyCfg({ enabled: v })}
+              />
+              <label htmlFor="clarify-enabled" className="cursor-pointer text-xs font-medium select-none">
+                {clarifyCfg?.enabled ? "已开启" : "已关闭"}
+              </label>
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="澄清超时（秒）">
+              <Input
+                type="number"
+                min={30}
+                max={900}
+                value={clarifyCfg?.timeout_seconds ?? 150}
+                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, timeout_seconds: Number(e.target.value) || 150 } : c))}
+                onBlur={(e) => void saveClarifyCfg({ timeout_seconds: Number(e.target.value) || 150 })}
+              />
+            </Field>
+            <Field label="超时或失败时">
+              <Select
+                value={clarifyCfg?.timeout_action ?? "ask_human"}
+                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                onValueChange={(v) => void saveClarifyCfg({ timeout_action: v })}
+              >
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ask_human">转人工审批（最稳妥，默认）</SelectItem>
+                  <SelectItem value="deny">直接拒绝</SelectItem>
+                  <SelectItem value="allow">直接放行（仅限低风险场景）</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            澄清在「人工等待」之前同步执行，占用独立预算（默认 150 秒），不参与审批规则自身的超时倒计时——
+            澄清给出的放行不会因晚到而被超时拒绝覆盖。
+          </p>
+        </CardContent>
+      </Card>
 
       <div className="flex justify-end">
         <Button size="sm" onClick={save} disabled={saving || loading}>
