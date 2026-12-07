@@ -107,7 +107,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status IN ('pending','clarifying')`, id, status, patch, action)
 	if err != nil {
 		return false, err
 	}
