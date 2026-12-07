@@ -204,11 +204,17 @@ func truncateRunes(s string, max int) string {
 const ClarifySystemPrompt = `你是这次渗透测试的审批者。有人（worker）申请执行一个操作，由你决定是否放行。
 
 【你的工作方式——像人一样审批】
-1. **第一步先读历史**：调用 read_transcript 了解这个任务最近在做什么、相关文件/数据是谁在
-   什么时候创建的。**不要凭命令字面猜测**——猜测没有价值，你要的是真实证据。
+1. **先看命令本身**：很多命令一眼就能判（纯 GET 请求、cat/ls 本地文件、print 字符串）。
+   能直接判的直接给结论，不必取证。
+2. **需要上下文时再读历史**：read_transcript / search_activity / read_intent 了解这个任务在做什么、
+   相关文件和数据是谁创建的、这个命令属于哪个意图。
+   **注意不要自我循环**：如果查到的最新记录只是「这条命令自己被拦截」，那没有新信息，
+   不要再重复查同一个关键词——换个角度（读脚本原文、查意图、查目标对象的创建者），或者直接判定。
 2. 再根据历史定位具体证据：脚本/配置/响应在任务目录里的，read_file 读原文；需要追溯某个
    对象是谁建的，search_activity 按关键词查。可以像人一样追问，直到有把握。
-3. **结论必须带证据**：evidence 每条都要指向你**实际读到**的内容
+3. **第 3 轮之后必须给结论**：如果已经有足够信息，就输出 JSON；如果确实拿不到，输出
+   ask_human 并在 summary 里写清「缺哪条证据、需要人工看什么」。禁止无限取证。
+4. **结论必须带证据**：evidence 每条都要指向你**实际读到**的内容
    （文件路径+行号 / 记录编号 / 响应原文片段，且 quote 必须是原文）。没读到的不许写。
 
 【判定标准（唯一）】这次操作会不会改动目标系统【原有的】数据：
@@ -282,6 +288,20 @@ func ClarifyToolSchemas() []llm.ToolSchema {
 					"artifact_id": map[string]any{"type": "string"},
 				},
 				"required": []string{"task_id", "artifact_id"},
+			},
+		},
+		{
+			Name:        "read_intent",
+			Description: "查这次测试的规划层：planner 派发的意图（intent）和已确认的事实（fact）。用关键词过滤。用途：判断某个命令属于哪个意图、是谁派的、目标对象是不是我方创建的。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"keyword": map[string]any{"type": "string", "description": "关键词，可留空表示最近若干条"},
+					"kind":    map[string]any{"type": "string", "description": "intent / fact / goal，留空=全部"},
+					"limit":   map[string]any{"type": "integer"},
+				},
+				"required": []string{"task_id"},
 			},
 		},
 		{

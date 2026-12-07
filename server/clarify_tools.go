@@ -33,6 +33,7 @@ func (e *clarifyToolExecutor) Execute(ctx context.Context, name string, input js
 		TaskID     string `json:"task_id"`
 		ArtifactID string `json:"artifact_id"`
 		Keyword    string `json:"keyword"`
+		Kind       string `json:"kind"`
 		Limit      int    `json:"limit"`
 	}
 	_ = json.Unmarshal(input, &args)
@@ -49,6 +50,8 @@ func (e *clarifyToolExecutor) Execute(ctx context.Context, name string, input js
 		return e.readFile(args.ArtifactID)
 	case "search_activity":
 		return e.searchActivity(args.Keyword, args.Limit)
+	case "read_intent":
+		return e.readIntent(args.Keyword, args.Kind, args.Limit)
 	default:
 		return "", fmt.Errorf("未知工具: %s", name)
 	}
@@ -170,3 +173,58 @@ func (e *clarifyToolExecutor) searchActivity(keyword string, limit int) (string,
 
 // 保证编译期接口匹配。
 var _ intercept.ClarifyExecutor = (*clarifyToolExecutor)(nil)
+
+// readIntent 查规划层（exploration_nodes 的 intent/fact/goal）——这是「谁派的活、
+// 目标对象是不是我方创建」的唯一权威来源。只查 activity 会让模型陷入「这条命令
+// 自己被拦」的自我循环，最终判不清（2026-12-07 排查 ask_human 的根因之一）。
+func (e *clarifyToolExecutor) readIntent(keyword, kind string, limit int) (string, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 15
+	}
+	var explID int64
+	tid, _ := strconv.ParseInt(e.taskID, 10, 64)
+	if err := e.s.m.pg.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, tid).Scan(&explID); err != nil || explID == 0 {
+		return "（该任务暂无规划记录）", nil
+	}
+	kw := strings.TrimSpace(keyword)
+	q := `SELECT id, kind, COALESCE(payload->>'detail',''), COALESCE(owner,''), COALESCE(origin,'')
+		FROM exploration_nodes WHERE exploration_id=$1 AND kind IN ('intent','fact','goal')`
+	params := []any{explID}
+	if kw != "" {
+		q += ` AND payload::text ILIKE '%'||$2||'%'`
+		params = append(params, kw)
+	}
+	if k := strings.TrimSpace(kind); k != "" {
+		q += ` AND kind=$` + strconv.Itoa(len(params)+1)
+		params = append(params, k)
+	}
+	q += ` ORDER BY id DESC LIMIT $` + strconv.Itoa(len(params)+1)
+	params = append(params, limit)
+	rows, err := e.s.m.pg.Query(q, params...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var b strings.Builder
+	n := 0
+	for rows.Next() {
+		var id int64
+		var k, detail, owner, origin string
+		if err := rows.Scan(&id, &k, &detail, &owner, &origin); err != nil {
+			return "", err
+		}
+		if len([]rune(detail)) > 500 {
+			detail = string([]rune(detail)[:500]) + "…"
+		}
+		label := map[string]string{"intent": "意图", "fact": "事实", "goal": "目标"}[k]
+		b.WriteString(fmt.Sprintf("%s#%d [owner=%s origin=%s] %s\n", label, id, owner, origin, detail))
+		n++
+	}
+	if n == 0 {
+		if kw != "" {
+			return fmt.Sprintf("（没有与 %q 相关的意图/事实）", kw), nil
+		}
+		return "（无记录）", nil
+	}
+	return b.String(), nil
+}
