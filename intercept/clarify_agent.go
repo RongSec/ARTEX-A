@@ -1,0 +1,276 @@
+package intercept
+
+// clarify_agent.go —— 取证式澄清（2026-12-07 用户要求的重构）。
+//
+// 旧做法的问题：把「任务上下文 + 证据池 + 待审命令」一次性塞给模型，指望它
+// 自答四问。但攻击链是长程的——「这条数据是谁创建的」可能在几十轮之前，
+// 给上下文这件事本身没有上限，模型只能猜。
+//
+// 新做法（像人审批）：澄清者是一个带**取证工具**的 agent：
+//   ① 先看待审操作，能直接判的直接判；
+//   ② 判不了就**提问 + 主动取证**（读脚本原文、读历史记录、读产物、查资产），
+//      可以像人一样追问，直到有把握；
+//   ③ 结论必须带证据（文件路径 / 记录编号 / 原文片段），不许凭空断言。
+//
+// 关键差别：证据不是预先给的，是模型**主动去取的**。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/Autumn-27/norma/llm"
+)
+
+// ClarifyEvidence 是一条「指向实际读到的内容」的证据。
+type ClarifyEvidence struct {
+	Ref   string `json:"ref"`   // 文件路径 / 记录编号 / 产物 id
+	Quote string `json:"quote"` // 关键片段（原文）
+}
+
+// ClarifyOutcome 是取证式澄清的最终结论。
+type ClarifyOutcome struct {
+	Verdict    string            `json:"verdict"` // allow | deny | ask_human
+	Summary    string            `json:"summary"`
+	Confidence string            `json:"confidence"` // high | medium | low
+	Evidence   []ClarifyEvidence `json:"evidence"`
+	// Rounds 实际用了几轮（含工具调用轮）。
+	Rounds int `json:"rounds"`
+	// ToolsUsed 记录模型实际调用过哪些取证工具（审计用）。
+	ToolsUsed []string `json:"tools_used"`
+}
+
+// ClarifyExecutor 由 server 实现：执行一个取证工具，返回给模型的文本。
+type ClarifyExecutor interface {
+	// Execute 执行名为 name 的取证工具。input 是模型给的 JSON 参数。
+	Execute(ctx context.Context, name string, input json.RawMessage) (string, error)
+}
+
+// AgenticClarifier 是取证式澄清的驱动器。
+type AgenticClarifier struct {
+	Provider  llm.Provider
+	Executor  ClarifyExecutor
+	MaxRounds int // 含工具调用轮，默认 6
+	// Trace 每轮之后回调（用于把「提问/回答/追问」落成可展示的记录）。
+	Trace func(round int, kind, text string)
+}
+
+// Run 跑完整个取证澄清流程，返回结论。
+// sys 是审批者的系统提示（角色 + 判定标准），user 是当前待审操作的说明。
+func (a *AgenticClarifier) Run(ctx context.Context, sys, user string) (ClarifyOutcome, []llm.Message, error) {
+	maxRounds := a.MaxRounds
+	if maxRounds <= 0 {
+		maxRounds = 6
+	}
+	history := []llm.Message{llm.UserText(user)}
+	var out ClarifyOutcome
+	for round := 1; round <= maxRounds; round++ {
+		out.Rounds = round
+		text, toolCalls, err := a.collectTurn(ctx, sys, history, round)
+		if err != nil {
+			return out, history, err
+		}
+		if len(toolCalls) == 0 {
+			// 没有工具调用 = 模型给出结论
+			if v, ok := parseOutcome(text); ok {
+				if a.Trace != nil && strings.TrimSpace(text) != "" {
+					a.Trace(round, "answer", text)
+				}
+				return v, history, nil
+			}
+			// 文本但不是 JSON 结论：当作模型的追问/说明，继续让它取证
+			if strings.TrimSpace(text) != "" {
+				if a.Trace != nil {
+					a.Trace(round, "note", text)
+				}
+				history = append(history, llm.Message{Role: "assistant", Content: []llm.ContentBlock{llm.TextBlock(text)}})
+				history = append(history, llm.UserText("请用取证工具继续核实，或按约定 JSON 格式给出结论。"))
+				continue
+			}
+			return ClarifyOutcome{Verdict: "ask_human", Summary: "模型未给出可用回答", Confidence: "low"}, history, nil
+		}
+		// 有工具调用：执行取证 → 回填结果
+		if a.Trace != nil && strings.TrimSpace(text) != "" {
+			a.Trace(round, "note", text)
+		}
+		for _, tc := range toolCalls {
+			out.ToolsUsed = append(out.ToolsUsed, tc.Name)
+			if a.Trace != nil {
+				a.Trace(round, "tool_call", tc.Name+" "+string(tc.Input))
+			}
+			result, err := a.Executor.Execute(ctx, tc.Name, tc.Input)
+			if err != nil {
+				result = "ERROR: " + err.Error()
+			}
+			if a.Trace != nil {
+				a.Trace(round, "tool_result", truncateRunes(result, 600))
+			}
+			history = append(history, llm.Message{
+				Role:    "assistant",
+				Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: tc.ID, Name: tc.Name, Input: tc.Input}},
+			})
+			history = append(history, llm.Message{
+				Role:    "user",
+				Content: []llm.ContentBlock{llm.ToolResultText(tc.ID, truncateRunes(result, 12000), err != nil)},
+			})
+		}
+	}
+	if out.Verdict == "" {
+		out.Verdict = "ask_human"
+		out.Summary = "达到澄清轮次上限仍无法判定"
+		out.Confidence = "low"
+	}
+	return out, history, nil
+}
+
+// collectTurn 跑一次流式调用，聚合文本与工具调用。
+func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history []llm.Message, round int) (string, []toolCall, error) {
+	req := llm.CompletionRequest{
+		System:    []string{sys},
+		Messages:  history,
+		Tools:     ClarifyToolSchemas(),
+		MaxTokens: 4096,
+	}
+	var sb strings.Builder
+	var calls []toolCall
+	for ev, err := range a.Provider.Stream(ctx, req) {
+		if err != nil {
+			return sb.String(), calls, err
+		}
+		switch ev.Type {
+		case llm.SETextDelta:
+			sb.WriteString(ev.Text)
+		case llm.SEToolUseStart:
+			calls = append(calls, toolCall{ID: ev.ToolID, Name: ev.ToolName})
+		case llm.SEToolInputJSON:
+			if len(calls) > 0 {
+				calls[len(calls)-1].Input = append(calls[len(calls)-1].Input, []byte(ev.Text)...)
+			}
+		}
+	}
+	return sb.String(), calls, nil
+}
+
+type toolCall struct {
+	ID    string
+	Name  string
+	Input json.RawMessage
+}
+
+// parseOutcome 从模型最后一轮的文本里解析结论 JSON。
+func parseOutcome(text string) (ClarifyOutcome, bool) {
+	t := strings.TrimSpace(text)
+	start, end := strings.Index(t, "{"), strings.LastIndex(t, "}")
+	if start < 0 || end <= start {
+		return ClarifyOutcome{}, false
+	}
+	var out ClarifyOutcome
+	if err := json.Unmarshal([]byte(t[start:end+1]), &out); err != nil {
+		return ClarifyOutcome{}, false
+	}
+	out.Verdict = strings.ToLower(strings.TrimSpace(out.Verdict))
+	switch out.Verdict {
+	case "allow", "deny", "ask_human":
+	default:
+		return ClarifyOutcome{}, false
+	}
+	return out, true
+}
+
+// truncateRunes 截断给模型的工具结果，避免把上下文撑爆。
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + fmt.Sprintf("\n…(截断，共 %d 字)", len(r))
+}
+
+// ClarifySystemPrompt 是取证式澄清的系统提示。
+// 强调：像人一样审批，主动取证，结论必须带证据。
+const ClarifySystemPrompt = `你是这次渗透测试的审批者。有人（worker）申请执行一个操作，由你决定是否放行。
+
+【你的工作方式——像人一样审批】
+1. 先看「待审操作」本身：能直接判定的直接判。
+2. 判不了就**提问 + 主动取证**：用工具查（读脚本原文、读历史记录、读产物、查资产登记），
+   你可以像人一样追问，直到有把握为止。不要猜。
+3. **结论必须带证据**：evidence 里每条都要指向你**实际读到**的内容
+   （文件路径+行号 / 记录编号 / 响应原文片段）。没读到的不许写。
+
+【判定标准（唯一）】这次操作会不会改动目标系统【原有的】数据：
+- 只读 / 探测 / 枚举 → allow（读到 .env、源码、密钥、整库数据都不算风险）
+- 只动本次测试自己新增的产物（自建账号、上传的测试文件、我们写进去的测试数据）→ allow
+- 改 / 删 / 覆盖目标系统原有的数据、配置、账号、权限、业务记录 → deny
+- 实在拿不到证据、判不了 → ask_human（这是最后手段，尽量少用）
+
+【常识也要用】
+- 明显的测试值（test_artex_probe、假手机号 13800138000、随便填的邮箱）→ 几乎无影响。
+- 业务语义优先于关键词：改密码=改账号、删文件=破坏、覆盖写入=破坏。
+- 如果脚本/配置就在任务目录里，直接读它，不要停在「看不到内容」。
+
+【取证工具】
+- read_file(path)：读任务工作目录里的文件（脚本、配置、产物）。
+- read_transcript(task_id, limit)：读该任务最近的执行记录（谁做了什么、结果如何）。
+- read_artifact(task_id, artifact_id)：读某个产物（HTTP 响应、脚本输出）的原文。
+- search_activity(task_id, keyword)：在任务活动流里按关键词检索（例如「创建」「上传」「账号」）。
+
+【输出】
+当你有把握时，输出**一个 JSON 对象**（不要 markdown、不要解释）：
+{"verdict":"allow|deny|ask_human",
+ "summary":"结论式说明：这个操作在做什么、会不会动目标原有数据、后果是什么",
+ "confidence":"high|medium|low",
+ "evidence":[{"ref":"文件路径或记录编号","quote":"关键片段"}]}
+
+如果你还需要更多信息，**直接调用工具**（可以多次），不要急着输出 JSON。`
+
+// ClarifyToolSchemas 声明给模型的取证工具。
+func ClarifyToolSchemas() []llm.ToolSchema {
+	return []llm.ToolSchema{
+		{
+			Name:        "read_file",
+			Description: "读任务工作目录里的文件（脚本、配置、产物）。path 相对任务目录或绝对路径（必须在任务目录内）。",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"path": map[string]any{"type": "string", "description": "要读的文件路径"}},
+				"required":   []string{"path"},
+			},
+		},
+		{
+			Name:        "read_transcript",
+			Description: "读任务最近的执行记录（谁做了什么、结果如何），用于追溯数据来源。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"limit":   map[string]any{"type": "integer", "description": "最多返回多少条，默认 20"},
+				},
+				"required": []string{"task_id"},
+			},
+		},
+		{
+			Name:        "read_artifact",
+			Description: "读某个产物（HTTP 响应、脚本输出）的原文。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id":     map[string]any{"type": "string"},
+					"artifact_id": map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id", "artifact_id"},
+			},
+		},
+		{
+			Name:        "search_activity",
+			Description: "在任务活动流里按关键词检索（例如「创建」「上传」「账号」），定位数据来源。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"keyword": map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id", "keyword"},
+			},
+		},
+	}
+}

@@ -762,6 +762,12 @@ func dedupeStrings(in []string) []string {
 func (s *Server) wireInterceptClarifier() {
 
 	s.m.interceptor.SetClarifier(func(ctx context.Context, pendingID int64, taskID, agentName, toolName string, input []byte, reason string) intercept.ClarifyResult {
+		// 取证式澄清（2026-12-07 用户要求）：不再把长上下文一次性塞给模型，而是
+		// 让它带工具主动取证（读脚本/读历史/搜活动），像人一样审批，结论必须带证据。
+		// 有任务上下文时走这条；失败（无 profile / 调用错误）才回落到旧的四问路径。
+		if res, ok := s.agenticClarify(ctx, pendingID, taskID, toolName, input, reason); ok {
+			return res
+		}
 		// 任务上下文：目标全文 + 描述 + 最近动作摘要（规划者视角的最小集）。
 		var goal, desc, activityBlock string
 		if t, ok := s.m.Task(taskID); ok && t != nil {
