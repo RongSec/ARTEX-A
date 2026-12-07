@@ -303,6 +303,8 @@ export function ApprovalDetail({
   const [error, setError] = React.useState("");
   const [retry, setRetry] = React.useState(0);
   const [more, setMore] = React.useState(defaultExpanded);
+  // 依据条目较多时默认只显示前 6 条，点「显示全部」展开。
+  const [evidenceExpanded, setEvidenceExpanded] = React.useState(false);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Status, refresh and retry invalidate details without closing the panel.
   React.useEffect(() => {
@@ -431,32 +433,66 @@ export function ApprovalDetail({
                   已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
                 </p>
               ) : (
-                <div className="flex flex-col gap-2">
-                  {/* 结论式一句话 */}
+                <div className="flex min-h-[420px] flex-col gap-3">
+                  {/* 溯源链：命令 → 疑点 → 取证 → 意图来源 → 判定 */}
+                  {audit.clarification.chain?.length ? (
+                    <ol className="flex flex-col gap-2 text-xs">
+                      {audit.clarification.chain.map((c, idx) => (
+                        <li key={idx} className="flex gap-2">
+                          <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[11px] font-medium text-primary">
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <p className="break-words font-medium leading-relaxed">{c.step}</p>
+                            {c.find ? <p className="break-words leading-relaxed text-muted-foreground">{c.find}</p> : null}
+                            {c.ref ? <p className="break-words text-[11px] text-muted-foreground/80">实证：{c.ref}</p> : null}
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                  ) : null}
+                  <div className="border-t pt-2 text-[11px] text-muted-foreground">判定说明</div>
                   <p className="whitespace-pre-wrap break-words text-sm leading-6">
                     {audit.clarification.summary ||
                       [audit.clarification.action, audit.clarification.data_change].filter(Boolean).join("；") ||
                       (audit.clarification.verdict === "allow"
-                        ? "澄清判定：该操作不会改动目标系统原有数据，可以放行（本记录为旧版澄清，无摘要）。"
+                        ? "澄清判定：该操作不会改动目标系统原有数据，可以放行。"
                         : audit.clarification.verdict === "deny"
-                          ? "澄清判定：该操作会改动目标系统原有数据，已拒绝执行（本记录为旧版澄清，无摘要）。"
+                          ? "澄清判定：该操作会改动目标系统原有数据，已拒绝执行。"
                           : "澄清未能判定，已转人工审批。")}
                   </p>
                   {audit.clarification.evidence && audit.clarification.evidence !== "insufficient" ? (
                     <div className="text-xs">
                       <p className="mb-1 text-muted-foreground">依据（实读原文，逐条列出）</p>
-                      <ol className="flex flex-col gap-1.5">
-                        {audit.clarification.evidence
+                      {(() => {
+                        const lines = audit.clarification.evidence
                           .split(/\n+/)
-                          .map((line) => line.trim())
-                          .filter(Boolean)
-                          .map((line, idx) => (
-                            <li key={idx} className="break-words leading-relaxed">
-                              <span className="mr-1 text-muted-foreground">{idx + 1}.</span>
-                              {line}
-                            </li>
-                          ))}
-                      </ol>
+                          .map((l) => l.trim())
+                          .filter(Boolean);
+                        const shown = evidenceExpanded ? lines : lines.slice(0, 6);
+                        return (
+                          <>
+                            <ol className="flex flex-col gap-1.5">
+                              {shown.map((line, idx) => (
+                                <li key={idx} className="break-words leading-relaxed">
+                                  <span className="mr-1 text-muted-foreground">{idx + 1}.</span>
+                                  {line}
+                                </li>
+                              ))}
+                            </ol>
+                            {lines.length > 6 ? (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="mt-1 h-6 px-2 text-[11px]"
+                                onClick={() => setEvidenceExpanded((v) => !v)}
+                              >
+                                {evidenceExpanded ? "收起" : `显示全部（共 ${lines.length} 条）`}
+                              </Button>
+                            ) : null}
+                          </>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <p className="text-xs text-amber-600">依据不足（模型未读到可引用的原文）</p>
@@ -479,15 +515,13 @@ export function ApprovalDetail({
                         </Button>
                       </CollapsibleTrigger>
                       <CollapsibleContent className="pt-1">
-                        <ol className="flex flex-col gap-1.5 border-l pl-3 text-[11px] leading-relaxed">
+                        <ol className="flex max-h-96 flex-col gap-1.5 overflow-auto border-l pl-3 text-[11px] leading-relaxed">
                           {audit.clarification.trace.map((t, idx) => (
                             <li key={`${t.round}-${idx}`} className="break-words">
                               <span className="mr-1 text-muted-foreground">
                                 R{t.round} {traceKindLabel(t.kind)}
                               </span>
-                              <span className={t.kind === "tool_result" ? "text-muted-foreground" : ""}>
-                                {t.text}
-                              </span>
+                              <span className={t.kind === "tool_result" ? "text-muted-foreground" : ""}>{t.text}</span>
                             </li>
                           ))}
                         </ol>

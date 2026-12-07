@@ -1652,6 +1652,8 @@ export interface InterceptAudit {
     tools_used?: string[];
     confidence?: string;
     trace?: { round: number; kind: string; text: string }[];
+    /** 溯源链：命令 → 疑点 → 取证 → 意图来源 → 判定 */
+    chain?: { step: string; find: string; ref?: string }[];
     /** 结构化字段（2026-12-06 用户口径） */
     data_owner?: "none" | "ours" | "target" | "unknown";
     data_type?: "config" | "account" | "business" | "file" | "none";

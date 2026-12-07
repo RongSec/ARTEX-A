@@ -62,7 +62,7 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 	agent := &intercept.AgenticClarifier{
 		Provider:  prov,
 		Executor:  exec,
-		MaxRounds: 6,
+		MaxRounds: 4,
 		Trace: func(round int, kind, text string) {
 			if len(trace) >= 40 {
 				return
@@ -86,6 +86,7 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 			"verdict":    out.Verdict,
 			"evidence":   evidenceText(out.Evidence),
 			"confidence": out.Confidence,
+			"chain":      out.Chain,
 			"rounds":     out.Rounds,
 			"tools_used": out.ToolsUsed,
 			"trace":      trace,

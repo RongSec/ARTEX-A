@@ -29,12 +29,22 @@ type ClarifyEvidence struct {
 	Quote string `json:"quote"` // 关键片段（原文）
 }
 
+// ClarifyStep 是溯源链上的一步：做了什么、发现了什么（引用实证）。
+type ClarifyStep struct {
+	Step string `json:"step"` // 这一步在做什么（一句话）
+	Find string `json:"find"` // 发现了什么（具体内容）
+	Ref  string `json:"ref"`  // 实证：记录编号 / 文件路径 / 意图编号
+}
+
 // ClarifyOutcome 是取证式澄清的最终结论。
 type ClarifyOutcome struct {
 	Verdict    string            `json:"verdict"` // allow | deny | ask_human
 	Summary    string            `json:"summary"`
 	Confidence string            `json:"confidence"` // high | medium | low
 	Evidence   []ClarifyEvidence `json:"evidence"`
+	// Chain 溯源链：从「命令本身」到「意图来源」再到「判定」的逐步推理。
+	// 用户要求（2026-12-07）看到的是这样一条链，而不是一句结论。
+	Chain []ClarifyStep `json:"chain"`
 	// Rounds 实际用了几轮（含工具调用轮）。
 	Rounds int `json:"rounds"`
 	// ToolsUsed 记录模型实际调用过哪些取证工具（审计用）。
@@ -132,7 +142,7 @@ func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history 
 		System:    []string{sys},
 		Messages:  history,
 		Tools:     ClarifyToolSchemas(),
-		MaxTokens: 4096,
+		MaxTokens: 2048,
 	}
 	var sb strings.Builder
 	var calls []toolCall
@@ -222,8 +232,19 @@ const ClarifySystemPrompt = `你是这次渗透测试的审批者。有人（wor
 当你有把握时，输出**一个 JSON 对象**（不要 markdown、不要解释）：
 {"verdict":"allow|deny|ask_human",
  "summary":"结论式说明：这个操作在做什么、会不会动目标原有数据、后果是什么",
+ "chain":[{"step":"这一步在做什么","find":"发现了什么","ref":"实证（记录编号/文件路径/意图编号）"}],
  "confidence":"high|medium|low",
- "evidence":[{"ref":"文件路径或记录编号","quote":"关键片段"}]}
+ "evidence":[{"ref":"...","quote":"原文片段"}]}
+
+【chain 怎么写——像人一样把推理链摆出来】
+至少 4 步，必须形成完整溯源：
+1. 命令本身看起来是无害/有疑点（说明理由）；
+2. 疑点在哪（例如脚本内容未知、参数不明、目标不明）→ 你用什么方式取证（读文件、读历史、问记录）；
+3. 取证发现：这个脚本/命令实际要做的动作（打哪个接口、测哪个参数、什么攻击面）；
+4. **溯源**：这个动作属于哪个意图/任务计划（引用意图或 fact 编号），该意图是谁（哪个 worker）在
+   什么时候执行的，涉及的脚本/配置是**我方创建**还是**目标原有**；
+5. 判定：结合归属给出 allow/deny，并说明理由。
+每一步的 ref 必须是真实编号或路径；查不到就写「未查到」，不要编。
 
 如果你还需要更多信息，**直接调用工具**（可以多次），不要急着输出 JSON。`
 
