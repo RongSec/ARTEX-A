@@ -77,6 +77,8 @@ func (a *AgenticClarifier) Run(ctx context.Context, sys, user string) (ClarifyOu
 				if a.Trace != nil && strings.TrimSpace(text) != "" {
 					a.Trace(round, "answer", text)
 				}
+				v.Rounds = round
+				v.ToolsUsed = out.ToolsUsed
 				return v, history, nil
 			}
 			// 文本但不是 JSON 结论：当作模型的追问/说明，继续让它取证
