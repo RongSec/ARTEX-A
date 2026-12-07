@@ -565,7 +565,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
-	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+	// MCP 工具一并注入：worker 才能在工具列表里看到 mcp__* 并真实调用。
+	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"), s.mcpTools()...)
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetReproEnricher(s.reproEnricherFor()) // T14(2/2): report_finding 落库后异步回填复现步骤↔exchange（nil 语义=traffic 未开时零行为）
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)

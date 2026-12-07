@@ -40,6 +40,8 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	// mcpReg 持有已连接 MCP 的工具（注入 worker 工具集，2026-12-07）
+	mcpReg mcpToolRegistry
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
@@ -339,6 +341,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 磁盘水位守护：低于阈值时按「LLM 原始报文 → 超期审批 → 最久远流量」降级清理
 	// （2026-12-04：磁盘写满曾导致 PG checkpoint 损坏、数据库只能重建）。
 	s.startDiskGuard(s.ctx)
+	// MCP 工具注入：连启用的 MCP，把工具放进 worker 工具集（此前只缓存给 UI 看）。
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*1e9)
+		defer cancel()
+		s.loadMCPTools(ctx)
+	}()
 	return s
 }
 
