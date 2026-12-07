@@ -1086,8 +1086,9 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     agent_name      TEXT NOT NULL DEFAULT '',
     tool_name       TEXT NOT NULL,
     tool_input      JSONB NOT NULL DEFAULT '{}',
+    -- clarifying：正在自动澄清（不进「待处置」、不发人工提示、不参与审批超时）。
     status          TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'allowed', 'denied', 'timeout')),
+                        CHECK (status IN ('pending', 'clarifying', 'allowed', 'denied', 'timeout')),
     -- 判定理由:规则命中时为规则 message;LLM 兜底判定时为模型给的简短理由(前缀 [模型])。
     reason          TEXT NOT NULL DEFAULT '',
     decided_at      TIMESTAMPTZ,
@@ -2011,3 +2012,18 @@ CREATE INDEX IF NOT EXISTS idx_vuln_poc_entries_stars ON vuln_poc_entries(stars 
 
 -- 模板专属脚本（2026-12-03）：一个模板一个脚本，报告中心对话迭代修改。
 ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS script_path TEXT NOT NULL DEFAULT '';
+
+-- 2026-12-07：intercept_pending.status 增加 'clarifying'（澄清期间不计入「待处置」、
+-- 不参与审批超时）。老库的 CHECK 约束不会随 CREATE TABLE IF NOT EXISTS 更新，这里
+-- 幂等升级：只在约束定义里还没有 clarifying 时才重建，避免每次启动都锁表。
+DO $$
+DECLARE d text;
+BEGIN
+  SELECT pg_get_constraintdef(oid) INTO d FROM pg_constraint
+   WHERE conrelid = 'intercept_pending'::regclass AND conname = 'intercept_pending_status_check';
+  IF d IS NULL OR position('clarifying' in d) = 0 THEN
+    ALTER TABLE intercept_pending DROP CONSTRAINT IF EXISTS intercept_pending_status_check;
+    ALTER TABLE intercept_pending ADD CONSTRAINT intercept_pending_status_check
+      CHECK (status IN ('pending','clarifying','allowed','denied','timeout'));
+  END IF;
+END $$;

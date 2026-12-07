@@ -411,9 +411,9 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source"), Clarify: q.Get("clarify")}
 	switch filter.Status {
-	case "", "pending", "allowed", "denied", "timeout":
+	case "", "pending", "clarifying", "allowed", "denied", "timeout":
 	default:
-		return filter, fmt.Errorf("status 必须是 pending、allowed、denied 或 timeout")
+		return filter, fmt.Errorf("status 必须是 pending、clarifying、allowed、denied 或 timeout")
 	}
 	switch filter.Clarify {
 	case "", "allow", "deny", "ask_human", "failed", "none":

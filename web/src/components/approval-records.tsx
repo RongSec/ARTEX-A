@@ -314,7 +314,7 @@ export function ApprovalDetail({
         if (cancelled) return;
         setDetail(next);
         setError("");
-        if (next.status !== "pending") onResolved?.(next.status);
+        if (next.status === "allowed" || next.status === "denied" || next.status === "timeout") onResolved?.(next.status);
         if (next.status === "pending" || next.audit?.execution_status === "awaiting_result")
           timer = setTimeout(() => void load(), 5000);
       } catch (e) {
@@ -444,8 +444,19 @@ export function ApprovalDetail({
                   </p>
                   {audit.clarification.evidence && audit.clarification.evidence !== "insufficient" ? (
                     <div className="text-xs">
-                      <p className="mb-1 text-muted-foreground">依据（实读原文）</p>
-                      <p className="whitespace-pre-wrap break-words leading-relaxed">{audit.clarification.evidence}</p>
+                      <p className="mb-1 text-muted-foreground">依据（实读原文，逐条列出）</p>
+                      <ol className="flex flex-col gap-1.5">
+                        {audit.clarification.evidence
+                          .split(/\n+/)
+                          .map((line) => line.trim())
+                          .filter(Boolean)
+                          .map((line, idx) => (
+                            <li key={idx} className="break-words leading-relaxed">
+                              <span className="mr-1 text-muted-foreground">{idx + 1}.</span>
+                              {line}
+                            </li>
+                          ))}
+                      </ol>
                     </div>
                   ) : (
                     <p className="text-xs text-amber-600">依据不足（模型未读到可引用的原文）</p>
@@ -747,6 +758,9 @@ function ApprovalTable({
 export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [rows, setRows] = React.useState<InterceptApprovalRow[]>([]);
   const [pendingRows, setPendingRows] = React.useState<InterceptPending[]>([]);
+  // 待澄清：正在自动澄清的（status=clarifying）。占位在「待处理」下方单独一块，
+  // 因为它们不是 ask_human 分支、不需要人动手（用户口径 2026-12-07）。
+  const [clarifyingRows, setClarifyingRows] = React.useState<InterceptApprovalRow[]>([]);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(20);
   const [total, setTotal] = React.useState(0);
@@ -777,11 +791,15 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         // The approval queue is independent of the current history page and its
         // filter. Older requests must remain actionable even when newer decisions
         // fill the page or a filter would hide them.
-        const [history, pending] = await Promise.allSettled([
+        const [history, pending, clarifying] = await Promise.allSettled([
           taskId ? api.interceptTaskPage(taskId, page, pageSize, filter) : api.interceptHistoryPage(page, pageSize, filter),
           api.interceptPending(),
+          api.interceptHistoryPage(1, 50, { status: "clarifying" }),
         ]);
         if (id !== request.current) return;
+        if (clarifying.status === "fulfilled") {
+          setClarifyingRows((clarifying.value as { items?: InterceptApprovalRow[] }).items ?? []);
+        }
         if (history.status === "fulfilled") {
           setRows(history.value.items);
           setTotal(history.value.total);
@@ -987,6 +1005,24 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             待处理（{pending.length}）<span className="text-muted-foreground text-xs">展开后允许或拒绝</span>
           </div>
           <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="待处理审批" />
+        </section>
+      ) : null}
+      {clarifyingRows.length ? (
+        <section className="overflow-hidden rounded-xl border border-dashed">
+          <div className="flex items-center gap-2 border-b bg-muted/20 px-4 py-3 font-medium text-sm">
+            <span className="size-3 animate-pulse rounded-full bg-amber-400" />
+            待澄清（{clarifyingRows.length}）
+            <span className="text-muted-foreground text-xs">
+              正在自动取证判定，无需人工处理；判不了才会转入待处理
+            </span>
+          </div>
+          <ApprovalTable
+            rows={clarifyingRows}
+            busy
+            decide={async () => {}}
+            revision={revision}
+            label="待澄清"
+          />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">
