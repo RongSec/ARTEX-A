@@ -357,6 +357,8 @@ func (i *Interceptor) runClarifySync(ctx context.Context, pendingID int64, dec D
 			"action": res.Action, "data_change": res.DataChange,
 			"impact": res.Impact, "reversible": res.Reversible,
 			"in_scope": res.InScope, "evidence": res.Evidence, "verdict": res.Verdict,
+			// legacy：四问旧路径的结果（证据是预塞的证据池，不是主动取证）。
+			"legacy": true,
 		},
 	}); err == nil {
 		_ = i.db.AppendInterceptAuditField(int(pendingID), patch)

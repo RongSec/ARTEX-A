@@ -498,7 +498,10 @@ export function ApprovalDetail({
                     <p className="text-xs text-amber-600">依据不足（模型未读到可引用的原文）</p>
                   )}
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                    {audit.clarification.confidence ? <span>置信度 {audit.clarification.confidence}</span> : null}
+                    {(audit.clarification as { legacy?: boolean }).legacy ? (
+                    <span className="text-amber-600">旧版四问（证据取自预置证据池，非主动取证）</span>
+                  ) : null}
+                  {audit.clarification.confidence ? <span>置信度 {audit.clarification.confidence}</span> : null}
                     {audit.clarification.rounds ? <span>· {audit.clarification.rounds} 轮</span> : null}
                     {audit.clarification.tools_used?.length ? (
                       <span>· 取证：{audit.clarification.tools_used.join(" → ")}</span>
@@ -832,7 +835,8 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         ]);
         if (id !== request.current) return;
         if (clarifying.status === "fulfilled") {
-          setClarifyingRows((clarifying.value as { items?: InterceptApprovalRow[] }).items ?? []);
+          const items = (clarifying.value as { items?: InterceptApprovalRow[] }).items ?? [];
+          setClarifyingRows(items.filter((r) => !r.clarify_state));
         }
         if (history.status === "fulfilled") {
           setRows(history.value.items);

@@ -1523,6 +1523,19 @@ export const api = {
   },
   llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
   /** LLM 录制占用统计：总量、近 24 小时新增、原始报文字节。 */
+  // 存储管理（2026-12-07）：各表占用 + 磁盘水位 + 按类型清理
+  storageStats: () =>
+    get<{
+      items: { key: string; name: string; size_bytes: number; rows: number; keep_days: number }[];
+      disk?: { total_gb: number; free_gb: number; used_pct: number; alarm?: boolean };
+      data_dir_bytes?: number;
+    }>("/storage/stats"),
+  storageCleanup: (kind: string, keepDays: number) =>
+    http<{ ok: boolean; deleted: number }>("/storage/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ kind, keep_days: keepDays }),
+    }),
+
   // 澄清策略：总开关 / 澄清超时 / 超时处置（2026-12-06 单独一块配置）
   clarifySettings: () =>
     get<{

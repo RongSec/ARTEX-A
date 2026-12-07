@@ -1,0 +1,156 @@
+package server
+
+// storage.go —— 存储管理（2026-12-07 用户要求）。
+//
+// 背景：磁盘写满曾直接导致 PostgreSQL checkpoint 损坏。审批、活动、LLM 录制、
+// 流量都往库里写，各自单独做清理既分散又容易漏。这里统一成一个模块：
+//   GET  /api/storage/stats    → 各表占用/行数 + 磁盘水位
+//   POST /api/storage/cleanup  → 按类型 + 保留天数清理
+// 保留策略本身也存 settings，前端可改。
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+)
+
+// storageTable 描述一个可清理的数据集。
+type storageTable struct {
+	Key   string `json:"key"`   // 前端用的标识
+	Name  string `json:"name"`  // 中文名
+	Table string `json:"table"` // 物理表
+	TSCol string `json:"ts_col"`
+	// BlobCols 大字段：清理时可只清空它们，保留行骨架（省空间但留审计线索）。
+	BlobCols []string `json:"-"`
+}
+
+var storageTables = []storageTable{
+	{Key: "llm", Name: "LLM 录制", Table: "llm_records", TSCol: "ts", BlobCols: []string{"raw_request", "raw_response", "request_body", "response_body"}},
+	{Key: "activity", Name: "任务活动", Table: "activity", TSCol: "ts"},
+	{Key: "intercept", Name: "审批记录", Table: "intercept_pending", TSCol: "created_at"},
+	{Key: "traffic", Name: "流量记录", Table: "traffic", TSCol: "ts"},
+}
+
+// GET /api/storage/stats
+func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{}
+	items := []map[string]any{}
+	for _, t := range storageTables {
+		var size int64
+		var rows int64
+		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
+		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table).Scan(&rows)
+		// 保留天数（settings 里可配，默认 30）
+		keep := s.storageKeepDays(t.Key)
+		items = append(items, map[string]any{
+			"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows, "keep_days": keep,
+		})
+	}
+	out["items"] = items
+	// 磁盘：复用已有的 diskguard（diskguard.go 每轮检查会更新状态）。
+	out["disk"] = s.diskGuardStatus()
+	// 数据目录
+	if du, err := dirSize(s.m.dir); err == nil {
+		out["data_dir_bytes"] = du
+	}
+	writeJSON(w, 200, out)
+}
+
+// POST /api/storage/cleanup {kind, keep_days}
+func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Kind     string `json:"kind"`
+		KeepDays int    `json:"keep_days"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "请求格式错误: "+err.Error())
+		return
+	}
+	var target *storageTable
+	for i := range storageTables {
+		if storageTables[i].Key == body.Kind {
+			target = &storageTables[i]
+		}
+	}
+	if target == nil {
+		writeErr(w, 400, "未知类型: "+body.Kind)
+		return
+	}
+	keep := body.KeepDays
+	if keep < 0 {
+		keep = 30
+	}
+	if keep == 0 {
+		keep = 0 // 0 = 全清
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	var deleted int64
+	if keep == 0 {
+		res, err := s.m.pg.ExecContext(ctx, `DELETE FROM `+target.Table)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		deleted, _ = res.RowsAffected()
+	} else {
+		cutoff := time.Now().AddDate(0, 0, -keep)
+		res, err := s.m.pg.ExecContext(ctx,
+			`DELETE FROM `+target.Table+` WHERE `+target.TSCol+` < $1`, cutoff)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		deleted, _ = res.RowsAffected()
+	}
+	// 大字段单独清空（保留行）：用于 LLM 录制只想留元数据、不留请求体时。
+	if len(target.BlobCols) > 0 {
+		for _, col := range target.BlobCols {
+			_, _ = s.m.pg.ExecContext(ctx, `UPDATE `+target.Table+` SET `+col+`=NULL WHERE `+col+` IS NOT NULL`)
+		}
+	}
+	s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(deleted, 10)+" 行")
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted})
+}
+
+// storageKeepDays 读某类数据的保留天数（默认 30）。
+func (s *Server) storageKeepDays(kind string) int {
+	if v, ok, err := s.m.pg.GetSetting("storage_keep_days_" + kind); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
+			return n
+		}
+	}
+	return 30
+}
+
+// dirSize 估算目录占用（只看文件，不递归符号链接）。
+func dirSize(root string) (int64, error) {
+	var total int64
+	err := walkDir(root, func(path string, size int64) { total += size })
+	return total, err
+}
+
+func walkDir(root string, add func(path string, size int64)) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := root + "/" + e.Name()
+		if e.IsDir() {
+			_ = walkDir(p, add)
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			add(p, info.Size())
+		}
+	}
+	return nil
+}
+
+// 保证 JSON 可编码（map 里混类型时用）。
+var _ = json.Marshal
