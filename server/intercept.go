@@ -760,135 +760,19 @@ func dedupeStrings(in []string) []string {
 //
 // 不是新造审批链：只在 pending → 人工 之间加一个分支，轮子还是那套。
 func (s *Server) wireInterceptClarifier() {
-
+	// 取证式澄清是唯一路径（2026-12-07 用户口径）。
+	//
+	// 旧的四问路径已删除：它把「预塞的证据池」当作依据，模型并未主动取证，
+	// 产出的记录看起来有依据（记录#xxxx）却无法复核，也没有溯源链——正是用户
+	// 反复看到的「判定说明很粗略、未取证却有依据」。留着它就是制造误导读数。
+	//
+	// 现在的行为：取证式跑不通（无 profile / 调用失败 / 超时）就返回空结果，
+	// 由 HandleAsk 按「澄清失败」处理（默认转人工），绝不伪造一份判断。
 	s.m.interceptor.SetClarifier(func(ctx context.Context, pendingID int64, taskID, agentName, toolName string, input []byte, reason string) intercept.ClarifyResult {
-		// 取证式澄清（2026-12-07 用户要求）：不再把长上下文一次性塞给模型，而是
-		// 让它带工具主动取证（读脚本/读历史/搜活动），像人一样审批，结论必须带证据。
-		// 有任务上下文时走这条；失败（无 profile / 调用错误）才回落到旧的四问路径。
-		if res, ok := s.agenticClarify(ctx, pendingID, taskID, toolName, input, reason); ok {
-			return res
-		}
-		// 任务上下文：目标全文 + 描述 + 最近动作摘要（规划者视角的最小集）。
-		var goal, desc, activityBlock string
-		if t, ok := s.m.Task(taskID); ok && t != nil {
-			goal, desc = t.Goal, t.Description
-			if acts, err := s.m.PG().ListRecentActivitySummary(t.ExpID, 20); err == nil {
-				var b strings.Builder
-				for _, a := range acts {
-					b.WriteString("- [" + a.Worker + "] " + a.Summary + "\n")
-				}
-				activityBlock = b.String()
-			}
-		}
-		if goal == "" && desc == "" && activityBlock == "" {
-			// 无上下文可问：回落人工，但要在日志里留痕（否则「为什么澄清失败」无从排查）。
-			log.Printf("[clarify] pending #%d task %s 澄清失败：任务上下文为空（无 goal/desc/activity）", pendingID, taskID)
-			return intercept.ClarifyResult{} // 无上下文可问：直接回落人工
-		}
-		// 证据池（用户口径 2026-12-03）：最近工具调用原文（带 activity 编号）——
-		// 规划者回答四问必须引用具体条目，否则视为答不上来（禁止凭空断言）。
-		var evidenceBlock string
-		if t, ok := s.m.Task(taskID); ok && t != nil {
-			if evs, err := s.m.PG().ListRecentToolEvidence(t.ExpID, 12); err == nil {
-				var b strings.Builder
-				for _, e := range evs {
-					fmt.Fprintf(&b, "[记录#%d] %s %s\n入参: %s\n返回: %s\n\n", e.ID, e.Worker, e.Tool, e.Input, e.Output)
-				}
-				evidenceBlock = b.String()
-			}
-		}
-
-		profileID := int64(0)
-		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
-			profileID = p.ID
-		}
-		if profileID == 0 {
-			log.Printf("[clarify] pending #%d task %s 澄清失败：无可用 LLM profile", pendingID, taskID)
-			return intercept.ClarifyResult{}
-		}
-		prov, _, ok := s.providerForProfile(profileID)
+		res, ok := s.agenticClarify(ctx, pendingID, taskID, toolName, input, reason)
 		if !ok {
-			log.Printf("[clarify] pending #%d task %s 澄清失败：profile %d provider 构建失败", pendingID, taskID, profileID)
+			log.Printf("[clarify] pending #%d task %s 取证式澄清不可用（无 profile/超时/调用失败）→ 转人工", pendingID, taskID)
 			return intercept.ClarifyResult{}
-		}
-		ctx = llmrec.WithWorker(ctx, "intercept-clarify")
-
-		prompt := intercept.DefaultClarifyPrompt
-		if v, has, err := s.m.pg.GetSetting("llm_clarify_prompt"); err == nil && has && strings.TrimSpace(v) != "" {
-			prompt = v
-		}
-		prompt += intercept.ClarifyIronTail
-
-		user := "【任务目标】\n" + goal + "\n\n【任务描述】\n" + desc + "\n\n【最近动作摘要】\n" + activityBlock +
-			"\n\n【近期执行记录（证据池，回答必须引用编号）】\n" + evidenceBlock +
-			"\n【待审批操作】\n工具：" + toolName + "\n输入：" + string(input) + "\n拦截原因：" + reason
-		// 澄清输出是中文 JSON（四问 + evidence 引用），1024 tokens 会被截断成
-		// 半截 JSON 解析失败——2026-12-04 实测 pending #32052 就是这种。
-		idleSecs := 0
-		if v, ok, err := s.m.pg.GetSetting("clarify_idle_timeout_seconds"); err == nil && ok {
-			if n, e := strconv.Atoi(strings.TrimSpace(v)); e == nil && n >= 5 && n <= 300 {
-				idleSecs = n
-			}
-		}
-		if idleSecs == 0 {
-			idleSecs = 30
-		}
-		text, err := streamCollectTextJSONIdle(ctx, prov, prompt, user, 4096, idleSecs)
-		if err != nil {
-			log.Printf("[clarify] pending #%d task %s 澄清失败：LLM 调用错误 %v", pendingID, taskID, err)
-			return intercept.ClarifyResult{}
-		}
-		res := intercept.ParseClarify(text)
-		if !res.Answered && strings.TrimSpace(text) == "" {
-			// 空输出（偶发流式失败）：隔 1 秒重试一次，仍空则回落人工。
-			log.Printf("[clarify] pending #%d task %s 输出为空，重试一次（prompt %d 字）", pendingID, taskID, len([]rune(user)))
-			time.Sleep(1 * time.Second)
-			text, err = streamCollectTextJSONIdle(ctx, prov, prompt, user, 4096, idleSecs)
-			if err != nil {
-				log.Printf("[clarify] pending #%d task %s 重试失败：%v", pendingID, taskID, err)
-				return intercept.ClarifyResult{}
-			}
-			res = intercept.ParseClarify(text)
-		}
-		if !res.Answered {
-			log.Printf("[clarify] pending #%d task %s 澄清失败：模型输出无法解析（答不上来/格式无效），输出 %d 字，前 200 字：%s", pendingID, taskID, len([]rune(text)), truncRunes(text, 200))
-		}
-
-		// 结构化追问：归属不明时只追问 data_owner 一个字段（最多一轮，避免多轮拖慢）。
-		// 2026-12-05 用户口径：预设结构化问题 → 不够就追问 → 够了就判定。
-		if res.Answered && (res.DataOwner == "" || strings.EqualFold(res.DataOwner, "unknown")) {
-			follow := "你的回答里数据归属不确定。请只依据【近期执行记录】重答一个字段：\n" +
-				"data_owner = none(纯只读) / ours(只动本次测试自己新增的产物) / target(改动目标原有数据) / unknown\n" +
-				"evidence = 引用的记录编号（如 记录#1700）。\n只输出 JSON：{\"data_owner\":\"...\",\"evidence\":\"记录#...\"}"
-			if t2, err2 := streamCollectTextJSONIdle(ctx, prov, prompt, user+"\n\n【追问】\n"+follow, 800, idleSecs); err2 == nil {
-				if r2 := intercept.ParseClarify(t2); r2.DataOwner != "" && !strings.EqualFold(r2.DataOwner, "unknown") {
-					log.Printf("[clarify] pending #%d task %s 追问后归属=%s", pendingID, taskID, r2.DataOwner)
-					res.DataOwner = r2.DataOwner
-					if strings.TrimSpace(res.Evidence) == "" || strings.EqualFold(res.Evidence, "insufficient") {
-						res.Evidence = r2.Evidence
-					}
-				}
-			}
-		}
-
-		// 代码兜底合成 verdict：以结构化字段为准，不信任模型自评。
-		// 用户口径（2026-12-06）：澄清的本质是替代 ask_human，尽量别转人工——
-		// 归属不明但「命令本身没有任何写意图」时按只读放行，只有「有写意图且归属不明」
-		// 才转人工（这才是真需要人判断的场合）。
-		switch strings.ToLower(strings.TrimSpace(res.DataOwner)) {
-		case "target":
-			res.Verdict = "deny"
-		case "none", "ours":
-			res.Verdict = "allow"
-		default: // unknown / 空
-			if !commandHasWriteIntent(string(input)) {
-				res.Verdict = "allow"
-				if strings.TrimSpace(res.Summary) != "" {
-					res.Summary += "（归属未定，但命令无写意图，按只读处理）"
-				}
-			} else if res.Verdict == "" || res.Verdict == "allow" {
-				res.Verdict = "ask_human"
-			}
 		}
 		return res
 	})

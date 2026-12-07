@@ -128,6 +128,9 @@ func (s *Server) diskGuardOnce(ctx context.Context) {
 		log.Printf("[diskguard] 三级清理后仍不足（可用 %.1fG），已停止删除业务数据，请人工处理", st.FreeGB)
 	}
 	s.recordDiskAction(st)
+
+	// 存储自动清理：水位达到阈值时按各数据集保留天数清理（2026-12-07）。
+	s.autoCleanupIfNeeded(ctx)
 }
 
 // recheck 重新读一次水位（保留 LastAction）。

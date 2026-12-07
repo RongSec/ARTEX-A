@@ -86,6 +86,33 @@ export default function SystemSettingsPage() {
     void loadStorage();
   }, [loadStorage]);
   const [storageBusy, setStorageBusy] = React.useState(false);
+  const [storagePolicy, setStoragePolicy] = React.useState<{ enabled: boolean; threshold_pct: number } | null>(null);
+  const [keepDraft, setKeepDraft] = React.useState<Record<string, number>>({});
+  const loadStoragePolicy = React.useCallback(async () => {
+    try {
+      const c = await api.storageConfig();
+      setStoragePolicy({ enabled: c.enabled, threshold_pct: c.threshold_pct });
+      setKeepDraft(c.keep_days ?? {});
+    } catch {
+      /* 忽略 */
+    }
+  }, []);
+  React.useEffect(() => {
+    void loadStoragePolicy();
+  }, [loadStoragePolicy]);
+  async function saveStoragePolicy(patch: { enabled?: boolean; threshold_pct?: number; keep_days?: Record<string, number> }) {
+    setStorageBusy(true);
+    try {
+      await api.storageConfigSet(patch);
+      await loadStoragePolicy();
+      await loadStorage();
+      toast.success("存储策略已保存");
+    } catch (e) {
+      toast.error("保存失败: " + (e as Error).message);
+    } finally {
+      setStorageBusy(false);
+    }
+  }
   async function cleanupStorage(kind: string, keepDays: number) {
     setStorageBusy(true);
     try {
@@ -363,6 +390,33 @@ export default function SystemSettingsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/20 px-3 py-2">
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="storage-auto"
+                  checked={!!storagePolicy?.enabled}
+                  disabled={storageBusy || !storagePolicy}
+                  onCheckedChange={(v) => void saveStoragePolicy({ enabled: v })}
+                />
+                <label htmlFor="storage-auto" className="cursor-pointer text-xs">
+                  磁盘水位超过阈值时自动清理
+                </label>
+              </div>
+              <div className="flex items-center gap-1 text-xs">
+                阈值
+                <Input
+                  type="number"
+                  min={50}
+                  max={99}
+                  className="h-7 w-16"
+                  value={storagePolicy?.threshold_pct ?? 85}
+                  disabled={storageBusy || !storagePolicy || !storagePolicy.enabled}
+                  onChange={(e) => setStoragePolicy((c) => (c ? { ...c, threshold_pct: Number(e.target.value) || 85 } : c))}
+                  onBlur={(e) => void saveStoragePolicy({ threshold_pct: Number(e.target.value) || 85 })}
+                />
+                %
+              </div>
+            </div>
             <div className="flex items-center justify-between">
               <div className="text-xs">
                 {storageCfg?.disk ? (
@@ -396,7 +450,22 @@ export default function SystemSettingsPage() {
                       <td className="px-3 py-2">{it.name}</td>
                       <td className="px-3 py-2">{(it.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
                       <td className="px-3 py-2">{it.rows}</td>
-                      <td className="px-3 py-2 text-muted-foreground">{it.keep_days} 天</td>
+                      <td className="px-3 py-2">
+                        <Input
+                          type="number"
+                          min={0}
+                          className="h-7 w-16"
+                          value={keepDraft[it.key] ?? it.keep_days}
+                          disabled={storageBusy}
+                          onChange={(e) =>
+                            setKeepDraft((d) => ({ ...d, [it.key]: Number(e.target.value) || 0 }))
+                          }
+                          onBlur={(e) =>
+                            void saveStoragePolicy({ keep_days: { [it.key]: Number(e.target.value) || 0 } })
+                          }
+                        />
+                        <span className="ml-1 text-muted-foreground">天</span>
+                      </td>
                       <td className="px-3 py-2 text-right">
                         <Button
                           variant="ghost"

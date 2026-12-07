@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -154,3 +155,132 @@ func walkDir(root string, add func(path string, size int64)) error {
 
 // 保证 JSON 可编码（map 里混类型时用）。
 var _ = json.Marshal
+
+// ---- 自动清理策略（2026-12-07 用户要求）----
+//   storage_auto_cleanup_enabled   总开关（默认 true）
+//   storage_cleanup_threshold_pct  磁盘水位阈值（默认 85%，超过即清理）
+//   storage_keep_days_<kind>       各类型保留天数（默认 30）
+
+const (
+	settingStorageAutoCleanup = "storage_auto_cleanup_enabled"
+	settingStorageCleanupPct  = "storage_cleanup_threshold_pct"
+	defaultStorageKeepDays    = 30
+	defaultStorageCleanupPct  = 85
+)
+
+// storageConfigGet / set —— 前端读写自动清理策略。
+func (s *Server) storageConfigGet(w http.ResponseWriter, r *http.Request) {
+	enabled := true
+	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
+		enabled = v == "1" || v == "true"
+	}
+	pct := defaultStorageCleanupPct
+	if v, ok, err := s.m.pg.GetSetting(settingStorageCleanupPct); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil && n >= 50 && n <= 99 {
+			pct = n
+		}
+	}
+	keep := map[string]int{}
+	for _, t := range storageTables {
+		keep[t.Key] = s.storageKeepDays(t.Key)
+	}
+	writeJSON(w, 200, map[string]any{"enabled": enabled, "threshold_pct": pct, "keep_days": keep})
+}
+
+func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled      *bool          `json:"enabled"`
+		ThresholdPct *int           `json:"threshold_pct"`
+		KeepDays     map[string]int `json:"keep_days"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "请求格式错误: "+err.Error())
+		return
+	}
+	if body.Enabled != nil {
+		v := "0"
+		if *body.Enabled {
+			v = "1"
+		}
+		_ = s.m.pg.SetSetting(settingStorageAutoCleanup, v)
+	}
+	if body.ThresholdPct != nil {
+		n := *body.ThresholdPct
+		if n < 50 {
+			n = 50
+		}
+		if n > 99 {
+			n = 99
+		}
+		_ = s.m.pg.SetSetting(settingStorageCleanupPct, strconv.Itoa(n))
+	}
+	for k, d := range body.KeepDays {
+		if d < 0 {
+			d = 0
+		}
+		_ = s.m.pg.SetSetting("storage_keep_days_"+k, strconv.Itoa(d))
+	}
+	s.appendRunLog("存储", "自动清理策略已更新")
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// autoCleanupIfNeeded 由 diskguard 的检查循环调用：磁盘水位达到阈值就按保留天数
+// 自动清理最占空间的数据集（LLM 录制优先），把水位压回去。
+func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
+	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
+		if v != "1" && !strings.EqualFold(v, "true") {
+			return
+		}
+	}
+	st := s.diskGuardStatus()
+	if !st.Alarm && st.UsedPct < float64(s.storageCleanupPct()) {
+		return
+	}
+	// 按占用从大到小清理，每类按自己的保留天数。
+	type row struct {
+		key  string
+		size int64
+	}
+	var rows []row
+	for _, t := range storageTables {
+		var size int64
+		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
+		rows = append(rows, row{t.Key, size})
+	}
+	for i := 0; i < len(rows); i++ {
+		for j := i + 1; j < len(rows); j++ {
+			if rows[j].size > rows[i].size {
+				rows[i], rows[j] = rows[j], rows[i]
+			}
+		}
+	}
+	for _, rw := range rows {
+		keep := s.storageKeepDays(rw.key)
+		var tbl *storageTable
+		for i := range storageTables {
+			if storageTables[i].Key == rw.key {
+				tbl = &storageTables[i]
+			}
+		}
+		if tbl == nil || keep <= 0 {
+			continue
+		}
+		cutoff := time.Now().AddDate(0, 0, -keep)
+		res, err := s.m.pg.ExecContext(ctx, `DELETE FROM `+tbl.Table+` WHERE `+tbl.TSCol+` < $1`, cutoff)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（水位触发）")
+			}
+		}
+	}
+}
+
+// storageCleanupPct 读水位阈值（默认 85）。
+func (s *Server) storageCleanupPct() int {
+	if v, ok, err := s.m.pg.GetSetting(settingStorageCleanupPct); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil && n >= 50 && n <= 99 {
+			return n
+		}
+	}
+	return defaultStorageCleanupPct
+}

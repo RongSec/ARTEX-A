@@ -1077,6 +1077,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/tool-config", s.interceptGetToolConfig)
 	mux.HandleFunc("PUT /api/intercept/tool-config", s.interceptSetToolConfig)
 	mux.HandleFunc("GET /api/storage/stats", s.storageStats)
+	mux.HandleFunc("GET /api/storage/config", s.storageConfigGet)
+	mux.HandleFunc("PUT /api/storage/config", s.storageConfigSet)
 	mux.HandleFunc("POST /api/storage/cleanup", s.storageCleanup)
 	mux.HandleFunc("GET /api/intercept/clarify-settings", s.clarifySettingsGet)
 	mux.HandleFunc("PUT /api/intercept/clarify-settings", s.clarifySettingsSet)

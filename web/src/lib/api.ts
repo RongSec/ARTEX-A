@@ -1530,6 +1530,10 @@ export const api = {
       disk?: { total_gb: number; free_gb: number; used_pct: number; alarm?: boolean };
       data_dir_bytes?: number;
     }>("/storage/stats"),
+  storageConfig: () =>
+    get<{ enabled: boolean; threshold_pct: number; keep_days: Record<string, number> }>("/storage/config"),
+  storageConfigSet: (body: { enabled?: boolean; threshold_pct?: number; keep_days?: Record<string, number> }) =>
+    http<{ ok: boolean }>("/storage/config", { method: "PUT", body: JSON.stringify(body) }),
   storageCleanup: (kind: string, keepDays: number) =>
     http<{ ok: boolean; deleted: number }>("/storage/cleanup", {
       method: "POST",
