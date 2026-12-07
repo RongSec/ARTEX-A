@@ -48,9 +48,14 @@ type InterceptAudit struct {
 	Clarification *InterceptClarification `json:"clarification,omitempty"`
 }
 
-// InterceptClarification 是澄清问答的结构化形态（四问口径）。
+// InterceptClarification 是澄清问答的结构化形态。
+//
+// 2026-12-07：补上取证式澄清的字段（summary/chain/rounds/tools_used/confidence/
+// trace）。此前结构体只定义旧四问字段，反序列化时 JSON 里未声明的键被静默丢弃，
+// 详情 API 返回的 clarification 是个空壳——前端自然只能显示兜底文案。
+// 这是「判定说明还是老样子」的真正原因。
 type InterceptClarification struct {
-	Answered   *bool  `json:"answered,omitempty"` // false = 问了但规划者没答上来
+	Answered   *bool  `json:"answered,omitempty"` // false = 问了但没答上来
 	Action     string `json:"action,omitempty"`
 	DataChange string `json:"data_change,omitempty"`
 	Impact     string `json:"impact,omitempty"`
@@ -61,6 +66,32 @@ type InterceptClarification struct {
 	InScope    bool   `json:"in_scope,omitempty"`
 	Evidence   string `json:"evidence,omitempty"`
 	Verdict    string `json:"verdict,omitempty"`
+	// 取证式澄清（2026-12-07）
+	Summary         string               `json:"summary,omitempty"`
+	Chain           []InterceptChainStep `json:"chain,omitempty"`
+	Rounds          int                  `json:"rounds,omitempty"`
+	Confidence      string               `json:"confidence,omitempty"`
+	ToolsUsed       []string             `json:"tools_used,omitempty"`
+	Trace           []InterceptTraceStep `json:"trace,omitempty"`
+	Legacy          bool                 `json:"legacy,omitempty"`
+	DataOwner       string               `json:"data_owner,omitempty"`
+	DataType        string               `json:"data_type,omitempty"`
+	SystemImpact    string               `json:"system_impact,omitempty"`
+	EndpointPurpose string               `json:"endpoint_purpose,omitempty"`
+}
+
+// InterceptChainStep 是溯源链上的一步。
+type InterceptChainStep struct {
+	Step string `json:"step"`
+	Find string `json:"find"`
+	Ref  string `json:"ref,omitempty"`
+}
+
+// InterceptTraceStep 是取证过程的一轮记录。
+type InterceptTraceStep struct {
+	Round int    `json:"round"`
+	Kind  string `json:"kind"`
+	Text  string `json:"text"`
 }
 
 type InterceptDetail struct {
