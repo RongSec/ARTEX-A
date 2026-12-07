@@ -135,9 +135,15 @@ func (e *clarifyToolExecutor) searchActivity(keyword string, limit int) (string,
 	if kw == "" {
 		return "（缺少 keyword）", nil
 	}
-	rows, err := e.s.m.pg.Query(`SELECT id, ts, kind, COALESCE(summary,''), COALESCE(detail,'')
-		FROM activities WHERE task_id=$1 AND (summary ILIKE '%'||$2||'%' OR detail ILIKE '%'||$2||'%')
-		ORDER BY id DESC LIMIT $3`, e.taskID, kw, limit)
+	// activity 表按 exploration_id 归属（没有 task_id 列），先解析任务对应的探索。
+	var explID int64
+	tid, _ := strconv.ParseInt(e.taskID, 10, 64)
+	if err := e.s.m.pg.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, tid).Scan(&explID); err != nil || explID == 0 {
+		return "（该任务暂无活动记录）", nil
+	}
+	rows, err := e.s.m.pg.Query(`SELECT id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(summary,''), COALESCE(detail,'')
+		FROM activity WHERE exploration_id=$1 AND (summary ILIKE '%'||$2||'%' OR detail ILIKE '%'||$2||'%')
+		ORDER BY id DESC LIMIT $3`, explID, kw, limit)
 	if err != nil {
 		return "", err
 	}
@@ -146,14 +152,14 @@ func (e *clarifyToolExecutor) searchActivity(keyword string, limit int) (string,
 	n := 0
 	for rows.Next() {
 		var id int64
-		var ts, kind, summary, detail string
-		if err := rows.Scan(&id, &ts, &kind, &summary, &detail); err != nil {
+		var worker, kind, summary, detail string
+		if err := rows.Scan(&id, &worker, &kind, &summary, &detail); err != nil {
 			return "", err
 		}
 		if len([]rune(detail)) > 300 {
 			detail = string([]rune(detail)[:300]) + "…"
 		}
-		b.WriteString(fmt.Sprintf("记录#%d [%s] %s\n  详情: %s\n", id, kind, summary, detail))
+		b.WriteString(fmt.Sprintf("记录#%d [%s] %s\n  详情: %s\n", id, worker, summary, detail))
 		n++
 	}
 	if n == 0 {
