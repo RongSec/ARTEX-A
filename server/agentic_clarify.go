@@ -100,6 +100,7 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 		Verdict:  out.Verdict,
 		Summary:  out.Summary,
 		Evidence: evidenceText(out.Evidence),
+		Agentic:  true,
 	}
 	switch strings.ToLower(strings.TrimSpace(res.Verdict)) {
 	case "allow", "deny", "ask_human":

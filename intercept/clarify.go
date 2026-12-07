@@ -44,6 +44,9 @@ type ClarifyResult struct {
 	DataType        string `json:"data_type"`        // config | account | business | file | none
 	SystemImpact    string `json:"system_impact"`    // none | low | high
 	EndpointPurpose string `json:"endpoint_purpose"` // HTTP 接口用途；非接口=na
+	// Agentic 标记：结论来自取证式澄清（agentic_clarify.go 已自行落库 trace/证据），
+	// runClarifySync 据此跳过自己的 audit 落库，避免覆盖掉取证过程。
+	Agentic bool `json:"-"`
 	// 兼容旧字段（历史 audit 里是 what/why/changing）：ParseClarify 把旧值映射进新字段。
 	What     string `json:"what,omitempty"`
 	Why      string `json:"why,omitempty"`
@@ -337,6 +340,11 @@ func (i *Interceptor) runClarifySync(ctx context.Context, pendingID int64, dec D
 		return ClarifyResult{}, false // 留在人工队列（reason 保留判官原文，不再覆盖）
 	}
 	// 澄清内容写进 pending 行的 audit：人工审批卡与历史都能看到「问过规划者」。
+	if res.Agentic {
+		// 取证式澄清已在 agentic_clarify.go 里自行落库（含 trace / tools_used /
+		// evidence）；这里直接返回，不能覆盖它。
+		return res, true
+	}
 	// 落库必须带上结构化字段（2026-12-06 用户要求）：前端「澄清结论」直接展示
 	// summary + data_owner/data_type/system_impact/endpoint_purpose；只写旧四问
 	// 会让页面上全是「—」。
