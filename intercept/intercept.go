@@ -659,7 +659,15 @@ func (i *Interceptor) askVerdictWithConfig(ctx context.Context, cfg JudgeConfig,
 	// 等到超时再按同一个 timeout_action 拒掉，白耗一轮。
 	// 判官故障（ModelFallback）不在此列：仍回落人工，见函数注释。
 	if judged && !d.ModelFallback && d.Action == "ask" && judgeAskPolicyOf(cfg.AskPolicy) == judgeAskPolicyAuto {
-		return autonomousJudgeAskDecision(rule, d), true
+		// 2026-12-07 用户口径：判官 ASK 必须进入「澄清支线」——先让澄清者带工具取证，
+		// 澄清判不了才转人工。旧实现在 auto 策略下直接按 timeout_action 衰减（deny），
+		// 等于整个澄清环节被跳过，这是「判官→askhuman→澄清」链路断掉的根因。
+		// 返回 judged=false：上层按规则的 ask 处理（走 HandleAsk → 触发澄清）。
+		d.RuleName = rule.RuleName
+		if !strings.HasPrefix(d.Message, "[模型]") {
+			d.Message = "[模型] " + d.Message
+		}
+		return d, false
 	}
 	return Decision{}, false
 }

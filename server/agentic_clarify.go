@@ -20,10 +20,35 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 )
 
+// clarifySem 是澄清的全局并发闸门（2026-12-07 用户要求）。
+// 目的：多任务并发时不要让网关被打爆；且**排队期间不开始计超时**——acquire 成功
+// 之后才创建带超时的 ctx，否则排队时间会直接吃掉澄清预算（实测 4 条 ask_human
+// 全是 context deadline exceeded，就是并发把 300s 吃光的）。
+var clarifySem = make(chan struct{}, 1)
+
+// SetClarifyConcurrency 调整澄清并发（设置项触发）。
+func SetClarifyConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	close(clarifySem)
+	clarifySem = make(chan struct{}, n)
+}
+
 // agenticClarify 跑取证式澄清。返回 ok=false 表示这条路不可用（无 profile /
 // 无任务上下文 / 调用失败），调用方回落到旧的四问路径。
 func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, toolName string, input []byte, reason string) (intercept.ClarifyResult, bool) {
 	if s.m == nil || s.m.pg == nil || s.m.interceptor == nil {
+		return intercept.ClarifyResult{}, false
+	}
+	// 排队（不受超时约束）：拿到槽位后才开始计时。
+	select {
+	case clarifySem <- struct{}{}:
+		defer func() { <-clarifySem }()
+	case <-ctx.Done():
 		return intercept.ClarifyResult{}, false
 	}
 	t, ok := s.m.Task(taskID)

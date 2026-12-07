@@ -330,6 +330,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	s.wireInterceptClarifier() // V13-CLARIFY:pending→人工 之间的「问规划者」澄清分支
+	// 澄清并发闸门（2026-12-07）：默认 1（串行，避免并发把网关压满、把澄清预算吃光）。
+	if v, ok, err := s.m.pg.GetSetting("intercept_clarify_concurrency"); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil {
+			SetClarifyConcurrency(n)
+		}
+	}
 	// 磁盘水位守护：低于阈值时按「LLM 原始报文 → 超期审批 → 最久远流量」降级清理
 	// （2026-12-04：磁盘写满曾导致 PG checkpoint 损坏、数据库只能重建）。
 	s.startDiskGuard(s.ctx)
