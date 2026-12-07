@@ -338,112 +338,10 @@ export function ApprovalDetail({
   let initialLabel = source(row) === "model" ? "模型初判" : source(row) === "shortcircuit" ? "常量短路" : "规则初判";
   if (audit?.model_fallback) initialLabel = "模型异常回退";
 
-  return (
-    <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
-      <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-3">
-          <CodeBlock
-            label={`${current.agent_name || current.conv_agent_key || "Agent"} · 工具请求`}
-            text={JSON.stringify(row.tool_input ?? {}, null, 2)}
-          />
-          {command ? (
-            <Collapsible>
-              <CollapsibleTrigger asChild>
-                <Button variant="ghost" size="sm">
-                  <ChevronDownIcon data-icon="inline-start" />
-                  查看命令内容
-                </Button>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="pt-2">
-                <CodeBlock label="命令内容" text={command} />
-              </CollapsibleContent>
-            </Collapsible>
-          ) : null}
-          <p className="text-muted-foreground text-xs">
-            执行结果：<span className="text-foreground">{detail ? execution : "加载中…"}</span>
-          </p>
-        </div>
-        <div className="flex min-w-0 flex-col gap-4 lg:border-l lg:pl-5">
-          {audit?.clarification ? (
-            <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-medium text-xs">澄清结论（执行者说明这次操作在做什么）</h3>
-                <ClarifyBadge c={audit.clarification} />
-              </div>
-              {audit.clarification.answered === false ? (
-                <p className="text-muted-foreground text-xs">
-                  已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
-                </p>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  {/* 结论式一句话（优先 summary；历史数据回落到旧四问拼装） */}
-                  <p className="whitespace-pre-wrap break-words text-sm leading-6">
-                    {audit.clarification.summary ||
-                      [audit.clarification.action, audit.clarification.data_change]
-                        .filter(Boolean)
-                        .join("；") ||
-                      "—"}
-                  </p>
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
-                  <dt className="text-muted-foreground">数据归属</dt>
-                  <dd className="break-words">
-                    {({
-                      none: "纯只读，未改动任何数据",
-                      ours: "只动本次测试自己新增的产物",
-                      target: "会改动目标原有数据",
-                      unknown: "归属判不清",
-                    } as Record<string, string>)[audit.clarification.data_owner ?? ""] ||
-                      (audit.clarification.data_change ?? "—")}
-                  </dd>
-                  <dt className="text-muted-foreground">数据类型</dt>
-                  <dd className="break-words">
-                    {({
-                      config: "配置",
-                      account: "账号权限",
-                      business: "业务记录",
-                      file: "文件",
-                      none: "无",
-                    } as Record<string, string>)[audit.clarification.data_type ?? ""] || "—"}
-                  </dd>
-                  <dt className="text-muted-foreground">系统影响</dt>
-                  <dd className="break-words">
-                    {({
-                      none: "无",
-                      low: "轻微（日志/缓存/单条记录）",
-                      high: "影响服务或多人可用",
-                    } as Record<string, string>)[audit.clarification.system_impact ?? ""] ||
-                      audit.clarification.impact ||
-                      "—"}
-                  </dd>
-                  <dt className="text-muted-foreground">可恢复</dt>
-                  <dd className="break-words">{audit.clarification.reversible || "—"}</dd>
-                  {audit.clarification.endpoint_purpose && audit.clarification.endpoint_purpose !== "na" ? (
-                    <>
-                      <dt className="text-muted-foreground">接口用途</dt>
-                      <dd className="break-words">{audit.clarification.endpoint_purpose}</dd>
-                    </>
-                  ) : null}
-                  <dt className="text-muted-foreground">范围内</dt>
-                  <dd>{audit.clarification.in_scope ? "是" : "否"}</dd>
-                  {audit.clarification.evidence ? (
-                    <>
-                      <dt className="text-muted-foreground">依据</dt>
-                      <dd className="break-words">{audit.clarification.evidence}</dd>
-                    </>
-                  ) : null}
-                  <dt className="text-muted-foreground">模型审批结果</dt>
-                  <dd>
-                    {audit.clarification.verdict === "allow"
-                      ? "澄清成功，允许放行"
-                      : audit.clarification.verdict === "deny"
-                        ? "澄清拒绝：规划者判定超范围/不可恢复，已拒绝执行"
-                        : "说明不清或影响面不明 → 转人工审批"}
-                  </dd>
-                </dl>
-                </div>
-              )}
-            </div>
-          ) : null}
+
+  // 审批裁决块：有澄清时放左栏（澄清结论独占右栏），无澄清时占右栏（保持原 UI）。
+  const decisionBlock = (
+    <>
           <h3 className="font-medium text-muted-foreground text-xs">
             {current.status === "pending" ? "审查状态" : "审批裁决"}
           </h3>
@@ -488,6 +386,102 @@ export function ApprovalDetail({
             ) : null}
           </dl>
           {!readOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
+    </>
+  );
+  const hasClarify = !!audit?.clarification;
+  return (
+    <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
+      <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
+        <div className="flex min-w-0 flex-col gap-3">
+          <CodeBlock
+            label={`${current.agent_name || current.conv_agent_key || "Agent"} · 工具请求`}
+            text={JSON.stringify(row.tool_input ?? {}, null, 2)}
+          />
+          {command ? (
+            <Collapsible>
+              <CollapsibleTrigger asChild>
+                <Button variant="ghost" size="sm">
+                  <ChevronDownIcon data-icon="inline-start" />
+                  查看命令内容
+                </Button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="pt-2">
+                <CodeBlock label="命令内容" text={command} />
+              </CollapsibleContent>
+            </Collapsible>
+          ) : null}
+          <p className="text-muted-foreground text-xs">
+            执行结果：<span className="text-foreground">{detail ? execution : "加载中…"}</span>
+          </p>
+          {hasClarify ? <div className="flex flex-col gap-3 border-t pt-3">{decisionBlock}</div> : null}
+        </div>
+        <div className="flex min-w-0 flex-col gap-4 lg:border-l lg:pl-5">
+          {audit?.clarification ? (
+            <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-medium text-xs">澄清结论（执行者说明这次操作在做什么）</h3>
+                <ClarifyBadge c={audit.clarification} />
+              </div>
+              {audit.clarification.answered === false ? (
+                <p className="text-muted-foreground text-xs">
+                  已问规划者，但澄清失败/上下文不足，未能给出回答 → 转人工审批。
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {/* 结论式一句话 */}
+                  <p className="whitespace-pre-wrap break-words text-sm leading-6">
+                    {audit.clarification.summary ||
+                      [audit.clarification.action, audit.clarification.data_change].filter(Boolean).join("；") ||
+                      "—"}
+                  </p>
+                  {audit.clarification.evidence && audit.clarification.evidence !== "insufficient" ? (
+                    <div className="text-xs">
+                      <p className="mb-1 text-muted-foreground">依据（实读原文）</p>
+                      <p className="whitespace-pre-wrap break-words leading-relaxed">{audit.clarification.evidence}</p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-amber-600">依据不足（模型未读到可引用的原文）</p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                    {audit.clarification.confidence ? <span>置信度 {audit.clarification.confidence}</span> : null}
+                    {audit.clarification.rounds ? <span>· {audit.clarification.rounds} 轮</span> : null}
+                    {audit.clarification.tools_used?.length ? (
+                      <span>· 取证：{audit.clarification.tools_used.join(" → ")}</span>
+                    ) : (
+                      <span>· 未取证（直接判定）</span>
+                    )}
+                  </div>
+                  {audit.clarification.trace?.length ? (
+                    <Collapsible defaultOpen={false}>
+                      <CollapsibleTrigger asChild>
+                        <Button variant="ghost" size="sm" className="h-7 justify-start px-2 text-xs">
+                          <ChevronDownIcon data-icon="inline-start" />
+                          取证过程（{audit.clarification.rounds ?? audit.clarification.trace.length} 轮）
+                        </Button>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="pt-1">
+                        <ol className="flex flex-col gap-1.5 border-l pl-3 text-[11px] leading-relaxed">
+                          {audit.clarification.trace.map((t, idx) => (
+                            <li key={`${t.round}-${idx}`} className="break-words">
+                              <span className="mr-1 text-muted-foreground">
+                                R{t.round} {traceKindLabel(t.kind)}
+                              </span>
+                              <span className={t.kind === "tool_result" ? "text-muted-foreground" : ""}>
+                                {t.text}
+                              </span>
+                            </li>
+                          ))}
+                        </ol>
+                      </CollapsibleContent>
+                    </Collapsible>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {!hasClarify ? decisionBlock : null}
+
         </div>
       </div>
       {error ? (
@@ -1059,3 +1053,17 @@ export function clarifyBadgeFor(state: string | undefined) {
 type InterceptAuditCl = NonNullable<
   import("@/lib/types").InterceptAudit["clarification"]
 >;
+
+// traceKindLabel：取证过程的步骤类型中文名。
+function traceKindLabel(kind: string) {
+  switch (kind) {
+    case "tool_call":
+      return "取证";
+    case "tool_result":
+      return "结果";
+    case "answer":
+      return "结论";
+    default:
+      return "说明";
+  }
+}

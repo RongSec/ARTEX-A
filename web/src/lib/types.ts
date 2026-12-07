@@ -1647,6 +1647,11 @@ export interface InterceptAudit {
     answered?: boolean; // false = 问了但执行者没答上来（澄清失败/上下文不足）
     /** 结论式一句话（2026-12-06）：这个操作在做什么 + 会不会动目标原有数据 */
     summary?: string;
+    /** 取证式澄清（2026-12-07）：轮次、用过的工具、置信度、逐轮过程 */
+    rounds?: number;
+    tools_used?: string[];
+    confidence?: string;
+    trace?: { round: number; kind: string; text: string }[];
     /** 结构化字段（2026-12-06 用户口径） */
     data_owner?: "none" | "ours" | "target" | "unknown";
     data_type?: "config" | "account" | "business" | "file" | "none";

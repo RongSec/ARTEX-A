@@ -50,8 +50,9 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 		fmt.Fprintf(&b, "【任务描述】%s\n", d)
 	}
 	fmt.Fprintf(&b, "\n【待审操作】\n工具：%s\n输入：%s\n拦截原因：%s\n\n", toolName, string(input), reason)
-	b.WriteString("你可以调用取证工具（read_file / read_transcript / read_artifact / search_activity）")
-	b.WriteString("去核实：这个操作到底在做什么、会不会改动目标系统原有的数据。")
+	b.WriteString("请先 read_transcript 了解这个任务最近在做什么、相关文件/数据是谁在什么时候创建的；")
+	b.WriteString("再按需 read_file / search_activity 取原文证据。不要凭命令字面猜测。")
+	b.WriteString("核实清楚后再判定：这个操作到底在做什么、会不会改动目标系统原有的数据。")
 	b.WriteString("确定后按约定 JSON 输出结论；不确定就继续取证或提问。\n")
 	b.WriteString("注意：脚本/配置文件若在任务目录里，直接 read_file 读它，不要凭命令字面猜。")
 
