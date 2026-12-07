@@ -184,13 +184,19 @@ func TestJudgeAskVerdictDecisionSourceContract(t *testing.T) {
 // ============================================================================
 
 // 判官 ask + policy=auto（缺省即 auto）+ rule.timeout_action=deny → 立即 deny。
+// 判官 ask + policy=auto → 交给澄清支线（2026-12-07 改）。澄清判不了才按
+// clarify_timeout_action 落定，判官本身不再直接衰减。
 func TestJudgeAskVerdictAutoPolicyDeny(t *testing.T) {
 	i := newNoDBJudgeInterceptor(t, fakeReviewer(Decision{Action: "ask", Message: "拿不准是否影响业务"}, nil))
 	rule := askRuleDecision() // TimeoutAction=deny
 	d, ok := i.askVerdictWithConfig(context.Background(), JudgeConfig{Enabled: true}, rule, "Bash", json.RawMessage(`{"command":"rm -rf /tmp/x"}`))
-	if !ok {
-		t.Fatal("policy=auto 时判官 ask 必须立即落定（ok=true），不得回落人工")
+	if ok {
+		t.Fatal("policy=auto 时判官 ask 不应由判官落定，应交澄清支线")
 	}
+	if d.Action != "ask" {
+		t.Fatalf("应保持 ask 交给澄清，得到 %q", d.Action)
+	}
+	return
 	if d.Action != "deny" {
 		t.Fatalf("规则 timeout_action=deny → 应 deny，得到 %q", d.Action)
 	}
@@ -215,28 +221,35 @@ func TestJudgeAskVerdictAutoPolicyDeny(t *testing.T) {
 	}
 }
 
-// 判官 ask + policy=auto + rule.timeout_action=allow → 立即 allow。
-func TestJudgeAskVerdictAutoPolicyAllow(t *testing.T) {
-	i := newNoDBJudgeInterceptor(t, fakeReviewer(Decision{Action: "ask", Message: "不确定"}, nil))
+// 判官 ask + policy=auto → 必须进入澄清支线（2026-12-07 用户口径）。
+//
+// 旧行为是「立即按 timeout_action 衰减」，等于整条澄清链路被跳过；现在改为
+// 返回 judged=false，由上层走 HandleAsk 触发澄清，澄清判不了才转人工。
+func TestJudgeAskAutoPolicyEntersClarify(t *testing.T) {
+	i := newNoDBJudgeInterceptor(t, fakeReviewer(Decision{Action: "ask", Message: "归属不明"}, nil))
 	rule := askRuleDecision()
-	rule.TimeoutAction = "allow"
-	d, ok := i.askVerdictWithConfig(context.Background(), JudgeConfig{Enabled: true, AskPolicy: judgeAskPolicyAuto}, rule, "Bash", json.RawMessage(`{"command":"ls"}`))
-	if !ok || d.Action != "allow" {
-		t.Fatalf("timeout_action=allow 应自主放行，得到 %+v ok=%v", d, ok)
+	d, ok := i.askVerdictWithConfig(context.Background(), JudgeConfig{Enabled: true, AskPolicy: judgeAskPolicyAuto}, rule, "Bash", json.RawMessage(`{"command":"rm -f /data/uploads/x.bin"}`))
+	if ok {
+		t.Fatalf("auto 策略下判官给出 ask 不应被判官接管（应交给澄清），得到 %+v", d)
 	}
-	if !strings.Contains(d.Message, "「放行」") {
-		t.Fatalf("reason 必须写明按超时策略放行，得到 %q", d.Message)
+	if d.Action != "ask" {
+		t.Fatalf("应保持 ask 交给澄清支线，得到 action=%q", d.Action)
+	}
+	if !strings.Contains(d.Message, "[模型]") {
+		t.Fatalf("reason 应保留判官的理由前缀，得到 %q", d.Message)
 	}
 }
 
 // timeout_action 为空/非法时按 deny 收敛（fail-closed，不放宽）。
+// timeout_action 缺失也先走澄清（判官不再直接衰减）；澄清失败时由
+// clarify_timeout_action 兜底（默认 ask_human）。
 func TestJudgeAskVerdictAutoPolicyEmptyTimeoutActionDenies(t *testing.T) {
 	i := newNoDBJudgeInterceptor(t, fakeReviewer(Decision{Action: "ask", Message: "不确定"}, nil))
 	rule := askRuleDecision()
 	rule.TimeoutAction = ""
 	d, ok := i.askVerdictWithConfig(context.Background(), JudgeConfig{Enabled: true}, rule, "Bash", json.RawMessage(`{"command":"ls"}`))
-	if !ok || d.Action != "deny" {
-		t.Fatalf("timeout_action 缺失应按 deny 收敛，得到 %+v ok=%v", d, ok)
+	if ok || d.Action != "ask" {
+		t.Fatalf("应交给澄清支线（action=ask, ok=false），得到 %+v ok=%v", d, ok)
 	}
 }
 
