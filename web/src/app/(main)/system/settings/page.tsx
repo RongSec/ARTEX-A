@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CameraIcon, CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
+import { CameraIcon, CpuIcon, FlaskConicalIcon, HardDriveIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -72,6 +72,32 @@ export default function SystemSettingsPage() {
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
   }, []);
+
+  // 存储管理（2026-12-07 用户要求放系统配置，不放拦截配置页）
+  const [storageCfg, setStorageCfg] = React.useState<Awaited<ReturnType<typeof api.storageStats>> | null>(null);
+  const loadStorage = React.useCallback(async () => {
+    try {
+      setStorageCfg(await api.storageStats());
+    } catch {
+      /* 忽略 */
+    }
+  }, []);
+  React.useEffect(() => {
+    void loadStorage();
+  }, [loadStorage]);
+  const [storageBusy, setStorageBusy] = React.useState(false);
+  async function cleanupStorage(kind: string, keepDays: number) {
+    setStorageBusy(true);
+    try {
+      const r = await api.storageCleanup(kind, keepDays);
+      toast.success(`已清理 ${r.deleted} 行`);
+      await loadStorage();
+    } catch (e) {
+      toast.error("清理失败: " + (e as Error).message);
+    } finally {
+      setStorageBusy(false);
+    }
+  }
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -324,6 +350,71 @@ export default function SystemSettingsPage() {
           column-gap 只管列间距，行间距要由子元素自己给。 */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <UpdateCard />
+
+        {/* 存储管理：磁盘水位 + 各数据集占用 + 按保留天数清理 */}
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <HardDriveIcon className="size-4" />
+              存储管理
+            </CardTitle>
+            <CardDescription>
+              审批、活动、LLM 录制、流量都写库；磁盘写满会影响数据库。这里看占用并按保留天数清理。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs">
+                {storageCfg?.disk ? (
+                  <span className={storageCfg.disk.used_pct >= 90 ? "text-rose-600" : "text-muted-foreground"}>
+                    磁盘：{storageCfg.disk.free_gb.toFixed(1)} GB 可用 / {storageCfg.disk.total_gb.toFixed(1)} GB（已用{" "}
+                    {storageCfg.disk.used_pct.toFixed(1)}%）
+                    {storageCfg.data_dir_bytes ? ` · 数据目录 ${(storageCfg.data_dir_bytes / 1024 / 1024).toFixed(0)} MB` : ""}
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">加载中…</span>
+                )}
+              </div>
+              <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadStorage()} disabled={storageBusy}>
+                刷新
+              </Button>
+            </div>
+            <div className="overflow-hidden rounded-lg border">
+              <table className="w-full text-xs">
+                <thead className="bg-muted/40 text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 text-left font-medium">数据集</th>
+                    <th className="px-3 py-2 text-left font-medium">占用</th>
+                    <th className="px-3 py-2 text-left font-medium">行数</th>
+                    <th className="px-3 py-2 text-left font-medium">保留</th>
+                    <th className="px-3 py-2 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(storageCfg?.items ?? []).map((it) => (
+                    <tr key={it.key} className="border-t">
+                      <td className="px-3 py-2">{it.name}</td>
+                      <td className="px-3 py-2">{(it.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
+                      <td className="px-3 py-2">{it.rows}</td>
+                      <td className="px-3 py-2 text-muted-foreground">{it.keep_days} 天</td>
+                      <td className="px-3 py-2 text-right">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 text-[11px]"
+                          disabled={storageBusy}
+                          onClick={() => void cleanupStorage(it.key, it.keep_days)}
+                        >
+                          清理过期
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

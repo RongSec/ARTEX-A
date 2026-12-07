@@ -254,30 +254,6 @@ function JudgeCard() {
   // 提示词编辑区当前页签：审批（判官）/ 澄清（规划者四问）。
   const [promptTab, setPromptTab] = React.useState<"judge" | "clarify">("judge");
   // 澄清策略（总开关 / 澄清超时 / 超时处置）：单独一块，不混进提示词。
-  // 存储管理：各表占用 + 磁盘水位 + 按类型清理
-  const [storageCfg, setStorageCfg] = React.useState<Awaited<ReturnType<typeof api.storageStats>> | null>(null);
-  const loadStorage = React.useCallback(async () => {
-    try {
-      setStorageCfg(await api.storageStats());
-    } catch {
-      /* 忽略 */
-    }
-  }, []);
-  React.useEffect(() => {
-    void loadStorage();
-  }, [loadStorage]);
-  async function cleanupStorage(kind: string, keepDays: number) {
-    setSaving(true);
-    try {
-      const r = await api.storageCleanup(kind, keepDays);
-      toast.success(`已清理 ${r.deleted} 行`);
-      await loadStorage();
-    } catch (e) {
-      toast.error("清理失败: " + (e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
   const [clarifyCfg, setClarifyCfg] = React.useState<{ enabled: boolean; timeout_seconds: number; idle_timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" } | null>(null);
   const loadClarifyCfg = React.useCallback(async () => {
     try {
@@ -649,62 +625,7 @@ function JudgeCard() {
         </CardContent>
       </Card>
 
-      {/* 存储管理：磁盘水位 + 各数据集占用 + 按保留天数清理（2026-12-07 用户要求单独成块） */}
-      <Card>
-        <CardContent className="space-y-3 p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium">存储管理</p>
-              <p className="text-xs text-muted-foreground">
-                审批、活动、LLM 录制、流量都写库；磁盘写满会影响数据库。这里看占用并按保留天数清理。
-              </p>
-            </div>
-            <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadStorage()} disabled={saving}>
-              刷新
-            </Button>
-          </div>
-          {storageCfg?.disk ? (
-            <div className="flex flex-wrap items-center gap-4 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
-              <span>磁盘：{storageCfg.disk.free_gb.toFixed(1)} GB 可用 / {storageCfg.disk.total_gb.toFixed(1)} GB</span>
-              <span className={storageCfg.disk.used_pct >= 90 ? "text-rose-600" : "text-muted-foreground"}>
-                已用 {storageCfg.disk.used_pct.toFixed(1)}%
-              </span>
-              {storageCfg.disk.alarm ? <span className="text-rose-600">水位告警</span> : null}
-              {storageCfg.data_dir_bytes ? (
-                <span className="text-muted-foreground">数据目录 {(storageCfg.data_dir_bytes / 1024 / 1024).toFixed(0)} MB</span>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="overflow-hidden rounded-lg border">
-            <table className="w-full text-xs">
-              <thead className="bg-muted/40 text-muted-foreground">
-                <tr>
-                  <th className="px-3 py-2 text-left font-medium">数据集</th>
-                  <th className="px-3 py-2 text-left font-medium">占用</th>
-                  <th className="px-3 py-2 text-left font-medium">行数</th>
-                  <th className="px-3 py-2 text-left font-medium">保留天数</th>
-                  <th className="px-3 py-2 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(storageCfg?.items ?? []).map((it) => (
-                  <tr key={it.key} className="border-t">
-                    <td className="px-3 py-2">{it.name}</td>
-                    <td className="px-3 py-2">{(it.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
-                    <td className="px-3 py-2">{it.rows}</td>
-                    <td className="px-3 py-2 text-muted-foreground">{it.keep_days} 天</td>
-                    <td className="px-3 py-2 text-right">
-                      <Button variant="ghost" size="sm" className="h-6 text-[11px]" disabled={saving} onClick={() => void cleanupStorage(it.key, it.keep_days)}>
-                        清理过期
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </CardContent>
-      </Card>
+
 
       <div className="flex justify-end">
         <Button size="sm" onClick={save} disabled={saving || loading}>
