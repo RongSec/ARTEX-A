@@ -1,37 +1,52 @@
 package server
 
-// mcp_tools.go —— 把已启用的 MCP 工具真正注入 worker 的工具集（2026-12-07）。
+// mcp_tools.go —— 把 MCP 工具按 **agent 可见性**注入 worker 工具集。
 //
-// 此前 MCP 只做了「发现 + 缓存到 mcp_tools_cache 供 UI 展示」，工具本身从未进入
-// agent 的工具列表，worker 只能看到它不存在（任务 52 的 fact #519 明确写了
-// 「本会话工具清单里没有 mcp__artex-demo-mcp__http_post」）。
-// 这里在启动时把每个启用 MCP 连上、收集 actool，并注入到 worker 的 extraTools。
+// 平台本来就有原生可见性机制（agent_visibility 表 + AgentVisible(id,"mcp")），
+// assembly.go 已在对话型 agent 上用它装配。任务型 worker 走 agentsForTask →
+// agent.NewWorker（硬编码），没经过 assembly，所以 MCP 工具在库里有、UI 看得到，
+// worker 却拿不到。这里不另造开关，只复用同一张可见性表。
 
 import (
 	"context"
 	"log"
-	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-type mcpToolRegistry struct {
-	mu      sync.RWMutex
+type mcpToolCacheEntry struct {
 	clients []mcpClient
 	tools   []actool.CoreTool
 }
 
-// loadMCPTools 连接所有启用的 MCP 并收集它们的工具。失败只记日志（不影响启动）。
-func (s *Server) loadMCPTools(ctx context.Context) {
-	servers, err := s.m.pg.ListMCP()
-	if err != nil {
-		log.Printf("[mcp] 加载工具失败: %v", err)
-		return
+// mcpToolsForAgent 返回某 agent（按 key）可见的 MCP 工具，复用原生可见性表。
+func (s *Server) mcpToolsForAgent(ctx context.Context, agentKey string) []actool.CoreTool {
+	s.mcpReg.mu.RLock()
+	if e, ok := s.mcpReg.byAgent[agentKey]; ok {
+		out := make([]actool.CoreTool, len(e.tools))
+		copy(out, e.tools)
+		s.mcpReg.mu.RUnlock()
+		return out
 	}
+	s.mcpReg.mu.RUnlock()
+
+	a, err := s.m.pg.GetAgentByKey(agentKey)
+	if err != nil || a == nil {
+		return nil
+	}
+	mcpIDs, err := s.m.pg.AgentVisible(a.ID, "mcp")
+	if err != nil || len(mcpIDs) == 0 {
+		return nil
+	}
+	want := make(map[int64]bool, len(mcpIDs))
+	for _, id := range mcpIDs {
+		want[id] = true
+	}
+	all, _ := s.m.pg.ListMCP()
 	var clients []mcpClient
 	var tools []actool.CoreTool
-	for _, m := range servers {
-		if !m.Enabled {
+	for _, m := range all {
+		if !m.Enabled || !want[m.ID] {
 			continue
 		}
 		cl, err := connectMCP(ctx, m)
@@ -41,35 +56,28 @@ func (s *Server) loadMCPTools(ctx context.Context) {
 		}
 		ts, err := cl.Tools(ctx)
 		if err != nil {
-			log.Printf("[mcp] %s 取工具失败: %v", m.Name, err)
+			log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
 			_ = cl.Close()
 			continue
 		}
 		clients = append(clients, cl)
 		tools = append(tools, ts...)
-		log.Printf("[mcp] %s 已注入 %d 个工具到 worker 工具集", m.Name, len(ts))
+		log.Printf("[mcp] %s → agent %s 注入 %d 个工具", m.Name, agentKey, len(ts))
 	}
 	s.mcpReg.mu.Lock()
-	for _, cl := range s.mcpReg.clients {
-		_ = cl.Close()
-	}
-	s.mcpReg.clients = clients
-	s.mcpReg.tools = tools
+	s.mcpReg.byAgent[agentKey] = &mcpToolCacheEntry{clients: clients, tools: tools}
 	s.mcpReg.mu.Unlock()
+	return tools
 }
 
-// mcpTools 返回当前可用的 MCP 工具（副本，供 worker 创建时传入）。
-func (s *Server) mcpTools() []actool.CoreTool {
-	s.mcpReg.mu.RLock()
-	defer s.mcpReg.mu.RUnlock()
-	out := make([]actool.CoreTool, len(s.mcpReg.tools))
-	copy(out, s.mcpReg.tools)
-	return out
-}
-
-// reloadMCPTools 在 MCP 增删改（通过任何入口）后重新加载，保证策略即时生效。
-func (s *Server) reloadMCPTools() {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*1e9)
-	defer cancel()
-	s.loadMCPTools(ctx)
+// resetMCPToolCache 在可见性/MCP 列表变化后清缓存。
+func (s *Server) resetMCPToolCache() {
+	s.mcpReg.mu.Lock()
+	for _, e := range s.mcpReg.byAgent {
+		for _, cl := range e.clients {
+			_ = cl.Close()
+		}
+	}
+	s.mcpReg.byAgent = map[string]*mcpToolCacheEntry{}
+	s.mcpReg.mu.Unlock()
 }
