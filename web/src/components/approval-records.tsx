@@ -360,7 +360,11 @@ export function ApprovalDetail({
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
             {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
           </p>
-          {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
+          {/* 审批裁决只展示原审批链路的内容；澄清自己的结论留在右侧「澄清结论」里，
+              否则同一句话出现两遍、也把"谁做的决定"搞混。 */}
+          {audit?.decision_reason && !isClarifyReason(audit.decision_reason) ? (
+            <p className="text-sm">{audit.decision_reason}</p>
+          ) : null}
 
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
@@ -432,7 +436,11 @@ export function ApprovalDetail({
                   <p className="whitespace-pre-wrap break-words text-sm leading-6">
                     {audit.clarification.summary ||
                       [audit.clarification.action, audit.clarification.data_change].filter(Boolean).join("；") ||
-                      "—"}
+                      (audit.clarification.verdict === "allow"
+                        ? "澄清判定：该操作不会改动目标系统原有数据，可以放行（本记录为旧版澄清，无摘要）。"
+                        : audit.clarification.verdict === "deny"
+                          ? "澄清判定：该操作会改动目标系统原有数据，已拒绝执行（本记录为旧版澄清，无摘要）。"
+                          : "澄清未能判定，已转人工审批。")}
                   </p>
                   {audit.clarification.evidence && audit.clarification.evidence !== "insufficient" ? (
                     <div className="text-xs">
@@ -701,7 +709,7 @@ function ApprovalTable({
                   </div>
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
-                  {clarifyBadgeFor(row.clarify_state)}
+                  {clarifyBadgeForRow(row.clarify_state, row.status === "pending")}
                 </TableCell>
                 <TableCell className="hidden lg:table-cell">
                   <MatchCell row={row} />
@@ -1034,6 +1042,28 @@ function ClarifyBadge({ c }: { c?: InterceptAuditCl }) {
   return clarifyBadgeFor(c.verdict);
 }
 
+/**
+ * clarifyBadgeForRow：列表行徽章。pending 行不能直接显示「澄清放行」——那会让人
+ * 以为已经执行了（实际在等人工确认）。pending + allow → 「澄清已放行·待确认」。
+ */
+function clarifyBadgeForRow(state: string | undefined, pending: boolean) {
+  if (pending && state === "allow") {
+    return (
+      <Badge variant="outline" className="border-emerald-400/60 text-emerald-600/80">
+        澄清允许·待确认
+      </Badge>
+    );
+  }
+  if (pending && (state === "deny" || state === "ask_human")) {
+    return (
+      <Badge variant="outline" className="border-amber-400/70 text-amber-600">
+        澄清转人工
+      </Badge>
+    );
+  }
+  return clarifyBadgeFor(state);
+}
+
 /** clarifyStateBadge：列表行徽章（clarify_state 字符串来自 SQL 提取列）。 */
 export function clarifyBadgeFor(state: string | undefined) {
   switch (state) {
@@ -1066,4 +1096,10 @@ function traceKindLabel(kind: string) {
     default:
       return "说明";
   }
+}
+
+// isClarifyReason 判断 decision_reason 是否是澄清链路写入的（裁决区不重复展示）。
+function isClarifyReason(reason: string) {
+  const t = reason.trim();
+  return t.startsWith("澄清放行") || t.startsWith("澄清拒绝") || t.startsWith("澄清超时") || t.startsWith("自动澄清");
 }
