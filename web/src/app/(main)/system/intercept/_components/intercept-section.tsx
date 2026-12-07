@@ -254,6 +254,30 @@ function JudgeCard() {
   // 提示词编辑区当前页签：审批（判官）/ 澄清（规划者四问）。
   const [promptTab, setPromptTab] = React.useState<"judge" | "clarify">("judge");
   // 澄清策略（总开关 / 澄清超时 / 超时处置）：单独一块，不混进提示词。
+  // 判官/澄清并发（2026-12-07 用户要求：页面可设置，防网关压力）
+  const [concCfg, setConcCfg] = React.useState<{ judge_concurrency: number; clarify_concurrency: number } | null>(null);
+  const loadConc = React.useCallback(async () => {
+    try {
+      setConcCfg(await api.concurrencySettings());
+    } catch {
+      /* 忽略 */
+    }
+  }, []);
+  React.useEffect(() => {
+    void loadConc();
+  }, [loadConc]);
+  async function saveConc(patch: Partial<{ judge_concurrency: number; clarify_concurrency: number }>) {
+    setSaving(true);
+    try {
+      await api.concurrencySettingsSet(patch);
+      await loadConc();
+      toast.success("并发设置已保存（即时生效）");
+    } catch (e) {
+      toast.error("保存失败: " + (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
   const [clarifyCfg, setClarifyCfg] = React.useState<{ enabled: boolean; timeout_seconds: number; idle_timeout_seconds: number; timeout_action: "ask_human" | "allow" | "deny" } | null>(null);
   const loadClarifyCfg = React.useCallback(async () => {
     try {
@@ -591,6 +615,34 @@ function JudgeCard() {
               </label>
             </div>
           </div>
+          {/* 并发闸门：防网关压力；排队期不消耗超时预算 */}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="判官并发（个）">
+              <Input
+                type="number"
+                min={1}
+                max={8}
+                value={concCfg?.judge_concurrency ?? 2}
+                disabled={saving || !concCfg}
+                onChange={(e) => setConcCfg((c) => (c ? { ...c, judge_concurrency: Number(e.target.value) || 1 } : c))}
+                onBlur={(e) => void saveConc({ judge_concurrency: Number(e.target.value) || 1 })}
+              />
+            </Field>
+            <Field label="澄清并发（个）">
+              <Input
+                type="number"
+                min={1}
+                max={8}
+                value={concCfg?.clarify_concurrency ?? 1}
+                disabled={saving || !concCfg}
+                onChange={(e) => setConcCfg((c) => (c ? { ...c, clarify_concurrency: Number(e.target.value) || 1 } : c))}
+                onBlur={(e) => void saveConc({ clarify_concurrency: Number(e.target.value) || 1 })}
+              />
+            </Field>
+          </div>
+          <p className="text-muted-foreground text-xs">
+            并发用于防网关压力：超出的审批/澄清会排队，**排队期间不计算超时**。判官默认 2、澄清默认 1。
+          </p>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="澄清超时（秒）">
               <Input

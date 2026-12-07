@@ -1541,6 +1541,10 @@ export const api = {
     }),
 
   // 澄清策略：总开关 / 澄清超时 / 超时处置（2026-12-06 单独一块配置）
+  concurrencySettings: () =>
+    get<{ judge_concurrency: number; clarify_concurrency: number }>("/intercept/concurrency"),
+  concurrencySettingsSet: (body: { judge_concurrency?: number; clarify_concurrency?: number }) =>
+    http<{ ok: boolean }>("/intercept/concurrency", { method: "PUT", body: JSON.stringify(body) }),
   clarifySettings: () =>
     get<{
       enabled: boolean;

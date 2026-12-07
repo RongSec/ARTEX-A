@@ -817,3 +817,64 @@ func commandHasWriteIntent(input string) bool {
 	}
 	return false
 }
+
+// ---- 判官/澄清 并发设置（2026-12-07 用户要求：页面可设置）----
+
+// GET /api/intercept/concurrency
+func (s *Server) concurrencySettingsGet(w http.ResponseWriter, r *http.Request) {
+	judge, clarify := 2, 1
+	if v, ok, err := s.m.pg.GetSetting("intercept_judge_concurrency"); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil && n >= 1 && n <= 8 {
+			judge = n
+		}
+	}
+	if v, ok, err := s.m.pg.GetSetting("intercept_clarify_concurrency"); err == nil && ok {
+		if n, e := strconv.Atoi(v); e == nil && n >= 1 && n <= 8 {
+			clarify = n
+		}
+	}
+	writeJSON(w, 200, map[string]any{"judge_concurrency": judge, "clarify_concurrency": clarify})
+}
+
+// PUT /api/intercept/concurrency
+func (s *Server) concurrencySettingsSet(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		JudgeConcurrency   *int `json:"judge_concurrency"`
+		ClarifyConcurrency *int `json:"clarify_concurrency"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "请求格式错误: "+err.Error())
+		return
+	}
+	if body.JudgeConcurrency != nil {
+		n := *body.JudgeConcurrency
+		if n < 1 {
+			n = 1
+		}
+		if n > 8 {
+			n = 8
+		}
+		if err := s.m.pg.SetSetting("intercept_judge_concurrency", strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if s.m.interceptor != nil {
+			intercept.SetJudgeConcurrency(n)
+		}
+	}
+	if body.ClarifyConcurrency != nil {
+		n := *body.ClarifyConcurrency
+		if n < 1 {
+			n = 1
+		}
+		if n > 8 {
+			n = 8
+		}
+		if err := s.m.pg.SetSetting("intercept_clarify_concurrency", strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		SetClarifyConcurrency(n)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}

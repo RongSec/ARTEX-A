@@ -549,6 +549,13 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 // judgeConfig() 读设置时被触及。与 judgeFailAction/matchRule 同款抽法 ——
 // 「交不交裁、按什么裁」是安全语义，必须能在没有库的环境里确定性测。
 func (i *Interceptor) judgeWithConfig(ctx context.Context, cfg JudgeConfig, tool string, arguments json.RawMessage) (Decision, bool) {
+	// 并发闸门：拿不到槽位就排队（不消耗判官超时），ctx 取消则放弃。
+	select {
+	case judgeSem <- struct{}{}:
+		defer func() { <-judgeSem }()
+	case <-ctx.Done():
+		return Decision{}, false
+	}
 	i.mu.RLock()
 	rv := i.reviewer
 	i.mu.RUnlock()
@@ -647,6 +654,22 @@ func (i *Interceptor) JudgeAskVerdict(ctx context.Context, rule Decision, tool s
 
 // askVerdictWithConfig 是 JudgeAskVerdict 的无库可测核（配置注入版），与
 // judgeWithConfig 同款抽法：设置读取留在外层，路由与留痕语义可脱离 DB 测。
+// judgeSem 是判官的全局并发闸门（2026-12-07 用户要求）。
+// 与澄清同理：acquire 之后才计时，排队不占判官 15s 预算。
+var judgeSem = make(chan struct{}, 2)
+
+// SetJudgeConcurrency 调整判官并发（设置项触发）。
+func SetJudgeConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	close(judgeSem)
+	judgeSem = make(chan struct{}, n)
+}
+
 func (i *Interceptor) askVerdictWithConfig(ctx context.Context, cfg JudgeConfig, rule Decision, tool string, arguments json.RawMessage) (Decision, bool) {
 	d, judged := i.judgeWithConfig(ctx, cfg, tool, arguments)
 	if judgeAskOverridesHuman(d, judged) {
