@@ -77,7 +77,7 @@ func (a *AgenticClarifier) Run(ctx context.Context, sys, user string) (ClarifyOu
 	var out ClarifyOutcome
 	for round := 1; round <= maxRounds; round++ {
 		out.Rounds = round
-		text, toolCalls, err := a.collectTurn(ctx, sys, history, round)
+		text, toolCalls, err := a.collectTurn(ctx, sys, history, round, maxRounds)
 		if err != nil {
 			return out, history, err
 		}
@@ -90,6 +90,21 @@ func (a *AgenticClarifier) Run(ctx context.Context, sys, user string) (ClarifyOu
 				v.Rounds = round
 				v.ToolsUsed = out.ToolsUsed
 				return v, history, nil
+			}
+			if strings.TrimSpace(text) == "" {
+				// 空响应（多轮后模型偶发返回空，见 #1113/#1118）：催一次要结论，
+				// 而不是直接判「模型未给出可用回答」转人工。
+				history = append(history, llm.UserText("请直接按约定 JSON 输出你的结论（verdict/summary/chain/confidence/evidence）。"))
+				text2, calls2, err2 := a.collectTurn(ctx, sys, history, maxRounds, maxRounds)
+				if err2 == nil {
+					if v, ok2 := parseOutcome(text2); ok2 {
+						v.Rounds = round
+						v.ToolsUsed = out.ToolsUsed
+						return v, history, nil
+					}
+					text = text2
+					toolCalls = calls2
+				}
 			}
 			// 文本但不是 JSON 结论：当作模型的追问/说明，继续让它取证
 			if strings.TrimSpace(text) != "" {
@@ -137,12 +152,18 @@ func (a *AgenticClarifier) Run(ctx context.Context, sys, user string) (ClarifyOu
 }
 
 // collectTurn 跑一次流式调用，聚合文本与工具调用。
-func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history []llm.Message, round int) (string, []toolCall, error) {
+func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history []llm.Message, round int, maxRounds int) (string, []toolCall, error) {
 	req := llm.CompletionRequest{
 		System:    []string{sys},
 		Messages:  history,
-		Tools:     ClarifyToolSchemas(),
 		MaxTokens: 2048,
+	}
+	// 最后一轮不再给工具：逼模型把已有证据收敛成结论，而不是继续取证到超时（#1117）。
+	if round < maxRounds {
+		req.Tools = ClarifyToolSchemas()
+	} else {
+		history = append(history, llm.UserText("这是最后一轮，不再提供工具。请基于已取得的证据**直接输出结论 JSON**；若确实判不了，输出 ask_human 并在 summary 写明缺哪条证据。"))
+		req.Messages = history
 	}
 	var sb strings.Builder
 	var calls []toolCall
