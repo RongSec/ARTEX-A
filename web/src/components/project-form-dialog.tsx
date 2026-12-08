@@ -272,6 +272,35 @@ export function ProjectFormDialog({
             <Label htmlFor="p-name">名称 *</Label>
             <Input id="p-name" placeholder="如：2026 春招渗透测试" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
+          <div className="rounded-lg border p-3">
+            <TaskTemplateControls
+              description=""
+              goal=""
+              constraints={constraintItems}
+              targets={targetRaw}
+              selectedTemplateID={taskTemplateID}
+              onSelectedTemplateIDChange={setTaskTemplateID}
+              portalContainer={dialogContentRef}
+              referenceOnly
+              onApply={(t) => {
+                // 模板内容整体带出：描述（= 项目描述，批量下发时作描述模板）、
+                // 目标全文/目标条目（解析产物）、操作约束、资产。
+                // 模板没定义资产时保留用户已粘的内容，不清空。
+                if (t.description?.trim()) setPurpose(t.description);
+                setPlannerGoal(t.planner_goal ?? "");
+                setGoalRows((t.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
+                if (t.constraints?.length) {
+                  setConstraintItems(t.constraints.map((c) => ({ kind: c.kind, text: c.text })));
+                }
+                if (t.targets?.trim()) {
+                  setTargetRaw(t.targets);
+                  setTargetRows(rowsFromTargets(t.targets));
+                  setTargetInvalid([]);
+                }
+              }}
+              hint="选中即带出目的、操作约束与资产；作为本项目的默认任务模板，批量下发时自动带出。"
+            />
+          </div>
           <div className="grid gap-2">
             <div className="flex items-center justify-between gap-2">
               <Label htmlFor="p-purpose">描述</Label>
@@ -395,36 +424,6 @@ export function ProjectFormDialog({
             </NativeSelect>
             <p className="text-muted-foreground text-xs">整项目收官自动写报告时用的模板；留空则用全局默认模板链。</p>
           </div>
-          <div className="rounded-lg border p-3">
-            <TaskTemplateControls
-              description=""
-              goal=""
-              constraints={constraintItems}
-              targets={targetRaw}
-              selectedTemplateID={taskTemplateID}
-              onSelectedTemplateIDChange={setTaskTemplateID}
-              portalContainer={dialogContentRef}
-              referenceOnly
-              onApply={(t) => {
-                // 模板内容整体带出：描述（= 项目描述，批量下发时作描述模板）、
-                // 目标全文/目标条目（解析产物）、操作约束、资产。
-                // 模板没定义资产时保留用户已粘的内容，不清空。
-                if (t.description?.trim()) setPurpose(t.description);
-                setPlannerGoal(t.planner_goal ?? "");
-                setGoalRows((t.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
-                if (t.constraints?.length) {
-                  setConstraintItems(t.constraints.map((c) => ({ kind: c.kind, text: c.text })));
-                }
-                if (t.targets?.trim()) {
-                  setTargetRaw(t.targets);
-                  setTargetRows(rowsFromTargets(t.targets));
-                  setTargetInvalid([]);
-                }
-              }}
-              hint="选中即带出目的、操作约束与资产；作为本项目的默认任务模板，批量下发时自动带出。"
-            />
-          </div>
-
           {/* 初始资产 + 凭据已在上面按行式录入，这里不再重复。 */}
           <div className="grid gap-3 rounded-lg border p-3">
             <label className="flex items-center justify-between gap-3 text-sm">

@@ -656,12 +656,12 @@ func (i *Interceptor) JudgeAskVerdict(ctx context.Context, rule Decision, tool s
 // judgeWithConfig 同款抽法：设置读取留在外层，路由与留痕语义可脱离 DB 测。
 // judgeSem 是判官的全局并发闸门（2026-12-07 用户要求）。
 // 与澄清同理：acquire 之后才计时，排队不占判官 15s 预算。
-var judgeSem = make(chan struct{}, 2)
+var judgeSem = make(chan struct{}, 4)
 
 // SetJudgeConcurrency 调整判官并发（设置项触发）。
 func SetJudgeConcurrency(n int) {
 	if n < 1 {
-		n = 1
+		n = 4 // 空/非法 → 默认 4（用户口径 2026-12-08）
 	}
 	if n > 8 {
 		n = 8

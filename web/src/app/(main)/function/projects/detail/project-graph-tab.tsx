@@ -154,7 +154,7 @@ export function ProjectGraphTab({ project, onChanged }: { project: Project; onCh
             <Switch id="pg-observer" checked={observer} onCheckedChange={toggleObserver} />
             跨任务阅读者
           </label>
-          <span className="text-muted-foreground text-xs">并发 {project.concurrency}</span>
+          {/* 项目不单独设并发：全局「任务并发」统一控制（2026-12-08 用户口径） */}
           <div className="ml-auto flex items-center gap-2">
             <Button variant="outline" size="sm" onClick={rebuild} disabled={rebuilding} title="全量清旧灌新（挂/摘项目后补投影的入口）">
               <RefreshCwIcon className={rebuilding ? "animate-spin" : ""} />

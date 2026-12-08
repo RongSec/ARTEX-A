@@ -318,7 +318,7 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 		_ = s.m.PG().ClearTaskPausedByProject(id)
 		resumed++
 	}
-	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个超出并发额度(%d)保持暂停",
+	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个按全局并发排队",
 		pid, resumed, kept, p.Concurrency)
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "status": "active", "resumed": resumed, "still_paused": kept,

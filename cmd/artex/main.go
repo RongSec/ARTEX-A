@@ -110,6 +110,16 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
+	// 内置 skill 同步（2026-12-08）：镜像内的 /app/skills 是只读源，skill.LoadDir 只读
+	// 运行目录（data/skills）。此前清理 data 后内置 skill 全部消失、UI 空空，
+	// 这里启动时把「运行目录里缺失的」内置 skill 拷过去（幂等，不覆盖用户改动）。
+	if builtin := config.BuiltinSkillDir(); builtin != "" {
+		if n, err := server.SyncBuiltinSkills(builtin, skillDir); err != nil {
+			log.Printf("[config] 内置 skill 同步失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[config] 已从 %s 同步 %d 个内置 skill 到 %s", builtin, n, skillDir)
+		}
+	}
 	keyDir := config.KeyDir()
 	log.Printf("[config] 签名 key 目录: %s", keyDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)

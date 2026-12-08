@@ -247,3 +247,20 @@ func EnsureFile() (string, bool, error) {
 	}
 	return path, true, nil
 }
+
+// BuiltinSkillDir 返回镜像内随包分发的 skill 源目录（只读）。
+// 容器构建时 `COPY skills/ /app/skills/`；本地/非容器环境该目录通常不存在，
+// 此时返回空串，调用方跳过同步。
+func BuiltinSkillDir() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_BUILTIN_SKILL_DIR")); v != "" {
+		if st, err := os.Stat(v); err == nil && st.IsDir() {
+			return v
+		}
+		return ""
+	}
+	const d = "/app/skills"
+	if st, err := os.Stat(d); err == nil && st.IsDir() {
+		return d
+	}
+	return ""
+}

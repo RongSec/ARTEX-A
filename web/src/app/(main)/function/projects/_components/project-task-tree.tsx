@@ -289,7 +289,8 @@ export function ProjectTaskTree({
 
   // 并发数就地调整：项目行下拉直接改，不用进详情再点编辑。
   async function setProjectConcurrency(p: ProjectWithStats, n: number) {
-    if (p.concurrency === n) return;
+    // 项目不设并发（全局统一控制）：保留函数签名兼容，直接返回。
+    return;
     setArchiving(p.id);
     try {
       await api.updateProject(p.id, { concurrency: n });
@@ -310,7 +311,7 @@ export function ProjectTaskTree({
         const kept = r.still_paused ?? 0;
         toast.success(
           kept > 0
-            ? `已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务；另有 ${kept} 个超出并发额度（${r.concurrency ?? p.concurrency}）仍暂停，额度空出后再点一次「继续项目」`
+            ? `已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务；其余任务按全局并发 FIFO 排队`
             : `已继续「${p.name}」，恢复 ${r.resumed ?? 0} 个任务`,
         );
       } else {

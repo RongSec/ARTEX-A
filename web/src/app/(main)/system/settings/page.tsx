@@ -1094,6 +1094,22 @@ function ResetProjectDataCard() {
                   toast.success(r.notice || "项目数据已清空");
                   setOpen(false);
                   setConfirm("");
+                  // 清理后服务会自动重启（约 10 秒）：轮询健康检查，恢复后提示并刷新
+                  void (async () => {
+                    for (let i = 0; i < 40; i++) {
+                      await new Promise((res) => setTimeout(res, 2000));
+                      try {
+                        const h = await api.health();
+                        if (h?.ok) {
+                          toast.success("服务已重启完成");
+                          window.location.reload();
+                          return;
+                        }
+                      } catch {
+                        /* 重启中，继续等 */
+                      }
+                    }
+                  })();
                 } catch (e) {
                   toast.error("清理失败：" + (e as Error).message);
                 } finally {

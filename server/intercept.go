@@ -822,7 +822,7 @@ func commandHasWriteIntent(input string) bool {
 
 // GET /api/intercept/concurrency
 func (s *Server) concurrencySettingsGet(w http.ResponseWriter, r *http.Request) {
-	judge, clarify := 2, 1
+	judge, clarify := 4, 2
 	if v, ok, err := s.m.pg.GetSetting("intercept_judge_concurrency"); err == nil && ok {
 		if n, e := strconv.Atoi(v); e == nil && n >= 1 && n <= 8 {
 			judge = n
@@ -849,7 +849,7 @@ func (s *Server) concurrencySettingsSet(w http.ResponseWriter, r *http.Request) 
 	if body.JudgeConcurrency != nil {
 		n := *body.JudgeConcurrency
 		if n < 1 {
-			n = 1
+			n = 4
 		}
 		if n > 8 {
 			n = 8
@@ -865,7 +865,7 @@ func (s *Server) concurrencySettingsSet(w http.ResponseWriter, r *http.Request) 
 	if body.ClarifyConcurrency != nil {
 		n := *body.ClarifyConcurrency
 		if n < 1 {
-			n = 1
+			n = 2
 		}
 		if n > 8 {
 			n = 8

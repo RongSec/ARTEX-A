@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"log"
 )
@@ -35,7 +36,7 @@ const resetProjectDataSQL = `TRUNCATE TABLE
 	reader_drills, reports, server_logs,
 	side_question_requests, side_question_sessions,
 	skill_usage, tool_usage, llm_records, llm_usage,
-	task_archives, task_asset_links, task_categories, task_constraints,
+	task_archives, task_asset_links, task_constraints,
 	task_foreign_assets, task_intel, task_intel_links, task_intercept_rules,
 	task_llm_profiles, task_relations, task_scope, tasks,
 	traffic_evidence_snapshots, assets
@@ -57,6 +58,11 @@ func (s *Server) systemResetProjectData(w http.ResponseWriter, r *http.Request) 
 	if s.m == nil || s.m.pg == nil {
 		writeErr(w, 503, "数据库不可用")
 		return
+	}
+	// 注：task_categories 已从清理清单移除（分类属配置），因此 task_templates 不会被
+	// TRUNCATE CASCADE 级联清空。此处额外断一次引用，防止历史库里残留的脏引用。
+	if _, err := s.m.pg.Exec(`UPDATE task_templates SET category_id=NULL WHERE category_id IS NOT NULL`); err != nil {
+		log.Printf("[reset] 断开模板分类引用失败（模板可能被级联清空）: %v", err)
 	}
 	if _, err := s.m.pg.Exec(resetProjectDataSQL); err != nil {
 		writeErr(w, 500, "清理项目数据失败: "+err.Error())
@@ -83,10 +89,21 @@ func (s *Server) systemResetProjectData(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	// 清理后内存态：让任务运行态/缓存也失效（重启最干净；响应里提示用户）。
-	log.Printf("[reset] 一键清理完成：项目数据已清空，data 子目录 %v 已清空", cleared)
+	log.Printf("[reset] 一键清理完成：项目数据已清空，data 子目录 %v 已清空，即将自动重启", cleared)
+	// 自动重启（2026-12-08 用户要求）：清理后必须让运行态/缓存归零，否则旧任务还在内存里。
+	// 先把响应发出去，再延迟退出；容器 restart=unless-stopped 会把进程重新拉起。
 	writeJSON(w, 200, map[string]any{
-		"ok":     true,
-		"dirs":   cleared,
-		"notice": "项目数据已清空（配置保留）。建议立即重启服务：docker restart 可让任务运行态与缓存彻底归零。",
+		"ok":         true,
+		"restarting": true,
+		"dirs":       cleared,
+		"notice":     "项目数据已清空（配置保留），服务正在自动重启，约 10 秒后可用。",
 	})
+
+	// 延迟重启：先让响应与连接正常收尾，再退出进程；容器 restart=unless-stopped 会自动拉起。
+	// 清理后必须重启，否则旧任务/缓存仍在内存里（用户 2026-12-08 要求）。
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		log.Printf("[reset] 自动重启服务（清理后运行态归零）")
+		os.Exit(0)
+	}()
 }

@@ -620,28 +620,45 @@ function JudgeCard() {
             <Field label="判官并发（个）">
               <Input
                 type="number"
-                min={1}
+                min={0}
                 max={8}
-                value={concCfg?.judge_concurrency ?? 2}
+                value={concCfg?.judge_concurrency ?? ""}
+                placeholder="默认 4"
                 disabled={saving || !concCfg}
-                onChange={(e) => setConcCfg((c) => (c ? { ...c, judge_concurrency: Number(e.target.value) || 1 } : c))}
-                onBlur={(e) => void saveConc({ judge_concurrency: Number(e.target.value) || 1 })}
+                onChange={(e) => {
+                  const v = e.target.value === "" ? 0 : Number(e.target.value);
+                  setConcCfg((c) => (c ? { ...c, judge_concurrency: v } : c));
+                }}
+                onBlur={(e) => {
+                  // 空值/0 → 回落默认 4（不阻止用户清空重填）
+                  const raw = e.target.value.trim();
+                  const n = raw === "" ? 4 : Math.min(8, Math.max(1, Number(raw) || 4));
+                  void saveConc({ judge_concurrency: n });
+                }}
               />
             </Field>
             <Field label="澄清并发（个）">
               <Input
                 type="number"
-                min={1}
+                min={0}
                 max={8}
-                value={concCfg?.clarify_concurrency ?? 1}
+                value={concCfg?.clarify_concurrency ?? ""}
+                placeholder="默认 2"
                 disabled={saving || !concCfg}
-                onChange={(e) => setConcCfg((c) => (c ? { ...c, clarify_concurrency: Number(e.target.value) || 1 } : c))}
-                onBlur={(e) => void saveConc({ clarify_concurrency: Number(e.target.value) || 1 })}
+                onChange={(e) => {
+                  const v = e.target.value === "" ? 0 : Number(e.target.value);
+                  setConcCfg((c) => (c ? { ...c, clarify_concurrency: v } : c));
+                }}
+                onBlur={(e) => {
+                  const raw = e.target.value.trim();
+                  const n = raw === "" ? 2 : Math.min(8, Math.max(1, Number(raw) || 2));
+                  void saveConc({ clarify_concurrency: n });
+                }}
               />
             </Field>
           </div>
           <p className="text-muted-foreground text-xs">
-            并发用于防网关压力：超出的审批/澄清会排队，**排队期间不计算超时**。判官默认 2、澄清默认 1。
+            并发用于防网关压力：超出的审批/澄清会排队，**排队期间不计算超时**。留空则用默认值（判官 4、澄清 2）。
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="澄清超时（秒）">

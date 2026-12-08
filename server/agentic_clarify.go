@@ -24,12 +24,12 @@ import (
 // 目的：多任务并发时不要让网关被打爆；且**排队期间不开始计超时**——acquire 成功
 // 之后才创建带超时的 ctx，否则排队时间会直接吃掉澄清预算（实测 4 条 ask_human
 // 全是 context deadline exceeded，就是并发把 300s 吃光的）。
-var clarifySem = make(chan struct{}, 1)
+var clarifySem = make(chan struct{}, 2)
 
 // SetClarifyConcurrency 调整澄清并发（设置项触发）。
 func SetClarifyConcurrency(n int) {
 	if n < 1 {
-		n = 1
+		n = 2 // 空/非法 → 默认 2（用户口径 2026-12-08）
 	}
 	if n > 8 {
 		n = 8
