@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
@@ -256,4 +257,64 @@ func derefTemplateGoals(p *[]db.TemplateGoal) []db.TemplateGoal {
 		return []db.TemplateGoal{}
 	}
 	return *p
+}
+
+// POST /api/task-templates/{id}/restore —— 恢复软删的模板（2026-12-08）。
+func (s *Server) pgRestoreTaskTemplate(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "模板 id 无效")
+		return
+	}
+	restored, err := pg.RestoreTaskTemplate(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !restored {
+		writeErr(w, http.StatusNotFound, "模板不存在")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "id": id})
+}
+
+// GET /api/task-templates/deleted —— 列出已软删（可恢复）的模板。
+func (s *Server) pgListDeletedTaskTemplates(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	items, err := pg.ListDeletedTaskTemplates()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+// GET /api/task-templates/export —— 导出全部模板为 JSON（备份用）。
+func (s *Server) pgExportTaskTemplates(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	live, err := pg.ListTaskTemplates()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	deleted, _ := pg.ListDeletedTaskTemplates()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="task-templates-`+
+		time.Now().Format("20060102-150405")+`.json"`)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"version":  1,
+		"exported": time.Now().UTC(),
+		"items":    live,
+		"deleted":  deleted,
+	})
 }

@@ -297,7 +297,9 @@ RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Targets, in.Goal
 
 // ListTaskTemplates returns the most recently maintained templates first.
 func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
-	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates ORDER BY updated_at DESC, id DESC`)
+	// 软删：默认只列未删除的（deleted_at IS NULL）。
+	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates
+		WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -390,8 +392,10 @@ RETURNING `+taskTemplateCols,
 }
 
 // DeleteTaskTemplate deletes one preset and reports whether it existed.
+// DeleteTaskTemplate 软删（2026-12-08）：置 deleted_at，可用 RestoreTaskTemplate 恢复。
 func (d *DB) DeleteTaskTemplate(id int64) (bool, error) {
-	result, err := d.Exec(`DELETE FROM task_templates WHERE id=$1`, id)
+	result, err := d.Exec(`UPDATE task_templates SET deleted_at=NOW(), updated_at=NOW()
+		WHERE id=$1 AND deleted_at IS NULL`, id)
 	if err != nil {
 		return false, err
 	}
@@ -463,4 +467,33 @@ func templateGoalsJSON(goals *[]TemplateGoal) string {
 		return "[]"
 	}
 	return string(raw)
+}
+
+// ListDeletedTaskTemplates 列出被软删的模板（可恢复）。
+func (d *DB) ListDeletedTaskTemplates() ([]*TaskTemplate, error) {
+	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates
+		WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*TaskTemplate{}
+	for rows.Next() {
+		t, err := scanTaskTemplate(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, &t)
+	}
+	return out, rows.Err()
+}
+
+// RestoreTaskTemplate 恢复被软删的模板。
+func (d *DB) RestoreTaskTemplate(id int64) (bool, error) {
+	r, err := d.Exec(`UPDATE task_templates SET deleted_at=NULL, updated_at=NOW() WHERE id=$1`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := r.RowsAffected()
+	return n > 0, err
 }

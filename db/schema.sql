@@ -2027,3 +2027,6 @@ BEGIN
       CHECK (status IN ('pending','clarifying','allowed','denied','timeout'));
   END IF;
 END $$;
+
+-- 2026-12-08：任务模板改软删（deleted_at），删错可恢复。
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;

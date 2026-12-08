@@ -52,7 +52,8 @@ func (s *Server) packetShotOpts() packetshot.Options {
 // packetShotEnabled 全局闸（GetBool 缺省 true——V9-SHOT 起报告默认带报文
 // 截图；关掉即报告不再带图）。
 func (s *Server) packetShotEnabled() bool {
-	return s.m != nil && s.m.pg != nil && s.m.pg.GetBool(settingPacketShotEnabled, true)
+	// 2026-12-08 用户要求先去掉自动截图：默认关闭（仍可通过设置重新打开）。
+	return s.m != nil && s.m.pg != nil && s.m.pg.GetBool(settingPacketShotEnabled, false)
 }
 
 // packetShotRenderFn 渲染入口（单测注入点：替换即可断言「无图时触发补渲」，
