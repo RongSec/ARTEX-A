@@ -55,7 +55,7 @@ type readerAnchor struct {
 const readerAnchorInterval = 10 * time.Minute
 
 // readerAnchorMaxPerTick 是一次 tick 最多起几轮阅读者（按候选分从高到低）。
-// 20 个任务同时到期时不能一次起 20 轮：一轮要读两张图 + 一次判官调用。
+// 20 个任务同时到期时不能一次起 20 轮：一轮要读两张图 + 一次裁判调用。
 const readerAnchorMaxPerTick = 3
 
 // readerAnchorMaxKeys 是单个锚点参与 SQL 比对的键上限（防一次 JOIN 太宽）。
@@ -378,7 +378,7 @@ func renderReaderAnchorMessage(a readerAnchor, now time.Time) string {
 			c.TaskID, clipText(c.TaskName, 40), c.ScoreParts, scope, threshold, c.HitCount, renderCandidateHits(c.Hits, 4))
 	}
 	fmt.Fprintf(&b, "\n\n判定方式：对每个候选 judge_related_tasks(task_id=%d, candidate_ids=[...]) 一次判完；"+
-		"判官会读两边完整图并给 0-100 分。门槛：同项目 ≥60 采纳、跨项目 ≥75 采纳。"+
+		"裁判会读两边完整图并给 0-100 分。门槛：同项目 ≥60 采纳、跨项目 ≥75 采纳。"+
 		"采纳必须带 task_id=%d（hint 落到这个任务上）。不要再调 request_reader_links 现查候选。", a.TaskID, a.TaskID)
 	return b.String()
 }

@@ -687,8 +687,10 @@ const (
 	searxngBackend = "searxng"
 	// settingSearxngURL 是实例地址（设置 → 网络搜索 → 来源选 SearXNG 后可改）。
 	settingSearxngURL = "searxng_url"
-	// defaultSearxngURL 是本机默认值：host 网络部署时 SearXNG 常监听 127.0.0.1:18080。
-	defaultSearxngURL = "http://127.0.0.1:18080"
+	// defaultSearxngURL 是本机默认值：host 网络部署时 SearXNG 走宿主映射端口。
+	// 与 docker-compose.hs.yml 的 ARTEX_SEARXNG_PORT 默认值保持一致（2026-12-08：
+	// 实际部署里该端口是 8088，旧默认 18080 让「配了却搜不到」）。
+	defaultSearxngURL = "http://127.0.0.1:8088"
 )
 
 // ensureSearxngSetting 在启动时把 SearXNG 地址落成一条可见的设置项。

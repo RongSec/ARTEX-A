@@ -1330,6 +1330,10 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+		// 从未跑过（FirstRunAt=0）→ 待发车；跑过再暂停才算 paused。
+		if t.FirstRunAt == 0 {
+			return "queued_departure"
+		}
 		return "paused"
 	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
 		// LLM readiness is an execution dependency, not lifecycle state. Keeping
@@ -1376,8 +1380,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "force_start" {
+		writeErr(w, 400, "action must be pause|resume|force_start")
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)
@@ -1649,8 +1653,21 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
 	// 会话头名同理：表单未带时用已存 profile 的值兜底。
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			// 2026-12-09 修：只传 profile_id 时以前只补 api_key，provider/base_url/model
+			// 留空 → ConfigFrom 落到 default(anthropic) → 测试请求打到 api.anthropic.com
+			// 然后 reset，界面显示「测试失败」，其实是测试接口没读全字段。
+			// 现在按「请求里显式给的优先，缺的用 profile 兜底」补齐。
+			if req.Provider == "" {
+				cfg = agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+				cfg.ThinkingType = req.ThinkingType
+				cfg.ReasoningEffort = req.ReasoningEffort
+				if req.Streaming != nil {
+					cfg.Stream = *req.Streaming
+				}
+				cfg.SessionHeaderKey = p.SessionHeaderKey
+			}
 			if cfg.APIKey == "" {
 				cfg.APIKey = p.APIKey
 			}
@@ -1716,6 +1733,9 @@ type createTaskReq struct {
 	// Constraints 建任务时录入的操作约束（allow/deny）。落 task_constraints，
 	// 与 goals 拆解器随后抽取的条目并存（按 kind+text 去重）。
 	Constraints []db.ConstraintInput `json:"constraints,omitempty"`
+	// NoLaunch 仅创建不执行（2026-12-09 用户要求）：建完停在「待发车」，
+	// 由用户在任务列表点「启动」才开跑（走 force_start）。
+	NoLaunch bool `json:"no_launch,omitempty"`
 	// Targets 建任务表单里「资产」那一列，一行一条，原样透传。
 	// 有它就按字面登记测试资产（URL 不会被解析成 IP），不再从描述/目标里猜。
 	Targets []string `json:"targets,omitempty"`
@@ -1852,6 +1872,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 种入解析出的目标条目：必须在 launch 之前（第 0 轮看到已有 goal 节点就只登记范围）。
 	if len(req.Goals) > 0 {
 		seedGoalSpecs(t, req.Goals, req.Goal, "preseed")
+	}
+	if req.NoLaunch {
+		// 待发车：只落库 + 置暂停，绝不触发 engine；FirstRunAt 保持 0，
+		// resolvedTaskStatus 据此区分「待发车」与「跑过又被暂停」。
+		if err := s.m.ApplyTaskPause(t.ID); err != nil {
+			log.Printf("[task] 待发车落暂停失败 task=#%s: %v", t.ID, err)
+		}
+		log.Printf("[task] 任务 #%s 仅创建不执行（待发车）", t.ID)
+		writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+		return
 	}
 	s.launchTaskWithCredentials(t, req.Description+" "+req.Goal,
 		req.SeedFirstIntent != nil && *req.SeedFirstIntent, creds, req.Targets)
@@ -3776,7 +3806,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
 		WebSearchBackend *string `json:"web_search_backend"`
-		SearxngURL       *string `json:"searxng_url"` // 自建 SearXNG 地址；null=不改，""=回落默认 127.0.0.1:18080
+		SearxngURL       *string `json:"searxng_url"` // 自建 SearXNG 地址；null=不改，""=回落默认 127.0.0.1:8088
 		BraveKey         *string `json:"brave_search_api_key"`
 		TavilyKey        *string `json:"tavily_search_api_key"`
 		WebSearchProxy   *string `json:"web_search_proxy"`   // 兼容字段：等同 outbound_proxy

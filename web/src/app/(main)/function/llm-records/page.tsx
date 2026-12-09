@@ -384,41 +384,15 @@ export default function LLMRecordsPage() {
           </label>
         </div>
 
-        {/* 自动清理策略：开关 + 保留天数 + 近 24h 占用（磁盘水位低于阈值时后端也会按此策略清理） */}
-        <div className="bg-muted/40 flex items-center gap-2 rounded-md border px-2.5 py-1">
-          <Switch
-            id="llm-retention-toggle"
-            size="sm"
-            checked={!!retention?.enabled}
-            disabled={retBusy || !retention}
-            onCheckedChange={(v) => void saveRetention({ enabled: v })}
-          />
-          <label htmlFor="llm-retention-toggle" className="cursor-pointer text-xs font-medium select-none">
-            自动清理
-          </label>
-          <Input
-            type="number"
-            min={1}
-            max={90}
-            value={retention?.days ?? 3}
-            disabled={retBusy || !retention}
-            onChange={(e) => {
-              const d = Number(e.target.value);
-              if (d >= 1) setRetention((v) => (v ? { ...v, days: d } : v));
-            }}
-            onBlur={(e) => void saveRetention({ days: Number(e.target.value) || 3 })}
-            className="h-7 w-14 text-center text-xs"
-          />
-          <span className="text-muted-foreground text-xs">天前的原始报文</span>
-          {stats && (
-            <span className="text-muted-foreground ml-1 text-xs tabular-nums">
-              近 24h 新增 <b className="text-foreground">{fmtGB(stats.last24h_bytes)}</b> / 总计 {fmtGB(stats.total_bytes)}
+        {/* 2026-12-09 用户口径：这块（自动清理开关/天数/近 24h 占用）与「系统配置 → 存储管理」
+            完全重合，已删除；只保留磁盘水位告警，避免两处维护同一份策略。 */}
+        {disk?.alarm && (
+          <div className="bg-amber-500/10 flex items-center gap-2 rounded-md border border-amber-500/30 px-2.5 py-1">
+            <span className="text-amber-600 text-xs">
+              磁盘仅剩 {disk.free_gb.toFixed(1)}G（阈值 {disk.min_free_gb}G）
             </span>
-          )}
-          {disk?.alarm && (
-            <span className="text-amber-600 text-xs">磁盘仅剩 {disk.free_gb.toFixed(1)}G（阈值 {disk.min_free_gb}G）</span>
-          )}
-        </div>
+          </div>
+        )}
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
           <span className="tabular-nums">

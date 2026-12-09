@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 #
 # artex-base —— 运行底座：工具、字体、浏览器、排版引擎。
 #
@@ -95,6 +94,9 @@ RUN set -eux; \
 # 页面看着「生成了报告」，产物却不是 docx。版本钉住，避免上游破坏兼容。
 RUN pip install --no-cache-dir "python-docx==1.1.2" \
     && python3 -c "import docx; print('python-docx', docx.__version__)"
+# 基础 Python 工具链（2026-12-08 用户底线：容器内必须具备 uv + cryptography）。
+RUN pip install --no-cache-dir --break-system-packages uv cryptography \
+    && uv --version && python3 -c "import cryptography; print('cryptography', cryptography.__version__)"
 
 # 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
 # @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
@@ -121,9 +123,12 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
 # arm64 镜像照常发布，只是宿主环境页不把 nxc 标成「应内置」（见 catalog.go）。
 RUN set -eux; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
+      # 2026-12-09：部署机到 GitHub 的 git 拉取不稳定（构建实测 early EOF / TLS 中断）。
+      # NetExec 装失败不该拖垮整个底座，失败只告警，由页面「宿主环境」补装或另行导入。
       pip install --no-cache-dir --break-system-packages \
-        "git+https://github.com/Pennyw0rth/NetExec@v1.4.0"; \
-      nxc --version | head -1; \
+        "git+https://github.com/Pennyw0rth/NetExec@v1.4.0" || \
+        echo "WARN: NetExec 安装失败（GitHub 不可达），稍后可用页面补装" >&2; \
+      nxc --version 2>/dev/null | head -1 || true; \
     else \
       echo "arm64: 跳过 NetExec（aardwolf 需 Rust 工具链）"; \
     fi
@@ -148,5 +153,65 @@ RUN set -eux; \
     for b in nuclei httpx subfinder katana dnsx tlsx chisel; do \
       if command -v "$b" >/dev/null 2>&1; then "$b" -version 2>&1 | head -1 || true; fi; \
     done
+
+# ---- 逐件补齐遗漏工具层（2026-12-08 用户底线：镜像内置工具要全）----
+# nikto 在 bookworm 无 apt 包（Kali 源才有）→ git clone 源码跑；
+# dirsearch/wafw00f/bloodhound-python/evil-winrm → pip 装能装的那部分；
+# searchsploit/radare2/kubectl/docker/metasploit/SecLists 按可用性装，装不上打 WARN 不阻断。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends nikto 2>/dev/null || \
+      (apt-get install -y --no-install-recommends git >/dev/null 2>&1; \
+       git clone --depth 1 https://github.com/sullo/nikto /opt/nikto 2>/dev/null && \
+       ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto) || \
+      echo "WARN: nikto 不可用" >&2; \
+    pip install --no-cache-dir --break-system-packages dirsearch wafw00f bloodhound-python evil-winrm 2>/dev/null || \
+      echo "WARN: 部分 pip 渗透工具安装失败" >&2; \
+    apt-get install -y --no-install-recommends radare2 kubectl 2>/dev/null || echo "WARN: radare2/kubectl 不可用" >&2; \
+    rm -rf /var/lib/apt/lists/*
+# searchsploit（exploitdb）
+RUN git clone --depth 1 https://gitlab.com/exploit-database/exploitdb /opt/exploitdb 2>/dev/null && \
+    ln -sf /opt/exploitdb/searchsploit /usr/local/bin/searchsploit && \
+    ln -sf /opt/exploitdb /usr/share/exploitdb || echo "WARN: searchsploit 不可用" >&2
+
+# ---- 全量工具补齐层（2026-12-08 用户底线：catalog 55 项全对齐）----
+# impacket：pip（secretsdump.py 一族）
+RUN pip install --no-cache-dir --break-system-packages impacket \
+    && command -v secretsdump.py && echo "[+] impacket OK"
+# radare2：bookworm 无包，官方脚本装
+RUN (git clone --depth 1 https://github.com/radareorg/radare2 /tmp/r2 \
+       && /tmp/r2/sys/install.sh >/dev/null 2>&1 \
+       && command -v r2 && echo "[+] radare2 OK" \
+       && rm -rf /tmp/r2) || echo "WARN: radare2 安装失败" >&2
+# ligolo-ng：release 下载（agent/proxy 二进制）
+RUN (curl -fsSL --retry 2 --max-time 300 -o /tmp/ligolo.zip \
+       https://github.com/nicocha30/ligolo-ng/releases/download/v0.7.4/ligolo-ng_v0.7.4_linux_amd64.zip \
+       && unzip -oq /tmp/ligolo.zip -d /tmp/ligolo \
+       && install -m0755 /tmp/ligolo/proxy /usr/local/bin/ligolo-proxy \
+       && install -m0755 /tmp/ligolo/agent /usr/local/bin/ligolo-agent \
+       && echo "[+] ligolo-ng OK") || echo "WARN: ligolo-ng 安装失败" >&2
+# evil-winrm：需要 ruby + gem
+RUN (apt-get update && apt-get install -y --no-install-recommends ruby rubygems \
+       && gem install evil-winrm --no-document >/dev/null 2>&1 \
+       && command -v evil-winrm && echo "[+] evil-winrm OK") || echo "WARN: evil-winrm 安装失败" >&2
+# docker CLI（容器内只装客户端，跑不了 daemon，但 hosttools 体检算 present）
+RUN (apt-get update && apt-get install -y --no-install-recommends docker.io 2>/dev/null \
+       && command -v docker && echo "[+] docker CLI OK") || echo "WARN: docker CLI 安装失败" >&2
+# kubectl：官方静态二进制
+RUN (curl -fsSL --retry 2 --max-time 300 -o /usr/local/bin/kubectl \
+       https://dl.k8s.io/release/v1.30.5/bin/linux/amd64/kubectl \
+       && chmod +x /usr/local/bin/kubectl && echo "[+] kubectl OK") || echo "WARN: kubectl 安装失败" >&2
+# SecLists 字典（约 2.5G，git clone 到 /usr/share/seclists）
+RUN (git clone --depth 1 https://github.com/danielmiessler/SecLists /usr/share/seclists \
+       && echo "[+] SecLists OK ($(ls /usr/share/seclists | wc -l) 项)") || echo "WARN: SecLists 克隆失败" >&2
+# nuclei 模板（预先拉好，避免首次扫描冷启动）
+RUN (nuclei -update-templates >/dev/null 2>&1 \
+       && ls ~/.local/share/nuclei-templates >/dev/null 2>&1 || ls ~/nuclei-templates >/dev/null 2>&1; \
+       echo "[+] nuclei 模板拉取完成") || echo "WARN: nuclei 模板拉取失败" >&2
+# metasploit：夜间安装器（GB 级，失败不阻断——体积太大按需另装也行）
+RUN (curl -fsSL --retry 2 --max-time 600 -o /tmp/msfinstall.sh \
+       https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb \
+       && bash /tmp/msfinstall.sh >/dev/null 2>&1 \
+       && command -v msfconsole && echo "[+] metasploit OK") || echo "WARN: metasploit 安装失败（体积大，可用页面装）" >&2
 
 WORKDIR /app

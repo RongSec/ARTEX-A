@@ -405,6 +405,8 @@ export const api = {
     constraints?: { kind: "allow" | "deny"; text: string }[];
     /** 建任务表单「资产」列，一行一条，后端按字面登记（URL 不会被解析成 IP）。 */
     targets?: string[];
+    /** 仅创建不执行：只落库、置「待发车」，需在列表点「启动」才开跑 */
+    no_launch?: boolean;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -473,7 +475,7 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  controlTask: (id: string, action: "pause" | "resume") =>
+  controlTask: (id: string, action: "pause" | "resume" | "force_start") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),

@@ -44,18 +44,18 @@ cd ARTEX-A
 **新用户不需要本地编译**：
 
 ```bash
-docker pull rongsec/artex-a:v0.3.16
+docker pull rongsec/artex-a:v0.3.61
 mkdir -p artex && cd artex
 curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/docker-compose.hs.yml
 curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/.env.example
 cp .env.example .env            # 改 ARTEX_PG_DSN 口令 / ARTEX_INIT_PASSWORD
-echo "ARTEX_IMAGE=rongsec/artex-a:v0.3.16" >> .env
+echo "ARTEX_IMAGE=rongsec/artex-a:v0.3.61" >> .env
 mkdir -p data state
 docker compose -f docker-compose.hs.yml --profile db --profile host --profile search up -d
 ```
 
-`--profile search` 会一并拉起 **SearXNG**（web_search 后端，绑 `127.0.0.1:18080`，
-与设置里 `searxng_url` 的默认值一致）；不需要网页搜索可以省略这个 profile。
+`--profile search` 会一并拉起 **SearXNG**（web_search 后端，绑 `127.0.0.1:8088`，
+与设置里 `searxng_url` 的默认值（8088）一致）；不需要网页搜索可以省略这个 profile。
 
 **版本约定**：镜像 tag 用语义化版本（`v0.3.16`、`latest` 指向最新稳定版）。
 每次发版由维护者构建并推送，用户侧只 `pull` + `compose up`，不在本地构建。
@@ -65,7 +65,13 @@ docker compose -f docker-compose.hs.yml --profile db --profile host --profile se
 
 镜像里已经带了完整能力：nmap/sqlmap/ffuf/nuclei 等探测工具、LibreOffice + 中文字体
 （docx → PDF 保真预览）、Playwright Chromium、python-docx（报告生成）。
-`hashcat/hydra/gdb/binwalk` 这类系统级包由 `run.sh` 在容器内补齐，重建容器后重跑一次即可。
+工具已在**底座镜像层**内置（`artex-base`，55 项目录对齐 54/55）：
+nmap/masscan/netcat/socat/curl/wget/tcpdump/tshark/fping/arp-scan/dig/whois、
+subfinder/amass/dnsx/tlsx/httpx/katana/ffuf/gobuster/feroxbuster/dirsearch/nuclei/
+nikto/whatweb/wafw00f/sqlmap/dalfox、hydra/medusa/john/hashcat/searchsploit/metasploit、
+impacket/netexec/chisel/ligolo-ng/proxychains4/sshpass/smbclient/xfreerdp/bloodhound-python、
+strings/file/binwalk/exiftool/gdb/radare2、docker/kubectl/awscli、SecLists、nuclei 模板。
+**重建容器不会丢工具**（在镜像层，不在可写层）。宿主环境页可随时体检 55 项。
 
 ```bash
 ./run.sh            # 启动（幂等，全在位时几秒）

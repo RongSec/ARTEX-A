@@ -36,8 +36,9 @@ export default function SystemSettingsPage() {
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   // 代理测试：目标可自定义，代理用输入框当前值（未保存也能测）。
-  const [globalProxyTarget, setGlobalProxyTarget] = React.useState("https://www.baidu.com");
-  const [outboundProxyTarget, setOutboundProxyTarget] = React.useState("https://www.baidu.com");
+  // 2026-12-09 用户口径：测试目标默认值用谷歌（可自行改，但默认必须是 google.com）。
+  const [globalProxyTarget, setGlobalProxyTarget] = React.useState("https://www.google.com");
+  const [outboundProxyTarget, setOutboundProxyTarget] = React.useState("https://www.google.com");
   const [testingGlobalProxy, setTestingGlobalProxy] = React.useState(false);
   const [testingOutboundProxy, setTestingOutboundProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
@@ -87,12 +88,16 @@ export default function SystemSettingsPage() {
   }, [loadStorage]);
   const [storageBusy, setStorageBusy] = React.useState(false);
   const [storagePolicy, setStoragePolicy] = React.useState<{ enabled: boolean; threshold_pct: number } | null>(null);
-  const [keepDraft, setKeepDraft] = React.useState<Record<string, number>>({});
+  // 2026-12-09：和并发输入框同一个毛病——以前存 number，用户删末位时被 Number('')||0
+  // 归一成 0，光标跟着跳，表现就是「最后一位改不了」。改成存原始字符串，失焦再归一。
+  const [keepDraft, setKeepDraft] = React.useState<Record<string, string>>({});
   const loadStoragePolicy = React.useCallback(async () => {
     try {
       const c = await api.storageConfig();
       setStoragePolicy({ enabled: c.enabled, threshold_pct: c.threshold_pct });
-      setKeepDraft(c.keep_days ?? {});
+      const kd: Record<string, string> = {};
+      for (const [k, v] of Object.entries(c.keep_days ?? {})) kd[k] = String(v);
+      setKeepDraft(kd);
     } catch {
       /* 忽略 */
     }
@@ -267,7 +272,7 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingKey(false));
   };
 
-  // 保存 SearXNG 地址（空 = 清除，后端回落 127.0.0.1:18080）
+  // 保存 SearXNG 地址（空 = 清除，后端回落 127.0.0.1:8088）
   const saveSearxngUrl = () => {
     setSavingSearxngUrl(true);
     api
@@ -439,6 +444,7 @@ export default function SystemSettingsPage() {
                   <tr>
                     <th className="px-3 py-2 text-left font-medium">数据集</th>
                     <th className="px-3 py-2 text-left font-medium">占用</th>
+                    <th className="px-3 py-2 text-left font-medium">24h 新增</th>
                     <th className="px-3 py-2 text-left font-medium">行数</th>
                     <th className="px-3 py-2 text-left font-medium">保留</th>
                     <th className="px-3 py-2 text-right font-medium">操作</th>
@@ -449,20 +455,36 @@ export default function SystemSettingsPage() {
                     <tr key={it.key} className="border-t">
                       <td className="px-3 py-2">{it.name}</td>
                       <td className="px-3 py-2">{(it.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
+                      <td className="px-3 py-2">
+                        {(() => {
+                          const b = (it as { last24h_bytes?: number }).last24h_bytes ?? 0;
+                          if (b <= 0) return <span className="text-muted-foreground">—</span>;
+                          const mb = b / 1024 / 1024;
+                          return (
+                            <span className={mb >= 100 ? "text-amber-600" : "text-emerald-600"}>
+                              +{mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`}
+                            </span>
+                          );
+                        })()}
+                      </td>
                       <td className="px-3 py-2">{it.rows}</td>
                       <td className="px-3 py-2">
                         <Input
                           type="number"
                           min={0}
                           className="h-7 w-16"
-                          value={keepDraft[it.key] ?? it.keep_days}
+                          value={keepDraft[it.key] ?? String(it.keep_days)}
                           disabled={storageBusy}
-                          onChange={(e) =>
-                            setKeepDraft((d) => ({ ...d, [it.key]: Number(e.target.value) || 0 }))
-                          }
-                          onBlur={(e) =>
-                            void saveStoragePolicy({ keep_days: { [it.key]: Number(e.target.value) || 0 } })
-                          }
+                          onChange={(e) => setKeepDraft((d) => ({ ...d, [it.key]: e.target.value }))}
+                          onBlur={(e) => {
+                            const n = Math.max(0, Number(e.target.value) || 0);
+                            setKeepDraft((d) => {
+                              const next = { ...d };
+                              delete next[it.key];
+                              return next;
+                            });
+                            void saveStoragePolicy({ keep_days: { [it.key]: n } });
+                          }}
                         />
                         <span className="ml-1 text-muted-foreground">天</span>
                       </td>
@@ -830,7 +852,7 @@ export default function SystemSettingsPage() {
                   <Input
                     id="searxng-url"
                     autoComplete="off"
-                    placeholder="http://127.0.0.1:18080（留空用默认）"
+                    placeholder="http://127.0.0.1:8088（留空用默认）"
                     value={searxngUrlInput}
                     disabled={!loaded || savingSearxngUrl}
                     onChange={(e) => setSearxngUrlInput(e.target.value)}

@@ -44,10 +44,19 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 		var rows int64
 		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
 		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table).Scan(&rows)
-		// 保留天数（settings 里可配，默认 30）
+		// 保留天数（settings 里可配，默认 7）
 		keep := s.storageKeepDays(t.Key)
+		// 近 24h 增量（2026-12-09 用户要求）：PG 没有「24 小时前的表大小」快照，
+		// 用「24h 新增行数 × 当前平均行字节」估算；行数很少时误差可忽略。
+		var last24Rows int64
+		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table + ` WHERE ` + t.TSCol + ` > now() - interval '24 hours'`).Scan(&last24Rows)
+		var last24Bytes int64
+		if rows > 0 && last24Rows > 0 {
+			last24Bytes = size * last24Rows / rows
+		}
 		items = append(items, map[string]any{
 			"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows, "keep_days": keep,
+			"last24h_rows": last24Rows, "last24h_bytes": last24Bytes,
 		})
 	}
 	out["items"] = items
@@ -125,7 +134,7 @@ func (s *Server) storageKeepDays(kind string) int {
 			return n
 		}
 	}
-	return 30
+	return 7
 }
 
 // dirSize 估算目录占用（只看文件，不递归符号链接）。

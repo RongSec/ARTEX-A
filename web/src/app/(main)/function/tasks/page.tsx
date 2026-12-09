@@ -3081,7 +3081,7 @@ export function CreateTaskSheet({
   const addGoalRow = () => setGoalRows((rows) => [...rows, { text: "", vulnclass: "" }]);
   const removeGoalRow = (index: number) => setGoalRows((rows) => rows.filter((_, i) => i !== index));
 
-  async function createTask() {
+  async function createTask(noLaunch = false) {
     // 文本框改过但没点「解析」时以文本为准（粘贴完直接建的常见路径）。
     const effectiveRows = rawDirty && targetRaw.trim() ? rowsWithRaw(targetRaw, targetRows) : targetRows;
     const targets = rowsToTargets(effectiveRows);
@@ -3123,8 +3123,9 @@ export function CreateTaskSheet({
         constraints: constraintItems,
         // 资产列原样透传：后端不再从 goal 文本里解析目标，避免 URL 被降级成 IP。
         targets,
+        no_launch: noLaunch,
       });
-      toast.success("任务已创建");
+      toast.success(noLaunch ? "任务已创建（待发车，需手动启动）" : "任务已创建");
       setName("");
       setCategoryID(undefined);
       setProjectID(undefined);
@@ -3498,9 +3499,18 @@ export function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">取消</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button
+            variant="outline"
+            onClick={() => void createTask(true)}
+            disabled={creating || uploading}
+            title="只落库、不启动；任务进入「待发车」，在列表点「启动」才开跑"
+          >
             {creating && <Spinner data-icon="inline-start" />}
-            {creating ? "创建中" : "创建"}
+            {creating ? "创建中" : "仅创建不执行"}
+          </Button>
+          <Button onClick={() => void createTask(false)} disabled={creating || uploading}>
+            {creating && <Spinner data-icon="inline-start" />}
+            {creating ? "创建中" : "创建并启动"}
           </Button>
         </SheetFooter>
       </SheetContent>

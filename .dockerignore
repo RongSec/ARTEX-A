@@ -3,9 +3,6 @@
 web/.next
 web/.next_stale_*
 web/.next.bak.*
-web/out
-web/out_stale_*
-web/out.bak.*
 server/webui/dist
 .buildtmp
 .gocache

@@ -100,6 +100,30 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
+	case "force_start":
+		// 强制启动（2026-12-08 用户要求）：排队中/暂停的任务直接跑，**绕过并发上限**。
+		// 场景：全局并发额度被长任务占满，用户想让某个排队任务立刻开始，不等 FIFO。
+		s.concMu.Lock()
+		defer s.concMu.Unlock()
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) {
+			return out, fmt.Errorf("终态任务不能强制启动，请先「重新运行」")
+		}
+		if s.engine.IsDeleting(t.ID) {
+			return out, fmt.Errorf("任务正在删除，无法启动")
+		}
+		if !s.engine.beginTaskOperation(t.ID) {
+			return out, fmt.Errorf("任务正在删除，无法启动")
+		}
+		defer s.engine.decInflight(t.ID)
+		// 解暂停 + 出队 + 置 running，然后不走 reconcile 的 slots 检查直接启动。
+		s.engine.Resume(t)
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, "running", false, "resume", false); err != nil {
+			return out, err
+		}
+		s.startAdmittedTask(t, "resume")
+		out.Status = "running"
+		log.Printf("[control] task %s 强制启动（忽略并发上限）", t.ID)
 	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()

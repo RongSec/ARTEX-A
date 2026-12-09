@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+## [v0.3.61] - 2026-12-09
+
+### 新增
+- **工具底座镜像分层**：新增 `docker/base/Dockerfile` 构建 `artex-base`（apt 工具层 + LibreOffice + 中文字体 + Node/Playwright + NetExec + hostbin 15 件 + uv/cryptography + nikto/dirsearch/wafw00f/bloodhound-python/searchsploit/radare2/ligolo-ng/metasploit/SecLists/nuclei 模板），应用镜像改为 `FROM artex-base`，只叠加二进制与 skills。发版不再重装工具层，应用镜像构建从 10+ 分钟降到 3 分钟。
+- **host-tools 目录对齐 55 项**：`/api/system/host-tools` 现在能对出 54/55（仅 evil-winrm 缺，Ruby gem 原生扩展在 bookworm 上编译失败）。
+- **「仅创建不执行」与待发车**：新建任务抽屉拆成「创建并启动」「仅创建不执行」两个按钮；后者只落库并置停，任务进入 `queued_departure`（待发车），在列表点闪电「启动」才开跑。
+- **存储管理新增「24h 新增」列**：`/api/storage/stats` 增加 `last24h_rows` / `last24h_bytes`（按 24h 新增行数 × 平均行字节估算），表格在「占用」「行数」之间展示，>100MB 标黄。
+- **SearXNG 默认端口改 8088**：与 `docker-compose` 的 8088 映射一致，修复「配了 18080 却搜不到」。
+
+### 修复
+- **阅读者裁判 JSON 解析**：`parseReaderJudgeJSON` 重写为逐字符括号配对扫描，跳过 thinking 里的伪 JSON、容忍输出截断，修复 `invalid character 'c'/'i'` 与 `unexpected end of JSON input`（此前 3 个候选全部 ERR，阅读者因此停摆）。
+- **裁判不再写死 max_tokens**：改为 0（不发送上限，由服务端默认），避免推理模型思考阶段被截断。
+- **阅读者彻底停跑的根因**：`agent_triggers` 里 reader 所有触发条件（含 `on_project_graph`）全为 false，前端显示「（无条件）」实为永不自动触发；已开启图变更触发。
+- **报告下载不再打包 PDF**：`download-batch` 移除 PDF 缓存条目；删除报告仍连带清理 PDF（`removeReportArtifacts` 保持）。
+- **存储管理保留天数输入框**：`keepDraft` 改存字符串，修复删末位被 `Number('')||0` 归一成 0、光标跳动导致「最后一位改不了」；四类数据集默认保留天数统一为 **7 天**。
+- **`/api/llm/test` 只传 profile_id 时不读全字段**：此前只补 `api_key`，`provider/base_url/model` 留空落到默认 anthropic，测试必失败；现在按「请求显式值优先，缺的用 profile 兜底」。
+- **LLM 录制页顶部重复的存储管理条**移除（与「系统配置 → 存储管理」重合），保留磁盘水位告警。
+- **SearXNG 默认引擎超时**：duckduckgo / google cse 在本网络稳定 timeout 导致 results 恒空，改用 bing/baidu/sogou/360search 并禁用前两个。
+
+### 工程
+- 应用镜像前端改为**预构建产物**（`COPY web/out`），不再在镜像内 `npm ci` + `next build`（低内存机器 OOM：exit 146）。
+- `docker/.dockerignore` 允许 `web/out` 进入构建上下文；移除 `docker/docker-compose.local.yml` 临时覆盖文件。
+- 清理本地/部署机测试靶场与构建缓存，重新做干净拉取验证。
+
+
 ## [v0.3.16] - 2026-12-05
 
 ### 新增

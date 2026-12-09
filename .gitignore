@@ -106,3 +106,8 @@ web/.next.bak.*/
 /artex-*-linux
 /artex-*.tgz
 /artex-hs-src.tgz
+
+# 本地改配置时的临时备份（2026-12-09 清理出一批 .bak-YYYYMMDD / .bak-local）
+*.bak-[0-9]*
+*.bak-local
+*.bak

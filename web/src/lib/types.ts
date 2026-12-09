@@ -1,7 +1,16 @@
 // ARTEX domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
-export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
+// queued_departure = 待发车：仅创建不执行建出来的任务（从未跑过，FirstRunAt=0）
+export type TaskStatus =
+  | "created"
+  | "queued"
+  | "queued_departure"
+  | "running"
+  | "paused"
+  | "done"
+  | "failed"
+  | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface Task {
@@ -1040,7 +1049,7 @@ export interface Settings {
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
   web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "deepseek" | "searxng"
-  // 自建 SearXNG 实例地址（backend=searxng 时使用）；空=后端默认 http://127.0.0.1:18080
+  // 自建 SearXNG 实例地址（backend=searxng 时使用）；空=后端默认 http://127.0.0.1:8088
   searxng_url?: string;
   brave_key_set: boolean;
   tavily_key_set: boolean;

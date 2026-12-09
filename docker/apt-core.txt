@@ -32,3 +32,23 @@ tshark
 wget
 whatweb
 whois
+# nuclei 模板库克隆需要 git（2026-12-08 报错 executable not found）
+git
+
+# ── 基础基建（2026-12-08 用户底线：容器内必须具备）──
+# impacket / wafw00f / dirsearch 等 Python 工具
+python3-pip
+# go install 工具链（worker 现场编译）
+golang
+# npm 生态工具 / 前端脚本
+nodejs
+# npm 包管理
+npm
+# GitHub release zip 解包
+unzip
+# JSON 处理（API 取版本/资产名）
+jq
+# 源码编译
+make
+# CGO / 源码编译
+gcc

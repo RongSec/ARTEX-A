@@ -1,14 +1,11 @@
-*.bat text eol=crlf
-*.sh  text eol=lf
-# 镜像构建文件必须 LF（Dockerfile 行尾续行遇 CRLF 会拼错指令）
-Dockerfile text eol=lf
-docker/Dockerfile text eol=lf
+# 统一换行符：构建输入必须是 LF，否则 Docker 里 apt 包名会带 \r
+# （2026-12-08 实测：apt-core.txt 走 CRLF 导致 apt 报一堆 Unable to locate package）
+* text=auto eol=lf
+*.sh text eol=lf
+*.txt text eol=lf
 *.yml text eol=lf
-docker/*.yml text eol=lf
-docker/*.md text eol=lf
-docker/.env.example text eol=lf
-# 随镜像分发的中文字体：二进制，禁止任何换行转换
-*.ttf binary
-*.ttc binary
-# 底座版本号必须保持 LF，CI 直接读文件拼镜像 tag
-/docker/base/TAG text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

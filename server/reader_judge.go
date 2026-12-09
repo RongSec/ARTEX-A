@@ -1,6 +1,6 @@
 package server
 
-// V11-READER7：每个候选一个独立上下文的判官。
+// V11-READER7：每个候选一个独立上下文的裁判。
 //
 // 背景（用户口径）：阅读者一轮里顺序读 N 个候选，把【发起方图】重复读 N 次，
 // 且前一个候选的整张图会留在上下文里——但那些内容对后一个候选的判断没有帮助。
@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,9 +34,9 @@ import (
 // 3 是「不把本地模型打满」与「N=6 时两轮判完」的折中。
 const readerJudgeConcurrency = 2
 
-// readerJudgePrompt 是判官的系统提示。它只判「测法能不能迁移」，不写洞察、
+// readerJudgePrompt 是裁判的系统提示。它只判「测法能不能迁移」，不写洞察、
 // 不做总结——那些是阅读者主会话的职责。
-const readerJudgePrompt = `你是渗透测试平台的【阅读者·判官】。输入是两张【完整任务图】：发起方任务 A（正在测）与参考任务 B（历史/并行任务），包含节点正文、边与情报明细。
+const readerJudgePrompt = `你是渗透测试平台的【阅读者·裁判】。输入是两张【完整任务图】：发起方任务 A（正在测）与参考任务 B（历史/并行任务），包含节点正文、边与情报明细。
 只做一件事：判断 B 里已验证的测试方法能否迁移到 A 的目标上，并给出 0-100 的相关性评分。
 
 评分口径（两种范围同一个尺子，只是采纳门槛不同）：
@@ -67,13 +66,13 @@ type readerJudgeVerdict struct {
 	Overlap         []string         `json:"overlap,omitempty"`
 	Chains          []db.ReaderChain `json:"chains,omitempty"`
 	// Scope/Threshold 让阅读者不必自己记门槛：同项目 60、跨项目 75。
-	// 判官只给分，采纳与否仍由阅读者按门槛决定（门槛留在提示词里可改）。
+	// 裁判只给分，采纳与否仍由阅读者按门槛决定（门槛留在提示词里可改）。
 	Scope     string `json:"scope,omitempty"`
 	Threshold int    `json:"threshold,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 
-// readerJudgeOutput 是判官模型的 JSON 输出。
+// readerJudgeOutput 是裁判模型的 JSON 输出。
 type readerJudgeOutput struct {
 	Score   int              `json:"score"`
 	Reason  string           `json:"reason"`
@@ -81,12 +80,12 @@ type readerJudgeOutput struct {
 	Chains  []db.ReaderChain `json:"chains"`
 }
 
-// readerTaskGraphText 把一张任务图**完整**渲染给判官：目标 + 全部节点正文 +
+// readerTaskGraphText 把一张任务图**完整**渲染给裁判：目标 + 全部节点正文 +
 // 全部边 + 全部情报明细，不做条数/字数截断。
 //
 // 为什么不截断（用户口径）：判 60/75 这种门槛，结论取决于「这条 fact 到底
-// 验证了什么、怎么验的、请求长什么样」，截断等于让判官看标题打分。成本由
-// 前一级控制——SQL 机械分（55/70）先把候选压到个位数，一次判官调用只读
+// 验证了什么、怎么验的、请求长什么样」，截断等于让裁判看标题打分。成本由
+// 前一级控制——SQL 机械分（55/70）先把候选压到个位数，一次裁判调用只读
 // 两张图；模型上下文装不下会直接报错，比「悄悄少读一半」更容易发现。
 func (s *Server) readerTaskGraphText(ctx context.Context, taskID int64) string {
 	pg := s.m.pg
@@ -151,7 +150,7 @@ WHERE e.exploration_id=$1 ORDER BY e.created_at, e.src_id`, t.ExplorationID)
 			fmt.Fprintf(&b, "- %s %s %s\n", it.Kind, it.Key, intelDetailText(it))
 		}
 	}
-	// 判官只需要语义，不需要 host/凭据明文。
+	// 裁判只需要语义，不需要 host/凭据明文。
 	return redact.TestMethod(b.String())
 }
 
@@ -181,7 +180,7 @@ func intelDetailText(it db.TaskIntel) string {
 	return strings.TrimSpace(it.Value)
 }
 
-// clipText 按 rune 截断并压掉换行（摘要必须单行，否则判官上下文会膨胀）。
+// clipText 按 rune 截断并压掉换行（摘要必须单行，否则裁判上下文会膨胀）。
 func clipText(s string, max int) string {
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 	r := []rune(s)
@@ -214,7 +213,7 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 		out.CandidateName = t.Name
 	}
 	user := "【发起方任务 A】\n" + a + "\n\n【参考任务 B】\n" + bb + "\n\n只输出 JSON。"
-	// 180s：判官读的是【两边完整图】（不截断，用户口径），输入常 3-8 万字，
+	// 180s：裁判读的是【两边完整图】（不截断，用户口径），输入常 3-8 万字，
 	// 网关实测吞吐 ~20 tok/s，原来 75s 会把大任务全部判成超时。并发也从 3 降到 2：
 	// 多个几万字请求同时打网关会互相拖慢，反而更容易一起超时。
 	started := time.Now()
@@ -224,14 +223,14 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 	msg, _, _, err := rt.Complete(callCtx, llm.CompletionRequest{
 		System:   []string{readerJudgePrompt},
 		Messages: []llm.Message{llm.UserText(user)},
-		// 判官要求只输出一行 JSON，但推理模型会先写很长的 thinking；1200 会被
+		// 裁判要求只输出一行 JSON，但推理模型会先写很长的 thinking；1200 会被
 		// 思考吃满 → text 为空 → 解析报「unexpected end of JSON input」。
 		// 提到 3000 并保留 thinking 兜底（见下）。
-		MaxTokens: 3000,
+		MaxTokens: 8000,
 		Thinking:  "disabled",
 	})
 	if err != nil {
-		out.Error = fmt.Sprintf("判官模型调用失败（耗时 %.0fs）：%v", time.Since(started).Seconds(), err)
+		out.Error = fmt.Sprintf("裁判模型调用失败（耗时 %.0fs）：%v", time.Since(started).Seconds(), err)
 		return out
 	}
 	raw := readerJudgeRawText(msg)
@@ -248,13 +247,13 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 		out.Score = 100
 	}
 	out.Reason = strings.TrimSpace(parsed.Reason)
-	// 输出侧再脱敏一次：判官可能把摘要里的占位符"还原"。
+	// 输出侧再脱敏一次：裁判可能把摘要里的占位符"还原"。
 	out.Overlap = normalizeJudgeOverlap(parsed.Overlap, 6)
 	out.Chains = normalizeJudgeChains(parsed.Chains, 4)
 	return out
 }
 
-// readerJudgeRawText 取判官可解析的正文：优先 text 块；推理模型把内容全写进
+// readerJudgeRawText 取裁判可解析的正文：优先 text 块；推理模型把内容全写进
 // thinking（text 为空）时回退 thinking，避免「输出不是合法 JSON」的假失败。
 func readerJudgeRawText(msg llm.Message) string {
 	if text := strings.TrimSpace(msg.Text()); text != "" {
@@ -270,26 +269,64 @@ func readerJudgeRawText(msg llm.Message) string {
 	return strings.TrimSpace(b.String())
 }
 
-// parseReaderJudgeJSON 容忍 ```json 围栏与前后缀文字，取第一个完整 JSON 对象。
+// parseReaderJudgeJSON 从模型输出里取出裁判 JSON（2026-12-09 重写）。
+//
+// 旧实现只做「找 {"score" 起点 + 取最后一个 }」两刀，实测在推理模型上连挂三种情况：
+//   - thinking 里先出现别的 JSON 片段 → 从错误位置开切（invalid character 'c'/'i'）
+//   - 输出被 max_tokens 截断 → 取到半个对象（unexpected end of JSON input）
+//   - 围栏/前后缀文字混在对象里
+//
+// 现在按括号配对扫描所有候选对象，逐个尝试反序列化，命中「有 score 或 reason」就返回；
+// 截断导致最后一个对象不完整时，前面若已有完整对象仍能取到。
 func parseReaderJudgeJSON(s string) (readerJudgeOutput, error) {
-	var out readerJudgeOutput
 	s = strings.TrimSpace(s)
-	// 推理文本里可能先出现若干 {} 片段，优先从带 "score" 的对象开始截取。
-	if loc := regexp.MustCompile(`\{\s*"score"`).FindStringIndex(s); loc != nil {
-		s = s[loc[0]:]
-	}
-	if i := strings.Index(s, "{"); i >= 0 {
-		if j := strings.LastIndex(s, "}"); j > i {
-			s = s[i : j+1]
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' {
+			continue
+		}
+		depth, inStr, esc := 0, false, false
+		for j := i; j < len(s); j++ {
+			c := s[j]
+			if inStr {
+				switch {
+				case esc:
+					esc = false
+				case c == '\\':
+					esc = true
+				case c == '"':
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth != 0 {
+					continue
+				}
+				var out readerJudgeOutput
+				if err := json.Unmarshal([]byte(s[i:j+1]), &out); err == nil &&
+					(strings.TrimSpace(out.Reason) != "" || out.Score != 0 || out.Overlap != nil || out.Chains != nil) {
+					return out, nil
+				}
+				i = j
+			}
 		}
 	}
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
-		return out, fmt.Errorf("判官输出不是合法 JSON：%v", err)
+	return readerJudgeOutput{}, fmt.Errorf("裁判输出里没有可解析的 JSON 对象（前 160 字：%s）", truncateRunes(s, 160))
+}
+
+// truncateRunes 按字符截断，避免把多字节汉字切成乱码。
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	if strings.TrimSpace(out.Reason) == "" {
-		return out, fmt.Errorf("判官输出缺少 reason")
-	}
-	return out, nil
+	return string(r[:n]) + "…"
 }
 
 // normalizeJudgeOverlap 只保留 method+path 形态、去重、截断。
@@ -314,7 +351,7 @@ func normalizeJudgeOverlap(in []string, n int) []string {
 	return out
 }
 
-// normalizeJudgeChains 清洗判官给的链摘要：脱敏、限条数、丢掉没有 entry 的。
+// normalizeJudgeChains 清洗裁判给的链摘要：脱敏、限条数、丢掉没有 entry 的。
 func normalizeJudgeChains(in []db.ReaderChain, n int) []db.ReaderChain {
 	out := make([]db.ReaderChain, 0, n)
 	for _, c := range in {
@@ -344,7 +381,7 @@ func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 	return wrTool("judge_related_tasks",
 		"阅读者专用：一次判定多个候选，每个候选一个【独立上下文】（发起方摘要 + 该候选摘要），互不影响。"+
 			"返回每个候选的 score(0-100)/reason/overlap/chains，以及 scope/threshold（同项目 60、跨项目 75）；达到该候选 threshold 的用 adopt_related_task 采纳（把 chains/overlap 原样带上），低于的用 dismiss_related_task。"+
-			"这比逐个 read_task_graph 省很多上下文：不要再用 read_task_graph 读全部候选；只有某个候选判官说「证据不足」、且你确实需要补证时，才单独读那一张图。",
+			"这比逐个 read_task_graph 省很多上下文：不要再用 read_task_graph 读全部候选；只有某个候选裁判说「证据不足」、且你确实需要补证时，才单独读那一张图。",
 		objSchema(map[string]any{
 			"task_id":       strParam("发起方任务 id（本轮图变更消息里的 task_id）"),
 			"candidate_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "候选任务 id 数组（request_reader_links 返回的 candidates[].task_id），最多 8 个"},
@@ -399,7 +436,7 @@ func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 				}
 			}
 			// 阅读者是项目级 agent（task_id=0），它的工具调用默认不进任务活动流；
-			// 判官这里显式补一条，任务审计页才看得到「这一轮判了哪些候选、给了多少分」。
+			// 裁判这里显式补一条，任务审计页才看得到「这一轮判了哪些候选、给了多少分」。
 			s.appendReaderJudgeActivity(ctx, taskID, verdicts, ok)
 			return jsonResult(map[string]any{
 				"task_id":  taskID,
@@ -410,7 +447,7 @@ func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 		})
 }
 
-// appendReaderJudgeActivity 把一次判官的结论写进发起方任务的 activity（kind=tool_use），
+// appendReaderJudgeActivity 把一次裁判的结论写进发起方任务的 activity（kind=tool_use），
 // 让任务页能像其它工具一样看到「判了几条、分数多少、哪条失败」。失败只记日志。
 func (s *Server) appendReaderJudgeActivity(ctx context.Context, taskID int64, verdicts []readerJudgeVerdict, ok int) {
 	if s.m == nil || s.m.pg == nil || taskID <= 0 {
@@ -440,7 +477,7 @@ func (s *Server) appendReaderJudgeActivity(ctx context.Context, taskID int64, ve
 		Worker:  "reader",
 		Kind:    "tool_use",
 		Tool:    "judge_related_tasks",
-		Summary: fmt.Sprintf("判官独立判定 %d 个候选（%d 成功）：%s", len(verdicts), ok, strings.Join(top, " ")),
+		Summary: fmt.Sprintf("裁判独立判定 %d 个候选（%d 成功）：%s", len(verdicts), ok, strings.Join(top, " ")),
 		Detail:  detail,
 	}); err != nil {
 		log.Printf("[reader-judge] 写 activity 失败（不影响判定）: %v", err)

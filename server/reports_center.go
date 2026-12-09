@@ -213,7 +213,7 @@ func (s *Server) reportPreview(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/reports/download-batch — body {report_ids:[...]}，返回 zip 字节流。
 // 只打包 done 且文件存在的报告；全部不可用 → 400。同名文件自动加「 (2)」序号。
-// V9-RPT2：若报告同目录已有 PDF（保真预览缓存），一并打包。
+// 2026-12-09 用户口径：下载不打包 PDF（PDF 只是保真预览缓存）；删除报告时才连带清 PDF。
 func (s *Server) reportsDownloadBatch(w http.ResponseWriter, r *http.Request) {
 	if !s.pgReportDBGuard(w) {
 		return
@@ -247,12 +247,6 @@ func (s *Server) reportsDownloadBatch(w http.ResponseWriter, r *http.Request) {
 		name := uniqueArchiveEntry(sanitizeArchiveName(s.reportDownloadName(job, path)), used)
 		if addFileToZip(zw, path, name) {
 			added++
-		}
-		// 同目录 PDF 一并打包（有则加，无则跳过；文件名同名换后缀）。
-		pdf := pdfCachePath(path)
-		if fi, err := os.Stat(pdf); err == nil && !fi.IsDir() {
-			pdfName := uniqueArchiveEntry(strings.TrimSuffix(name, filepath.Ext(name))+".pdf", used)
-			_ = addFileToZip(zw, pdf, pdfName)
 		}
 	}
 	_ = zw.Close()

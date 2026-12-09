@@ -65,6 +65,8 @@ x-artex-common: &artex-common
     - ${ARTEX_STATE_DIR:-./state}:/app/state
     # 字典（只读）：ffuf/gobuster 等直接指 /usr/share/wordlists。
     - ${ARTEX_DATA_DIR:-./data}/wordlists:/usr/share/wordlists:ro
+    # SecLists（约 1.9G）：不进镜像，放数据卷；run.sh 首次检测缺失时拉一次。
+    - ${ARTEX_DATA_DIR:-./data}/seclists:/usr/share/seclists:ro
     # apt 的 deb 缓存与包索引。run.sh 每次启动会把「容器可写层里丢掉的」
     # 系统级工具（hashcat/hydra/gdb…）重新装一遍，这两个目录让重装不需要
     # 重新下载：重建容器后补装通常十几秒而不是几百兆带宽。
@@ -131,10 +133,10 @@ services:
     profiles: ["search"]
     restart: unless-stopped
     environment:
-      SEARXNG_BASE_URL: "http://localhost:${ARTEX_SEARXNG_PORT:-18080}/"
+      SEARXNG_BASE_URL: "http://localhost:${ARTEX_SEARXNG_PORT:-8088}/"
       SEARXNG_SECRET: "${ARTEX_SEARXNG_SECRET:-artex-local-secret-change-me}"
     ports:
-      - "127.0.0.1:${ARTEX_SEARXNG_PORT:-18080}:8080"  # 与代码默认 searxng_url=http://127.0.0.1:18080 一致
+      - "127.0.0.1:${ARTEX_SEARXNG_PORT:-8088}:8080"  # 与代码默认 searxng_url=http://127.0.0.1:8088 一致
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
       interval: 15s

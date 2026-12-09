@@ -30,6 +30,7 @@ import {
   PauseIcon,
   PlayIcon,
   ExternalLinkIcon,
+  Zap as ZapIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -82,9 +83,12 @@ const STATUS_LABEL: Record<string, string> = {
   failed: "失败",
   timeout: "超时",
   queued: "排队",
+  queued_departure: "待发车",
 };
 
 function statusText(t: Task): string {
+  // 待发车：从未跑过（first_run_at=0）且被置停 —— 与「跑过再暂停」区分开。
+  if (t.status === "queued_departure") return "待发车";
   if (t.queued) return "排队";
   if (t.paused) return "已暂停";
   return STATUS_LABEL[t.status] ?? t.status;
@@ -111,6 +115,7 @@ function projectState(p: ProjectWithStats, list: Task[]): { label: string; cls: 
 // 项目内任务排序：进行中置顶，其次排队/暂停，最后终态；同档新任务在前。
 function taskRank(t: Task): number {
   if (t.queued) return 1;
+  if (t.status === "queued_departure") return 1;
   if (t.status === "running") return 0;
   if (t.paused) return 2;
   if (t.status === "done" || t.status === "failed" || t.status === "timeout") return 4;
@@ -122,6 +127,7 @@ function sortTasks(list: Task[]): Task[] {
 }
 
 function statusClass(t: Task): string {
+  if (t.status === "queued_departure") return "border-sky-300 text-sky-600 dark:text-sky-400";
   if (t.queued) return "border-amber-300 text-amber-600 dark:text-amber-400";
   switch (t.status) {
     case "running":
@@ -326,11 +332,17 @@ export function ProjectTaskTree({
     }
   }
 
-  async function controlTask(t: Task, action: "pause" | "resume") {
+  async function controlTask(t: Task, action: "pause" | "resume" | "force_start") {
     setBusyTask(t.id);
     try {
       const r = await api.controlTask(t.id, action);
-      toast.success(action === "pause" ? `任务已暂停` : `任务已继续${r.queued ? "，已进入队列" : ""}`);
+      toast.success(
+        action === "pause"
+          ? `任务已暂停`
+          : action === "force_start"
+            ? `已强制启动（忽略并发上限）`
+            : `任务已继续${r.queued ? "，已进入队列" : ""}`,
+      );
       onRefresh();
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
@@ -685,7 +697,7 @@ export function ProjectTaskTree({
                                 <ExternalLinkIcon className="size-4" />
                               </Link>
                             </Button>
-                            {t.status === "running" || t.paused || t.queued ? (
+                            {(t.status === "running" || t.paused || t.queued) && t.status !== "queued_departure" ? (
                               <Button
                                 size="icon"
                                 variant="ghost"
@@ -694,6 +706,18 @@ export function ProjectTaskTree({
                                 onClick={() => void controlTask(t, t.paused ? "resume" : "pause")}
                               >
                                 {t.paused ? <PlayIcon className="size-4" /> : <PauseIcon className="size-4" />}
+                              </Button>
+                            ) : null}
+                            {t.queued || t.status === "queued_departure" ? (
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                aria-label={t.status === "queued_departure" ? "启动（待发车）" : "强制启动（忽略并发上限）"}
+                                title="强制启动：立即运行，忽略全局并发限制"
+                                disabled={busyTask === t.id}
+                                onClick={() => void controlTask(t, "force_start")}
+                              >
+                                <ZapIcon className="size-4" />
                               </Button>
                             ) : null}
                             <DeleteTaskDialog task={t} onDelete={deleteTask} />
