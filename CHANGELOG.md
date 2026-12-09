@@ -4,21 +4,6 @@
 
 ## [Unreleased]
 
-## [v0.4.1] - 2026-12-09
-
-### 新增
-- **「版本与更新」内新增 GitHub Token 配置项**：密码框输入，保存到 `settings.vulnintel_github_token`，
-  与 `docker/.env` 的 `ARTEX_GITHUB_TOKEN` 同源；.env 已在 .gitignore 中，token 不入库。
-
-### 修复
-- **检查更新被 GitHub 限流（60 次/小时）**：`selfupdate.NewClient` 增加 token 参数，
-  用 `authTransport` 给请求加 `Authorization: Bearer`，额度提到 5000 次/小时。
-  token 从 `vulnintel_github_token` 读取，与漏洞情报的 GHSA / GitHub PoC 两个源共用。
-- **漏洞情报多源共用同一 token**：GHSA（`api.github.com/advisories`）与
-  GitHub PoC 聚合（`api.github.com/search/repositories`）都声明 `credential_setting=vulnintel_github_token`；
-  未配 token 时按匿名额度访问，不阻断同步。
-
-
 ## [v0.4.0] - 2026-12-09
 
 首个「完善版」。相对 v0.3.61 收口了两处遗留，把「干净拉取 → 起服务 → 工具齐全」这条链路做成闭环。
@@ -31,6 +16,18 @@
   拷进 `$DATA_DIR/home/nuclei-templates`，`host-tools` 才能认到「nuclei 模板」这一项。
 - **run.sh 受限环境健壮性**：清理临时文件加 `|| true`，不再因 `rm` 失败在 `set -e` 下中断启动
   （实测某些沙箱会给 rm 注入保护 shim）。
+
+### 新增
+- **「版本与更新」内新增 GitHub Token 配置项**：密码框输入，保存到 `settings.vulnintel_github_token`，
+  与 `docker/.env` 的 `ARTEX_GITHUB_TOKEN` 同源；.env 已在 .gitignore 中，token 不入库。
+
+### 修复
+- **检查更新被 GitHub 限流（60 次/小时）**：`selfupdate.NewClient` 增加 token 参数，
+  用 `authTransport` 给请求加 `Authorization: Bearer`，额度提到 5000 次/小时。
+  token 从 `vulnintel_github_token` 读取，与漏洞情报的 GHSA / GitHub PoC 两个源共用。
+- **漏洞情报多源共用同一 token**：GHSA（`api.github.com/advisories`）与
+  GitHub PoC 聚合（`api.github.com/search/repositories`）都声明 `credential_setting=vulnintel_github_token`；
+  未配 token 时按匿名额度访问，不阻断同步。
 
 ### 验证
 - 干净环境 `git clone --branch v0.4.0` → `./run.sh` → 容器 healthy → `/api/system/host-tools`
