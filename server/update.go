@@ -115,7 +115,11 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 
 	// 顶栏提示走缓存（默认）；用户点"检查更新"时带 force=1 强制回源。
 	force := r.URL.Query().Get("force") != ""
-	client := selfupdate.NewClient(s.m.OutboundProxy())
+	token := ""
+	if v, ok, err := s.m.pg.GetSetting("vulnintel_github_token"); err == nil && ok {
+		token = v
+	}
+	client := selfupdate.NewClient(s.m.OutboundProxy(), token)
 	rel, err := relCache.get(r.Context(), client, force)
 	if err != nil {
 		out["error"] = err.Error()

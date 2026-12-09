@@ -51,7 +51,7 @@ type Asset struct {
 //
 // 刻意不复用默认 Transport：升级链路必须强制走 TLS 且校验证书，不能被别处
 // 设置的 InsecureSkipVerify 之类影响到。
-func NewClient(proxy string) *http.Client {
+func NewClient(proxy, token string) *http.Client {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
 		TLSHandshakeTimeout: 15 * time.Second,
@@ -61,8 +61,14 @@ func NewClient(proxy string) *http.Client {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
+	// 2026-12-09：未认证的 GitHub API 只有 60 次/小时，用户点两次「检查更新」就可能
+	// 被限流（报「GitHub 接口限流」）。配置了 token 就带上，额度 5000 次/小时。
+	var rt http.RoundTripper = tr
+	if tk := strings.TrimSpace(token); tk != "" {
+		rt = &authTransport{base: tr, token: tk}
+	}
 	return &http.Client{
-		Transport: tr,
+		Transport: rt,
 		Timeout:   30 * time.Minute, // 下载整包，不能按请求级超时卡死
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -71,6 +77,22 @@ func NewClient(proxy string) *http.Client {
 			return checkURL(req.URL)
 		},
 	}
+}
+
+// authTransport 给每个 GitHub API 请求加 Authorization。
+// 只用于自更新链路，token 来源：settings.vulnintel_github_token（.env 的 ARTEX_GITHUB_TOKEN）。
+type authTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (a *authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+a.token)
+	if r.Header.Get("Accept") == "" {
+		r.Header.Set("Accept", "application/vnd.github+json")
+	}
+	return a.base.RoundTrip(r)
 }
 
 // checkURL 强制 https + 域名白名单。

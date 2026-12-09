@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import type { UpdateCheck } from "@/lib/types";
 
@@ -29,6 +31,20 @@ export function UpdateCard() {
 
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
+  // GitHub token：未认证 60 次/小时，配了 token 提到 5000 次/小时。
+  // 与漏洞情报共用 settings.vulnintel_github_token（.env 的 ARTEX_GITHUB_TOKEN 同源）。
+  const [ghToken, setGhToken] = React.useState("");
+  const [ghTokenSaved, setGhTokenSaved] = React.useState(false);
+  const saveGhToken = () => {
+    void api
+      .intelConfigSave({ github_token: ghToken.trim() })
+      .then(() => {
+        setGhTokenSaved(true);
+        toast.success("GitHub token 已保存（检查更新与漏洞情报共用）");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message));
+  };
+
   const check = React.useCallback((quiet = false) => {
     setChecking(true);
     api
@@ -156,6 +172,28 @@ export function UpdateCard() {
             </p>
           </div>
         )}
+
+        <div className="space-y-1.5 rounded-md border p-2.5">
+          <Label htmlFor="gh-token" className="text-xs font-normal text-muted-foreground">
+            GitHub Token（可选，公开访问 60 次/小时，配了提到 5000 次/小时；漏洞情报的 GHSA 与 PoC 源共用）
+          </Label>
+          <div className="flex gap-2">
+            <Input
+              id="gh-token"
+              type="password"
+              className="h-8 font-mono text-xs"
+              placeholder="github_pat_..."
+              value={ghToken}
+              onChange={(e) => {
+                setGhToken(e.target.value);
+                setGhTokenSaved(false);
+              }}
+            />
+            <Button variant="outline" size="sm" className="h-8" onClick={saveGhToken}>
+              {ghTokenSaved ? "已保存" : "保存"}
+            </Button>
+          </div>
+        </div>
 
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking}>
