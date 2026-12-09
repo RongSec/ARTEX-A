@@ -44,12 +44,12 @@ cd ARTEX-A
 **新用户不需要本地编译**：
 
 ```bash
-docker pull rongsec/artex-a:v0.3.61
+docker pull rongsec/artex-a:v0.4.0
 mkdir -p artex && cd artex
 curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/docker-compose.hs.yml
 curl -fsSLO https://raw.githubusercontent.com/RongSec/ARTEX-A/main/docker/.env.example
 cp .env.example .env            # 改 ARTEX_PG_DSN 口令 / ARTEX_INIT_PASSWORD
-echo "ARTEX_IMAGE=rongsec/artex-a:v0.3.61" >> .env
+echo "ARTEX_IMAGE=rongsec/artex-a:v0.4.0" >> .env
 mkdir -p data state
 docker compose -f docker-compose.hs.yml --profile db --profile host --profile search up -d
 ```

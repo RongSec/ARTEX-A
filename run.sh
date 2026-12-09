@@ -345,6 +345,21 @@ seed_skills() {
   fi
 }
 
+# ensure_templates 把镜像内置的 nuclei 模板播种进数据卷。
+# 运行期 HOME=/app/data/home，模板必须落在 $DATA_DIR/home/nuclei-templates 才被识别；
+# 镜像里固定在 /app/nuclei-templates（构建期下载）。缺失时先拷，镜像里也没有就提示联网拉。
+ensure_templates() {
+  local dst="$DATA_DIR/home/nuclei-templates"
+  [ -n "$(ls -A "$dst" 2>/dev/null)" ] && return 0
+  [ -z "${CID:-}" ] && return 0
+  if docker exec "$CID" sh -c 'ls -A /app/nuclei-templates 2>/dev/null | head -1' >/dev/null 2>&1; then
+    docker exec "$CID" sh -c 'mkdir -p /app/data/home && cp -a /app/nuclei-templates /app/data/home/ 2>/dev/null || true' >/dev/null 2>&1 || true
+    [ -n "$(ls -A "$dst" 2>/dev/null)" ] && ok "模板  nuclei 模板已从镜像播种（$(find "$dst" -name '*.yaml' 2>/dev/null | wc -l | tr -d ' ') 个）"
+  else
+    warn "镜像内无 nuclei 模板，可稍后跑：docker exec $CONTAINER nuclei -update-templates"
+  fi
+}
+
 # ── 子命令 ───────────────────────────────────────────────
 cmd_up() {
   TOTAL=6
@@ -406,6 +421,7 @@ cmd_up() {
     warn "ARTEX_SKIP_TOOLS=1：跳过工具补齐"
   else
     ensure_all
+  ensure_templates
   fi
 
   if [ "${ENV_FRESH:-0}" = "1" ]; then

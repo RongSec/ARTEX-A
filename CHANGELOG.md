@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-09
+
+首个「完善版」。相对 v0.3.61 收口了两处遗留，把「干净拉取 → 起服务 → 工具齐全」这条链路做成闭环。
+
+### 修复
+- **nuclei 模板落位**：base 里改为 `nuclei -update-templates -ud /app/nuclei-templates` 并校验 yaml 数 > 0
+  （旧写法裸跑 `-update-templates`，构建期 HOME=/root 与运行期 HOME=/app/data/home 不一致，
+  且 `|| ls` 让「0 个文件」也算成功——干净环境实测镜像里模板是空的）。
+- **run.sh 播种模板**：新增 `ensure_templates`，容器起来后把 `/app/nuclei-templates`
+  拷进 `$DATA_DIR/home/nuclei-templates`，`host-tools` 才能认到「nuclei 模板」这一项。
+- **run.sh 受限环境健壮性**：清理临时文件加 `|| true`，不再因 `rm` 失败在 `set -e` 下中断启动
+  （实测某些沙箱会给 rm 注入保护 shim）。
+
+### 验证
+- 干净环境 `git clone --branch v0.4.0` → `./run.sh` → 容器 healthy → `/api/system/host-tools`
+  **54/55**（仅 evil-winrm，Ruby gem 原生扩展在 bookworm 上编译失败，明确不作为阻塞项）。
+
+### 累计（v0.3.61 起）
+工具底座镜像分层（`artex-base` + 应用层 3 分钟构建）、55 项工具目录对齐、
+「仅创建不执行 → 待发车」、存储管理 24h 增量列、阅读者裁判 JSON 解析重写（不再写死 max_tokens）、
+reader 触发器恢复、报告下载不含 PDF、保留天数默认 7 天、`/api/llm/test` 全字段兜底、
+SearXNG 默认 8088 与国内引擎、前端预构建（镜像不再 npm ci）。
+
+
 ## [v0.3.61] - 2026-12-09
 
 ### 新增

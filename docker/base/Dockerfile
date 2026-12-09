@@ -204,10 +204,14 @@ RUN (curl -fsSL --retry 2 --max-time 300 -o /usr/local/bin/kubectl \
 # SecLists 字典（约 2.5G，git clone 到 /usr/share/seclists）
 RUN (git clone --depth 1 https://github.com/danielmiessler/SecLists /usr/share/seclists \
        && echo "[+] SecLists OK ($(ls /usr/share/seclists | wc -l) 项)") || echo "WARN: SecLists 克隆失败" >&2
-# nuclei 模板（预先拉好，避免首次扫描冷启动）
-RUN (nuclei -update-templates >/dev/null 2>&1 \
-       && ls ~/.local/share/nuclei-templates >/dev/null 2>&1 || ls ~/nuclei-templates >/dev/null 2>&1; \
-       echo "[+] nuclei 模板拉取完成") || echo "WARN: nuclei 模板拉取失败" >&2
+# nuclei 模板：显式 -ud 到固定目录。
+# 2026-12-09 修：以前裸跑 `nuclei -update-templates`，构建期 HOME=/root 而运行期
+# HOME=/app/data/home，两边路径对不上；而且那句 `|| ls` 让「0 个文件」也算成功（假成功）。
+# 现在落到 /app/nuclei-templates 并校验文件数 > 0，run.sh 启动时负责拷进数据卷。
+RUN (nuclei -update-templates -ud /app/nuclei-templates >/dev/null 2>&1; \
+       n=$(find /app/nuclei-templates -name "*.yaml" 2>/dev/null | wc -l); \
+       if [ "$n" -gt 0 ]; then echo "[+] nuclei 模板 $n 个"; \
+       else echo "WARN: nuclei 模板为空（网络受限），run.sh 首次启动会重试" >&2; fi) || true
 # metasploit：夜间安装器（GB 级，失败不阻断——体积太大按需另装也行）
 RUN (curl -fsSL --retry 2 --max-time 600 -o /tmp/msfinstall.sh \
        https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb \
