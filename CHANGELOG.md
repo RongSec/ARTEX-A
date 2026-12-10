@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.4.7] - 2026-12-10
+
+### 新增
+- **任务详情「第三方资产」标签页**：任务级的 APP / 小程序 / 源码包等**测试材料**展示与管理。
+  - 两个来源：`discovered`（测试中 agent 发现）、`uploaded`（人工上传）
+  - 列：类型 / 名称 / 来源 / 大小 / 落盘目录 / 详情（meta 里放提取出的 hosts、paths、appid、package）
+  - 上传落盘到 `<dataDir>/tasks/<id>/artifacts/`，自动算 SHA-256、按扩展名推断 kind
+  - 删除只删记录、不删落盘文件
+- 新表 `task_artifacts`（**刻意不进 assets**）：assets 是「被测目标」，进范围与覆盖度分母；
+  这些是「材料」，是接口与密钥的来源，混进去会污染范围统计。
+- 新 API：`GET/POST /api/tasks/{id}/artifacts`、`POST .../artifacts/upload`、`DELETE .../artifacts/{aid}`。
+
+
 ## [v0.4.6] - 2026-12-10
 
 ### 新增

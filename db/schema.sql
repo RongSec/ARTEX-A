@@ -2030,3 +2030,25 @@ END $$;
 
 -- 2026-12-08：任务模板改软删（deleted_at），删错可恢复。
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
+-- 2026-12-10：第三方资产（APP / 小程序 / 源码包 / 其他外部材料）。
+-- 为什么单独建表：assets 是「目标资产」（有漏洞面、进覆盖度），而这些是
+-- 「测试材料」——它们是接口与密钥的来源，本身不是被测目标。混进 assets 会
+-- 污染范围与覆盖度统计，所以独立一张表，按任务挂载。
+CREATE TABLE IF NOT EXISTS task_artifacts (
+  id          BIGSERIAL PRIMARY KEY,
+  task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,                       -- app / miniprogram / source / other
+  name        TEXT NOT NULL,
+  origin      TEXT NOT NULL DEFAULT 'discovered',   -- discovered(测试中发现) / uploaded(人工上传)
+  path        TEXT NOT NULL DEFAULT '',             -- 落盘路径（相对任务空间或绝对）
+  size_bytes  BIGINT NOT NULL DEFAULT 0,
+  sha256      TEXT NOT NULL DEFAULT '',
+  meta        JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 提取物：hosts / paths / appid / package / 工具等
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT task_artifacts_kind_check CHECK (kind IN ('app','miniprogram','source','other')),
+  CONSTRAINT task_artifacts_origin_check CHECK (origin IN ('discovered','uploaded')),
+  CONSTRAINT task_artifacts_task_kind_name_uniq UNIQUE (task_id, kind, name)
+);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_task ON task_artifacts(task_id, created_at DESC);

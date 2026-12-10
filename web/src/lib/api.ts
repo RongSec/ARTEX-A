@@ -1631,6 +1631,27 @@ export const api = {
       synced_tasks?: number;
       template_applied?: number;
     }>(`/projects/${id}/sync`, input),
+
+  // 第三方资产（任务级材料：APP / 小程序 / 源码包）。走全局 http() 辅助。
+  taskArtifacts: (taskId: number | string) =>
+    http<{ items: Array<Record<string, unknown>> }>(`/tasks/${taskId}/artifacts`),
+  // 上传是 multipart：不能走 http()（它会强制 Content-Type: application/json），
+  // 这里直接 fetch，只补 Authorization。
+  uploadTaskArtifact: async (taskId: number | string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const token = getToken();
+    const r = await fetch(`/api/tasks/${taskId}/artifacts/upload`, {
+      method: "POST",
+      body: fd,
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!r.ok) throw new Error(`上传失败（HTTP ${r.status}）`);
+    return (await r.json()) as { id: number; kind: string; path: string; size: number };
+  },
+  deleteTaskArtifact: (taskId: number | string, aid: number) =>
+    http<{ ok: boolean }>(`/tasks/${taskId}/artifacts/${aid}`, { method: "DELETE" }),
+
   createProject: (input: {
     name: string;
     description?: string;
