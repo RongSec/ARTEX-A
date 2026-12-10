@@ -61,7 +61,9 @@ func (s *Server) dirStats(dir string) (size, rows int64) {
 		return size, 0
 	}
 	defer db.Close()
-	_ = db.QueryRow(`SELECT COUNT(*) FROM flows`).Scan(&rows)
+	// 一条 exchanges 记录 = 一次请求/响应（页面「共 N 条」就是这个数）；
+	// blob_refs 只是报文分片引用，不能当条数用。
+	_ = db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&rows)
 	return size, rows
 }
 
