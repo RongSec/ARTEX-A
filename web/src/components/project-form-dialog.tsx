@@ -155,7 +155,7 @@ export function ProjectFormDialog({
   const addGoalRow = () => setGoalRows((rows) => [...rows, { text: "", vulnclass: "" }]);
   const removeGoalRow = (index: number) => setGoalRows((rows) => rows.filter((_, i) => i !== index));
 
-  async function submit() {
+  async function submit(noLaunch = false) {
     if (!name.trim()) {
       toast.error("请填写项目名");
       return;
@@ -231,6 +231,7 @@ export function ProjectFormDialog({
         try {
           const r = await api.batchProjectTasks(p.id, {
             targets: targetList.join("\n"),
+            no_launch: noLaunch,
               common: {
               category_id: null,
               credentials: rowsToCredentials(targetRows),
@@ -466,7 +467,12 @@ export function ProjectFormDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
             取消
           </Button>
-          <Button onClick={submit} disabled={saving}>
+          {!editing && targetList.length > 0 && (
+            <Button variant="outline" onClick={() => submit(true)} disabled={saving}>
+              仅创建不执行
+            </Button>
+          )}
+          <Button onClick={() => submit(false)} disabled={saving}>
             {editing
               ? saving
                 ? "同步中…"

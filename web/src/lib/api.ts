@@ -1709,6 +1709,8 @@ export const api = {
     id: number | string,
     input: {
       targets: string;
+      /** 仅创建不执行（待发车）：任务落库并置暂停，不自动入队。 */
+      no_launch?: boolean;
       concurrency?: number;
       common?: {
         name_prefix?: string;

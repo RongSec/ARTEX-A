@@ -33,8 +33,11 @@ func splitBatchTargets(text string) (targets, skipped, invalid []string) {
 // batchCreateReq 是批量下发入参。common 继承原版建任务参数面（对照
 // createTaskReq 的子集：不做 source/company/intercept_rules 这类单任务语义）。
 type batchCreateReq struct {
-	Targets     string `json:"targets"` // 一行一目标
-	Concurrency *int   `json:"concurrency,omitempty"`
+	Targets string `json:"targets"` // 一行一目标
+	// NoLaunch 仅创建不执行（2026-12-10）：任务建成「待发车」，不 EnqueueTask，
+	// 由用户在任务列表点闪电启动。与单任务创建的 no_launch 语义一致。
+	NoLaunch    bool `json:"no_launch,omitempty"`
+	Concurrency *int `json:"concurrency,omitempty"`
 	Common      struct {
 		NamePrefix   string `json:"name_prefix,omitempty"`
 		DescTemplate string `json:"desc_template,omitempty"` // 含 {target} 占位；空=「目标：{target}」
@@ -201,6 +204,14 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Common.SeedFirstIntent != nil && *req.Common.SeedFirstIntent {
 			s.seedFirstIntent(t)
+		}
+		if req.NoLaunch {
+			// 仅创建不执行：落暂停=待发车，不入队（FirstRunAt 保持 0）。
+			if err := s.m.ApplyTaskPause(t.ID); err != nil {
+				log.Printf("[batch] 待发车落暂停失败 task=#%s: %v", t.ID, err)
+			}
+			created = append(created, t.ID)
+			continue
 		}
 		// V17：批量任务就是普通任务，入队走原生 EnqueueTask（bootstrap=首轮拆解），
 		// 放行交给 reconcileConcurrency（它在项目额度内按 FIFO 补位）。

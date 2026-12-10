@@ -10,9 +10,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,13 +29,40 @@ type storageTable struct {
 	TSCol string `json:"ts_col"`
 	// BlobCols 大字段：清理时可只清空它们，保留行骨架（省空间但留审计线索）。
 	BlobCols []string `json:"-"`
+	// Dir 非空表示这个数据集不是 PG 表，而是 data/ 下的目录（流量就是这种：
+	// /app/data/traffic 下是 SQLite 索引 + blob 分片，PG 里没有 traffic 表）。
+	Dir string `json:"-"`
 }
 
 var storageTables = []storageTable{
 	{Key: "llm", Name: "LLM 录制", Table: "llm_records", TSCol: "ts", BlobCols: []string{"raw_request", "raw_response", "request_body", "response_body"}},
-	{Key: "activity", Name: "任务活动", Table: "activity", TSCol: "ts"},
+	// activity 表的时间列是 created_at，不是 ts（2026-12-10 修：之前写 ts 导致
+	// 24h 增量 SQL 一直失败、界面恒显示 —）。
+	{Key: "activity", Name: "任务活动", Table: "activity", TSCol: "created_at"},
 	{Key: "intercept", Name: "审批记录", Table: "intercept_pending", TSCol: "created_at"},
-	{Key: "traffic", Name: "流量记录", Table: "traffic", TSCol: "ts"},
+	// 流量不是 PG 表：落盘在 data/traffic（index.sqlite + _blobs）。
+	// 2026-12-10 修：以前写 Table:"traffic" 指向一张不存在的表，界面永远 0。
+	{Key: "traffic", Name: "流量记录", Dir: "traffic"},
+}
+
+// dirStats 统计 data/<dir> 的磁盘占用与索引行数。
+// 流量目录结构：index.sqlite（SQLite 索引）+ _blobs（报文分片）+ _ca（证书）。
+func (s *Server) dirStats(dir string) (size, rows int64) {
+	base := filepath.Join(s.m.dir, dir)
+	_ = filepath.Walk(base, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && !info.IsDir() {
+			size += info.Size()
+		}
+		return nil
+	})
+	// 行数从 SQLite 索引里读；失败不影响大小展示。
+	db, err := sql.Open("sqlite", filepath.Join(base, "_index", "index.sqlite")+"?mode=ro")
+	if err != nil {
+		return size, 0
+	}
+	defer db.Close()
+	_ = db.QueryRow(`SELECT COUNT(*) FROM flows`).Scan(&rows)
+	return size, rows
 }
 
 // GET /api/storage/stats
@@ -42,6 +72,17 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 	for _, t := range storageTables {
 		var size int64
 		var rows int64
+		if t.Dir != "" {
+			// 目录型数据集（流量）：大小取目录内文件总和，行数取 SQLite 索引的行数。
+			size, rows = s.dirStats(t.Dir)
+			keep := s.storageKeepDays(t.Key)
+			items = append(items, map[string]any{
+				"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows,
+				"last24h_rows": int64(0), "last24h_bytes": int64(0), "keep_days": keep,
+				"dir": t.Dir,
+			})
+			continue
+		}
 		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
 		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table).Scan(&rows)
 		// 保留天数（settings 里可配，默认 7）
@@ -49,7 +90,9 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 		// 近 24h 增量（2026-12-09 用户要求）：PG 没有「24 小时前的表大小」快照，
 		// 用「24h 新增行数 × 当前平均行字节」估算；行数很少时误差可忽略。
 		var last24Rows int64
-		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table + ` WHERE ` + t.TSCol + ` > now() - interval '24 hours'`).Scan(&last24Rows)
+		if err := s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table + ` WHERE ` + t.TSCol + ` > now() - interval '24 hours'`).Scan(&last24Rows); err != nil {
+			log.Printf("[storage] %s 24h 增量统计失败（表或时间列不存在）: %v", t.Key, err)
+		}
 		var last24Bytes int64
 		if rows > 0 && last24Rows > 0 {
 			last24Bytes = size * last24Rows / rows
