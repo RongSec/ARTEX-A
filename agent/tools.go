@@ -760,10 +760,12 @@ func recentTerminalIntents(store *db.ExplorationStore, limit int) []*db.Node {
 
 // annotateReaderBorrow 给已采纳的参考图算「借没借」的持久状态。
 // 依据是意图 payload 里的 borrow.related_task_id（不是 hint 是否还在）：
-//   pending  已采纳，但没有任何带 borrow 的意图 → 该借未借
-//   queued   有 open 状态的 borrow 意图（还没被 worker 领）
-//   running  有 running 状态的 borrow 意图
-//   done     只有已结束的 borrow 意图
+//
+//	pending  已采纳，但没有任何带 borrow 的意图 → 该借未借
+//	queued   有 open 状态的 borrow 意图（还没被 worker 领）
+//	running  有 running 状态的 borrow 意图
+//	done     只有已结束的 borrow 意图
+//
 // 同一任务有多种状态时取「最活跃」的那个。
 func (t *ToolSet) annotateReaderBorrow(refs []db.ReaderTaskRef) {
 	intents, err := t.ts.ListByKind(db.KindIntent, 500)
