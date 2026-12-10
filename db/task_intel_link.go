@@ -80,9 +80,10 @@ func (d *DB) MatchTaskIntel(ctx context.Context, projectID int64, keys []IntelKe
 	if cross {
 		// 跨项目只看【任务级可视性】（V16-VIS）：项目开关只管「我要不要去读别人」，
 		// 「别人能不能读我」由 reader_visible 单独控制；改项目会级联写任务列。
-		// 这里只连 active 项目，避免读到归档项目。
-		scope = `ti.project_id <> $4 AND t.reader_visible = TRUE AND ti.project_id IN (
-SELECT id FROM projects WHERE status = 'active')`
+		// 2026-12-10 用户口径：数据源应是【所有任务】——进行中、已完成、归档都算，
+		// SQL 比对开销可忽略。所以不再按项目状态过滤（归档项目的情报同样可用），
+		// 只保留 reader_visible 这条「别人能不能读我」的闸。
+		scope = `ti.project_id <> $4 AND t.reader_visible = TRUE`
 	} else {
 		scope = "ti.project_id = $4"
 	}

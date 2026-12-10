@@ -12,8 +12,9 @@ import (
 )
 
 func TestPromptsHaveNoPlatformBrand(t *testing.T) {
-	// 平台名与历史名。上游（Pojun / ARTEX）同样不写进提示词。
-	brands := []string{"ARTEX", "Artex", "artex", "Pojun", "pojun", "破军"}
+	// 只断言本平台自身的标识。上游项目名不属于我们的品牌面，
+	// 而且提示词里引用上游经验是允许的——把它一并断言掉会误伤。
+	brands := []string{"ARTEX", "Artex", "artex"}
 
 	all := BuiltinPromptSeeds()
 	all["worker+runtime"] = workerDefaultTmpl + untrustedInputSpec()
