@@ -15,6 +15,12 @@ skills/*
 !skills/api-recon/
 !skills/playwright-cli/
 !skills/scopesentry/
+# 专项面 skill（2026-12-10）：按资产类型加载，不套 Web 流程
+!skills/miniprogram-audit/
+!skills/apk-audit/
+!skills/source-audit/
+!skills/k8s-cloud-audit/
+!skills/middleware-audit/
 
 # 报告模板样本属于使用数据，不入库（2026-11-26 曾因提交真实模板泄露姓名/手机号）。
 # 本地想跑模板渲染断言，往这个路径放一份自己的模板即可。

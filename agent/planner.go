@@ -363,7 +363,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + plannerLinkGuidance + untrustedInputSpec()
+	return body + artifactSpec(workDir) + plannerLinkGuidance + untrustedInputSpec() + plannerSurfaceRouting()
 }
 
 // plannerLinkGuidance 是 V11-WORKER-READER 的固定指引（代码所有，不可在 prompt 页编辑）：
@@ -518,4 +518,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		})
 	return tsx.GoalMet, tsx.Reason, err
+}
+
+// plannerSurfaceRouting 告诉规划者：非 Web 资产要派「专项意图」，而不是把它当站点。
+//
+// 用户口径：APP / 小程序 / 源码 / 云 / 中间件 这些目标，如果只派「探测这个 URL」，
+// 执行者会无从下手，资产就变成列表里的一行死数据。这里要求规划者在意图 summary
+// 里点名 skill 与材料位置。
+func plannerSurfaceRouting() string {
+	return "\n\n**专项资产的意图怎么写**：\n" +
+		"- 看到 type=app（小程序/移动端）、源码材料、k8s/容器、中间件端口时，**不要**派「对这个 URL 做 Web 扫描」这种意图——它们没有可直接打的根 URL。\n" +
+		"- 正确做法：意图 summary 写成「对 <材料路径/包名> 做专项审计：加载 <skill 名>，提取接口与硬编码后登记资产」，\n" +
+		"  并在 summary 里点明材料在哪（任务目录或资产 id），让执行者第一步就能调 Skill。\n" +
+		"- 若材料缺失（没有 apk/wxapkg/源码），先派一条「补齐材料」类意图（用 record_fact 说明缺什么），不要空转。\n"
 }

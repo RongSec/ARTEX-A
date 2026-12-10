@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [v0.4.6] - 2026-12-10
+
+### 新增
+- **专项面路由（提示词写死，代码固定注入）**：worker 段 [E] 按资产类型强制加载 skill——
+  小程序/`.wxapkg` → `mini-program`；APK/IPA → `apk-reverse`；源码/仓库 → `source-code-hunting`
+  （先用 `repo_map` 测绘）；k8s/容器/云元数据 → `cloud-k8s-hunting`；Redis/MQ/ZK/Nacos/ES/Mongo
+  → `java-middleware-hunting`。**不加载 skill 直接按 Web 流程硬打 = 未完成意图**；
+  材料缺失必须记 fact 说明缺什么，不许静默跳过。
+- **planner 专项意图指引**：看到非 Web 资产要派「对 <材料路径> 做专项审计：加载 <skill>」类意图，
+  不要派「对这个 URL 做 Web 扫描」（这类目标没有可直接打的根 URL）。
+- **`repo_map` 源码测绘脚本**（`skills/source-audit/scripts/repo_map.py`）：目录+入口+危险面索引
+  +依赖清单+关注点命中，`--json` 可结构化输出。补在上游 `source-code-hunting` skill 的
+  `scripts/` 下（上游只有方法论、没有测绘脚本）。
+
+### 说明
+上游 `data/skills` 已经有 39 个专项 skill（`mini-program` / `apk-reverse` / `cloud-k8s-hunting` /
+`java-middleware-hunting` / `source-code-hunting` / `smart-contract-audit` / `wireless-hardware-attack`
+/ `active-directory-attack` / `ai-llm-app-attack` 等），本次**不再重复造**，只补路由与缺失的测绘脚本。
+
+
 ## [v0.4.4] - 2026-12-10
 
 ### 变更
