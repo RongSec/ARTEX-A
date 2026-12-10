@@ -67,9 +67,9 @@ func (s *Server) taskArtifactsCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Kind {
-	case "app", "miniprogram", "source", "other":
+	case "source", "other":
 	default:
-		writeErr(w, 400, "kind 只能是 app / miniprogram / source / other")
+		writeErr(w, 400, "kind 只能是 source / other（第三方资产当前仅支持源码材料）")
 		return
 	}
 	if req.Origin == "" {
@@ -153,11 +153,7 @@ func (s *Server) taskArtifactUpload(w http.ResponseWriter, r *http.Request) {
 
 func inferArtifactKind(name string) string {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".apk", ".xapk", ".aab", ".ipa":
-		return "app"
-	case ".wxapkg":
-		return "miniprogram"
-	case ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar":
+	case ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bundle":
 		return "source"
 	}
 	return "other"

@@ -309,16 +309,14 @@ func untrustedInputSpec() string {
 // 对应 skill。写在这里（代码固定注入）而不是只写进 DB 提示词，是为了让「不加载
 // skill 直接硬扫」在提示层就没有余地——DB 怎么改都丢不掉这段。
 func specialSurfaceSpec() string {
-	return "\n\n**专项面路由（代码固定注入；按资产类型强制加载 skill）**：\n" +
-		"下表命中任何一行，**第一步必须先调 Skill 加载对应 skill**，再动手：\n" +
-		"- 资产 type=app 且 category 含「小程序/miniprogram」，或任务目录里有 .wxapkg → `mini-program`\n" +
-		"- 资产 type=app 且 category 含 Android/iOS/应用商店，或任务目录里有 .apk/.xapk/.aab/.ipa → `apk-reverse`\n" +
-		"- 任务目录里有源码树 / .zip 源码包 / git 仓库地址 → `source-code-hunting`（先 source-audit 的 repo_map 测绘，再按它审计）\n" +
-		"- 资产含 k8s API/kubelet/etcd/Docker API/容器/云元数据地址 → `cloud-k8s-hunting`\n" +
-		"- 资产含 Redis/RabbitMQ/Kafka/ZooKeeper/Nacos/Elasticsearch/MongoDB/Memcached/MinIO/Consul 端口 → `java-middleware-hunting`\n" +
-		"**不加载 skill 就直接按 Web 流程打上述目标 = 未完成本意图**（会漏掉这类目标真正的攻击面）。\n" +
-		"若上述目标无法展开（例如 app 包缺失、源码拿不到），不要静默跳过：用 record_fact 记一条\n" +
-		"说明「缺什么材料、为什么没法展开、需要什么」，交规划者决定是否补材料。\n"
+	return "\n\n**源码类目标的路由（代码固定注入）**：\n" +
+		"- 任务目录里有源码树 / .zip 源码包 / git 仓库地址（或发现源码泄露）→ **先调 Skill 加载 `source-code-hunting`**，\n" +
+		"  再用 `repo_map` 测绘建图（目录 + 入口 + 危险面索引），最后按它做定向审计。\n" +
+		"- **不加载 skill 直接对源码做 Web 式扫描 = 未完成本意图**。\n" +
+		"- 源码拿不到或只有线索（如只看到一个 .git 目录名）时，不要静默跳过：用 record_fact 说明缺什么、需要什么材料。\n" +
+		"- 仓库检出前必须消毒（目标侧可在 .git/config 里执行命令）：\n" +
+		"  `GIT_CONFIG_NOSYSTEM=1 git -c protocol.ext.allow=never -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --no-checkout <repo> code`\n" +
+		"  再 `git -C code archive HEAD | tar -x -C code`。\n"
 }
 
 // artifactDiscoverySpec is 段 [F]: 材料发现与登记。
@@ -327,19 +325,15 @@ func specialSurfaceSpec() string {
 // 「页面上 app 的下载跳转链接」；主动提供是人工上传包。无论哪种，都必须落成一条
 // 第三方资产记录，否则解包完就丢了——人工看不到落盘位置，也看不到提取了什么。
 func artifactDiscoverySpec() string {
-	return "\n\n**材料发现与登记（APP / 小程序 / 源码）**：\n" +
-		"命中下列任一情形，**先落盘、再 register_artifact 登记**，然后才谈测试：\n" +
-		"- 页面里有 **app 下载跳转链接**（.apk/.ipa 直链或应用商店跳转）→ 下载到任务 artifacts 目录，\n" +
-		"  登记 kind=app、meta.completeness=full；只有跳转（拿不到包）则 completeness=partial + download_url。\n" +
-		"- 页面里有 **小程序二维码 / 小程序码图片** → 保存图片并登记 kind=miniprogram，\n" +
-		"  meta 写 qr_path + 解码出的 appid 与页面路径；**二维码本身不含包**，\n" +
-		"  所以 completeness=partial，并说明「需人工提供 wxapkg 或走抓包路线」。\n" +
-		"- 目录里/响应里出现 **.wxapkg** → 解包后登记 kind=miniprogram、completeness=full，\n" +
-		"  meta.hosts / meta.paths 写提取到的域名与接口路径。\n" +
-		"- 发现 **泄露源码**（源码泄露目录、.git、备份包）→ 落盘后登记 kind=source、completeness=full，\n" +
-		"  meta.note 写来源（如 /.git/config 可读、/backup.zip）。\n" +
-		"- 只有名字或一个 AppID/包名 → 也要登记，completeness=pointer，别只写在 fact 里。\n" +
-		"**判断标准**：这条记录要能让另一个人按 path 找到东西、按 meta 知道从里面提取了什么。\n"
+	return "\n\n**代码材料的发现与登记**：\n" +
+		"命中下列任一情形，**先落盘、再用 register_artifact 登记（kind=source）**，然后才谈审计：\n" +
+		"- 发现**源码泄露**：`.git/` 可列目录、`.svn/`、`/backup.zip`、`www.zip`、`.zip` 备份、\n" +
+		"  编辑器临时文件泄露的源码、Swagger/接口文档里的源码片段 → 下载到任务目录后登记，\n" +
+		"  `meta.completeness=full`，`meta.note` 写来源路径（如 `/.git/config 可读`）。\n" +
+		"- 人工**上传**源码包 / 给 git 仓库地址 → 同样登记 `kind=source`、`origin=uploaded`。\n" +
+		"- 只有线索（看到目录名、报错栈里出现路径）而拿不到内容 → 也要登记，\n" +
+		"  `meta.completeness=pointer`，说明「推测有源码，如何获取」。\n" +
+		"**判断标准**：这条记录要能让另一个人按 path 找到代码、按 meta 知道测绘出什么。\n"
 }
 
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every

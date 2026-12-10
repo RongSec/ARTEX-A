@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [v0.4.9] - 2026-12-10
+
+### 变更（按用户口径收回范围）
+- **第三方资产只支持源码**：APP / 小程序相关入口全部撤回——`register_artifact` 只放行
+  `source`/`other`，上传只按源码包类型推断，前端只保留「源码/其他」两类，
+  worker 的专项面路由只留源码一条（`source-code-hunting` + `repo_map`），
+  材料发现段改成只讲"源码泄露/上传源码/只有线索"三种情形。
+  表里的 `app`/`miniprogram` 枚举保留（已存在的行不删）。
+
+### 新增（隔离测试机实测通过）
+- **`cmd/artex-c2`：最小 HTTP Beacon C2**（单二进制双模式）。
+  - `-mode server`：`/api/beacon`（加密信标）、`/api/result`（结果回传）、
+    `/api/sessions|exec|queue`（运维，Bearer 保护）、状态落盘 `c2-state.json`
+  - `-mode agent`：定时信标、拉任务、执行、回传
+  - 消息层 AES-256-GCM + HKDF(sha256, token) 派生密钥，每条消息独立 nonce；
+    只为防止 token 与命令在日志/代理里明文留存，不做流量伪装
+  - 服务端**不执行任何来自 agent 的内容**（只存输出文本），避免 C2 反被打成入口
+  - 实测：agent 注册 → 下发 `id;hostname;uname -s` → 结果回传，`exit=0`，PASS
+- **`cmd/payloadgen`：载荷生成器**（模板渲染 + 编码 + 语法自检）。
+  - 模板：linux 的 bash/bash-196/sh/nc/ncat/socat/py3/mkfifo，windows 的 ps1/nc/certutil，
+    通用 download
+  - 编码：none / base64 / b64-bash / b64-ps（仅传输编码，不做免杀）
+  - 自检：shell 类跑 `bash -n`，python 跑 `compile()`；不通过就报错退出
+  - 实测（隔离机自连自）：fd 重定向模板回连成功，回显 `uid=0(root)...`，PASS
+
+
 ## [v0.4.8] - 2026-12-10
 
 ### 新增

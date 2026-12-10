@@ -23,12 +23,12 @@ import (
 
 func (t *ToolSet) registerArtifact() actool.CoreTool {
 	return t.writeExpTool("register_artifact",
-		"把测试中发现的【材料】登记到任务的第三方资产：APP 包（.apk/.ipa）、小程序包（.wxapkg）、"+
-			"源码包（.zip/仓库）、或只是一个线索（下载链接 / 小程序二维码 / AppID）。\n"+
+		"把测试中发现的【代码材料】登记到任务的第三方资产：源码包（.zip/仓库）、泄露源码目录、"+
+			"或只是一个线索（推测有源码但还没拿到）。\n"+
 			"**什么时候必须调**：① 从页面里发现了 app 下载链接或小程序二维码；② 解包/克隆完成、拿到了落盘路径；"+
 			"③ 提取出接口或密钥之后（把 hosts/paths 写进 meta，人工在第三方资产页能看到）。\n"+
 			"材料不是被测目标——被测目标用 insert_assets 登记；这里登记的是「从哪拿到的料」。\n"+
-			"meta.completeness：full(有包可静态审计) / partial(只有 AppID 或下载链接) / pointer(只有名字)。",
+			"meta.completeness：full（有代码可审计）/ pointer（只有线索）。",
 		obj(map[string]any{
 			"kind":       str("类型：app / miniprogram / source / other"),
 			"name":       str("名称：文件名或应用名（同任务同 kind 同名会更新而不是重复插入）"),
@@ -38,7 +38,7 @@ func (t *ToolSet) registerArtifact() actool.CoreTool {
 			"sha256":     str("文件 SHA-256（可省略）"),
 			"meta": map[string]any{
 				"type":        "object",
-				"description": "提取物与线索。常用字段：completeness(full|partial|pointer)、appid、download_url、qr_path、package、hosts(数组)、paths(数组)、note、tool(用了什么解包工具)",
+				"description": "提取物与线索。常用字段：completeness(full|pointer)、note(来源)、langs(语言分布)、entries(入口数)、dangerous(危险面数)、repo_map_file(测绘结果落盘路径)",
 			},
 		}, "kind", "name"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -55,10 +55,12 @@ func (t *ToolSet) registerArtifact() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("参数不是合法 JSON：%v", err)), nil
 			}
 			a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+			// 2026-12-10 用户口径：第三方资产**只支持源码**，APP/小程序相关入口全部撤回。
+			// 表里的枚举仍保留 app/miniprogram（已存在的行不删），但工具层只放行 source/other。
 			switch a.Kind {
-			case "app", "miniprogram", "source", "other":
+			case "source", "other":
 			default:
-				return actool.Errorf("kind 只能是 app / miniprogram / source / other"), nil
+				return actool.Errorf("kind 只能是 source / other（本版本第三方资产仅支持源码材料）"), nil
 			}
 			if strings.TrimSpace(a.Name) == "" {
 				return actool.Errorf("name 不能为空"), nil

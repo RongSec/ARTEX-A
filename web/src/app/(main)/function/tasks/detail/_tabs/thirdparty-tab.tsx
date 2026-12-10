@@ -11,8 +11,6 @@ import * as React from "react";
 import {
   ArchiveIcon,
   FileCode2Icon,
-  PackageIcon,
-  SmartphoneIcon,
   Trash2Icon,
   UploadIcon,
 } from "lucide-react";
@@ -43,9 +41,8 @@ type Artifact = {
   created_at: string;
 };
 
+// 2026-12-10 用户口径：第三方资产当前只支持源码材料，APP/小程序入口撤回。
 const KIND_META: Record<string, { label: string; icon: React.ElementType }> = {
-  app: { label: "APP", icon: SmartphoneIcon },
-  miniprogram: { label: "小程序", icon: PackageIcon },
   source: { label: "源码", icon: FileCode2Icon },
   other: { label: "其他", icon: ArchiveIcon },
 };
@@ -123,7 +120,7 @@ export function ThirdPartyTab({ taskId }: { taskId: string }) {
         <CardContent className="flex flex-wrap items-center gap-2 py-3">
           <div className="text-sm font-medium">第三方资产</div>
           <span className="text-xs text-muted-foreground">
-            APP / 小程序 / 源码包等测试材料。测试中发现的会自动出现在这里；也可以手动上传，落盘在任务空间。
+            源码包等代码材料。测试中发现（源码泄露）的会自动出现在这里；也可以手动上传，落盘在任务空间。
           </span>
           <div className="ml-auto flex items-center gap-2">
             {Object.entries(counts).map(([k, n]) => (
@@ -151,7 +148,7 @@ export function ThirdPartyTab({ taskId }: { taskId: string }) {
 
       {items.length === 0 ? (
         <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-          {loading ? "加载中…" : "还没有材料。上传 APK / wxapkg / 源码包，或在任务里让 agent 发现后登记。"}
+          {loading ? "加载中…" : "还没有代码材料。上传源码包，或在任务里让 agent 发现源码泄露后自动登记。"}
         </div>
       ) : (
         <div className="overflow-hidden rounded-md border">
