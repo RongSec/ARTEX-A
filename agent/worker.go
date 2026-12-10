@@ -321,6 +321,27 @@ func specialSurfaceSpec() string {
 		"说明「缺什么材料、为什么没法展开、需要什么」，交规划者决定是否补材料。\n"
 }
 
+// artifactDiscoverySpec is 段 [F]: 材料发现与登记。
+//
+// 用户口径（2026-12-10）：被动发现的两个典型入口是「页面上的小程序二维码」和
+// 「页面上 app 的下载跳转链接」；主动提供是人工上传包。无论哪种，都必须落成一条
+// 第三方资产记录，否则解包完就丢了——人工看不到落盘位置，也看不到提取了什么。
+func artifactDiscoverySpec() string {
+	return "\n\n**材料发现与登记（APP / 小程序 / 源码）**：\n" +
+		"命中下列任一情形，**先落盘、再 register_artifact 登记**，然后才谈测试：\n" +
+		"- 页面里有 **app 下载跳转链接**（.apk/.ipa 直链或应用商店跳转）→ 下载到任务 artifacts 目录，\n" +
+		"  登记 kind=app、meta.completeness=full；只有跳转（拿不到包）则 completeness=partial + download_url。\n" +
+		"- 页面里有 **小程序二维码 / 小程序码图片** → 保存图片并登记 kind=miniprogram，\n" +
+		"  meta 写 qr_path + 解码出的 appid 与页面路径；**二维码本身不含包**，\n" +
+		"  所以 completeness=partial，并说明「需人工提供 wxapkg 或走抓包路线」。\n" +
+		"- 目录里/响应里出现 **.wxapkg** → 解包后登记 kind=miniprogram、completeness=full，\n" +
+		"  meta.hosts / meta.paths 写提取到的域名与接口路径。\n" +
+		"- 发现 **泄露源码**（源码泄露目录、.git、备份包）→ 落盘后登记 kind=source、completeness=full，\n" +
+		"  meta.note 写来源（如 /.git/config 可读、/backup.zip）。\n" +
+		"- 只有名字或一个 AppID/包名 → 也要登记，completeness=pointer，别只写在 fact 里。\n" +
+		"**判断标准**：这条记录要能让另一个人按 path 找到东西、按 meta 知道从里面提取了什么。\n"
+}
+
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every
 // pentest agent's prompt — intermediate artifacts must land in the shared work
 // dir, never /tmp. Guaranteed present regardless of how the DB body is edited.
@@ -357,7 +378,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + untrustedInputSpec() + specialSurfaceSpec()
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + untrustedInputSpec() + specialSurfaceSpec() + artifactDiscoverySpec()
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:

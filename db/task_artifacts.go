@@ -91,3 +91,14 @@ func (d *DB) DeleteTaskArtifact(ctx context.Context, taskID, id int64) error {
 	_, err := d.ExecContext(ctx, `DELETE FROM task_artifacts WHERE id=$1 AND task_id=$2`, id, taskID)
 	return err
 }
+
+// SaveArtifact 供探索 store 侧调用（agent 工具通过它登记材料）。
+func (s *ExplorationStore) SaveArtifact(ctx context.Context, r SaveTaskArtifactReq) (int64, error) {
+	return s.db.SaveTaskArtifact(ctx, r)
+}
+
+// TaskIDOf 暴露 store 的 taskID 给工具层（工具需要它填 task_artifacts.task_id）。
+func (s *ExplorationStore) TaskIDOf() int64 {
+	tid, _ := s.TaskID()
+	return tid
+}
