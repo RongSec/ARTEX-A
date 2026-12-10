@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [v0.4.12] - 2026-12-10
+
+### 修复
+- **planner 会自己读源码、绕过专项 skill**：实测任务里 planner 直接
+  `Bash sed -n 300,370p db/asset_dsl.go` 逐文件读代码，既没派意图给 worker，
+  也没加载 `source-code-hunting`、没用 `repo_map.py`——只读了几个文件就下判断。
+  `plannerSurfaceRouting` 重写为：明确禁止自己 sed/grep 逐文件读，规定意图 summary
+  必须点名「加载 source-code-hunting + 用 repo_map.py 建图 + 记一条 fact」。
+- `plannerSurfaceRouting` 文案还停在撤回前（仍提 app/小程序/k8s/中间件），一并改掉。
+
+### 验证
+- 修复后完成端到端实证（任务 1042）：planner 派意图 → worker `Skill(source-code-hunting)`
+  → 自己 `find` 到 repo_map.py → 跑两次测绘 → 按测绘结果逐类 grep + 读文件核实。
+
+
 ## [v0.4.10] - 2026-12-10
 
 ### 撤销

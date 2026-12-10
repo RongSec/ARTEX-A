@@ -526,9 +526,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 // 执行者会无从下手，资产就变成列表里的一行死数据。这里要求规划者在意图 summary
 // 里点名 skill 与材料位置。
 func plannerSurfaceRouting() string {
-	return "\n\n**专项资产的意图怎么写**：\n" +
-		"- 看到 type=app（小程序/移动端）、源码材料、k8s/容器、中间件端口时，**不要**派「对这个 URL 做 Web 扫描」这种意图——它们没有可直接打的根 URL。\n" +
-		"- 正确做法：意图 summary 写成「对 <材料路径/包名> 做专项审计：加载 <skill 名>，提取接口与硬编码后登记资产」，\n" +
-		"  并在 summary 里点明材料在哪（任务目录或资产 id），让执行者第一步就能调 Skill。\n" +
-		"- 若材料缺失（没有 apk/wxapkg/源码），先派一条「补齐材料」类意图（用 record_fact 说明缺什么），不要空转。\n"
+	return "\n\n**源码类材料的意图怎么写（代码固定注入）**：\n" +
+		"- 任务目录里有源码（`code/`、源码包、git 仓库）或发现源码泄露时，**不要自己用 Bash sed/grep 逐文件读**——\n" +
+		"  那是执行者的活，而且只读几个文件会漏掉全局危险面。**必须派一条意图**，summary 按这个格式写：\n" +
+		"  「对 <材料路径> 做源码测绘：先加载 source-code-hunting skill，用 repo_map.py 建图（语言/目录/入口/危险面索引），\n" +
+		"   把测绘结果记成一条 fact，再按危险面派后续意图」。\n" +
+		"- 后续按测绘结果逐条派「定向核实」意图，每条只管一个危险面（file:line + 要判断什么）。\n" +
+		"- 材料缺失（只看到目录名、拿不到内容）时，派一条「补齐材料」意图，用 record_fact 说明缺什么，不要空转。\n"
 }
