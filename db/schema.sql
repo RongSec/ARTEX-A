@@ -2052,3 +2052,20 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
   CONSTRAINT task_artifacts_task_kind_name_uniq UNIQUE (task_id, kind, name)
 );
 CREATE INDEX IF NOT EXISTS idx_task_artifacts_task ON task_artifacts(task_id, created_at DESC);
+
+-- 2026-12-10：agent_triggers 缺唯一约束。
+-- 后果：任何「DELETE + INSERT 重建」的迁移都会静默丢掉用户配置（reader 的
+-- on_project_graph 就这样丢过一次，阅读者整体停摆）。加约束后重建必须
+-- ON CONFLICT，不会再无声清空。
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'agent_triggers'::regclass AND contype = 'u'
+      AND pg_get_constraintdef(oid) LIKE '%(agent_key)%'
+  ) THEN
+    ALTER TABLE agent_triggers ADD CONSTRAINT agent_triggers_agent_key_key UNIQUE (agent_key);
+  END IF;
+EXCEPTION WHEN unique_violation THEN
+  RAISE NOTICE 'agent_triggers 存在重复 agent_key，跳过唯一约束（需先清理重复行）';
+END $$;

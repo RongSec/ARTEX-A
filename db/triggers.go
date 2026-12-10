@@ -70,7 +70,19 @@ func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
 func (d *DB) CreateTrigger(t *AgentTrigger) (*AgentTrigger, error) {
 	row := d.QueryRow(`
 INSERT INTO agent_triggers(agent_key, enabled, interval_sec, on_finding, on_goal_met, on_task_timeout, on_tool_call, on_task_create, on_project_graph, interval_message, finding_message, goal_message, task_timeout_message, tool_call_message, task_create_message, project_graph_message, tool_names)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING `+triggerCols,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+-- agent_key 有唯一约束（2026-12-10）：重复创建按更新处理，不再依赖「先 DELETE 再 INSERT」
+-- 那种做法会在迁移时把用户配置清空。
+ON CONFLICT (agent_key) DO UPDATE SET
+  enabled=EXCLUDED.enabled, interval_sec=EXCLUDED.interval_sec,
+  on_finding=EXCLUDED.on_finding, on_goal_met=EXCLUDED.on_goal_met,
+  on_task_timeout=EXCLUDED.on_task_timeout, on_tool_call=EXCLUDED.on_tool_call,
+  on_task_create=EXCLUDED.on_task_create, on_project_graph=EXCLUDED.on_project_graph,
+  interval_message=EXCLUDED.interval_message, finding_message=EXCLUDED.finding_message,
+  goal_message=EXCLUDED.goal_message, task_timeout_message=EXCLUDED.task_timeout_message,
+  tool_call_message=EXCLUDED.tool_call_message, task_create_message=EXCLUDED.task_create_message,
+  project_graph_message=EXCLUDED.project_graph_message, tool_names=EXCLUDED.tool_names
+RETURNING `+triggerCols,
 		t.AgentKey, t.Enabled, t.IntervalSec, t.OnFinding, t.OnGoalMet, t.OnTaskTimeout, t.OnToolCall, t.OnTaskCreate, t.OnProjectGraph,
 		t.IntervalMessage, t.FindingMessage, t.GoalMessage, t.TaskTimeoutMessage, t.ToolCallMessage, t.TaskCreateMessage, t.ProjectGraphMessage, marshalToolNames(t.ToolNames))
 	return scanTrigger(row)
