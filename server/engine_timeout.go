@@ -91,12 +91,17 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.coordStarted.Delete(taskID)
 }
 
-// stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
-// of a timeout task, once per process. No-op when the task has no timeout.
+// stampFirstRun records first_run_at on the FIRST real run (LLM ready) of any task,
+// once per process. deadline_at is derived only for tasks that carry a timeout
+// (timeoutSeconds<=0 leaves it NULL). first_run_at is stamped unconditionally since
+// 2026-12-10: the UI distinguishes「待发车」from「跑过又被暂停」by it.
 func (e *Engine) stampFirstRun(t *Task) {
-	if t.TimeoutSeconds <= 0 {
-		return
-	}
+	// 2026-12-10 修：以前这里对「没设超时」的任务直接 return，导致 first_run_at
+	// 永远是 NULL。后果不只是 deadline 不生效——`resolvedTaskStatus` 用
+	// 「paused && FirstRunAt==0」判定「待发车」，于是任何跑过又被置停的任务都会
+	// 显示成「待发车」，看起来像没跑过，自动报告的终态流程也走不到。
+	// 现在无条件盖 first_run_at；deadline_at 仍由 StampFirstRun 的 SQL 决定
+	// （timeoutSeconds<=0 时留 NULL，不限时）。
 	if _, loaded := e.stamped.LoadOrStore(t.ID, true); loaded {
 		return
 	}
