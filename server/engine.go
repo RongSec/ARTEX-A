@@ -166,6 +166,10 @@ type workExecution struct {
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
+//
+// 仅用于 transcript 的轮次分隔。**进程重启后从 1 重新编号**——这只是显示口径，
+// 图与上下文都是续的（fact/intent/digest 都在），不影响断点续跑。
+// 2026-12-11 用户确认：不做持久化续号。
 func (e *Engine) nextPlannerRound(taskID string) int {
 	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
 	n := v.(int) + 1

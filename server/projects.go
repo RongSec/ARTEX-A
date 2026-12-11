@@ -293,11 +293,10 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// 额度 = 项目并发 − 当前已占槽（与 dispatcher 同口径：内存 handle + engine 实况）。
-	budget := p.Concurrency - s.projectOccupiedSlots(pid)
-	if budget < 0 {
-		budget = 0
-	}
+	// 2026-12-10 用户口径：项目恢复必须**先把因项目暂停而暂停的任务全部拉起来**，
+	// 恢复完才允许新任务进场。所以这里不再按项目和并发额度截断——额度内的直接开跑，
+	// 超额的由 admitTaskWhen 转 queued 排队（该进行进行、该排队排队），
+	// 而不是留在 paused 等一个「下次」。
 	resumed, kept := 0, 0
 	for _, id := range ids {
 		t, ok := s.m.Task(strconv.FormatInt(id, 10))
@@ -305,20 +304,15 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 			_ = s.m.PG().ClearTaskPausedByProject(id)
 			continue
 		}
-		if budget <= 0 {
-			// 额度用完：保持暂停，且**保留** paused_by=project 标记——下次点
-			// 「继续项目」还能把这批捡起来（清标记等于把它降级成手动暂停）。
-			kept++
-			continue
-		}
 		if _, err := s.applyTaskControl(t, "resume"); err != nil {
 			log.Printf("[project-resume] task %d 恢复失败: %v", id, err)
+			kept++
 			continue
 		}
 		_ = s.m.PG().ClearTaskPausedByProject(id)
 		resumed++
 	}
-	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个按全局并发排队",
+	log.Printf("[project-resume] project %d 已继续：恢复 %d 个任务，%d 个仍暂停（项目并发 %d）",
 		pid, resumed, kept, p.Concurrency)
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "status": "active", "resumed": resumed, "still_paused": kept,

@@ -219,6 +219,7 @@ export default function FindingsPage() {
           vulnclass?: unknown;
           task?: unknown;
           sort?: unknown;
+          search?: unknown;
         };
         if (FINDING_VIEWS.includes(parsed.view as FindingView)) setView(parsed.view as FindingView);
         if (parsed.severity === "all" || SEVERITIES.includes(parsed.severity as Severity)) {
@@ -230,6 +231,11 @@ export default function FindingsPage() {
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
         if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
+        // 搜索词也恢复：切页/刷新回来最痛的是「又得重敲一遍关键词」。
+        if (typeof parsed.search === "string") {
+          setSearch(parsed.search);
+          setQuery(parsed.search.trim());
+        }
       } catch {
         // Ignore malformed or legacy preferences and retain the defaults.
       }
@@ -241,9 +247,9 @@ export default function FindingsPage() {
     if (!preferencesHydrated) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
-      JSON.stringify({ view, severity, status, vulnclass, task, sort }),
+      JSON.stringify({ view, severity, status, vulnclass, task, sort, search }),
     );
-  }, [preferencesHydrated, severity, sort, status, task, view, vulnclass]);
+  }, [preferencesHydrated, severity, sort, search, status, task, view, vulnclass]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);

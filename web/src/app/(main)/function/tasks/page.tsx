@@ -369,7 +369,7 @@ export default function TasksPage() {
     const raw = getLocalStorageValue(TASK_FILTER_PREFERENCE_KEY);
     if (raw) {
       try {
-        const parsed = JSON.parse(raw) as { status?: unknown; category?: unknown };
+        const parsed = JSON.parse(raw) as { status?: unknown; category?: unknown; query?: unknown; page?: unknown };
         if (parsed.status === "all" || STATUS_OPTIONS.some((option) => option.value === parsed.status)) {
           setStatusFilter(parsed.status as TaskStatus | "all");
         }
@@ -379,6 +379,9 @@ export default function TasksPage() {
         ) {
           setCategoryFilter(parsed.category);
         }
+        // 搜索词与页码一起恢复：切页/刷新回来最痛的是「又得重敲关键词、又翻回第 N 页」。
+        if (typeof parsed.query === "string") setQuery(parsed.query);
+        if (typeof parsed.page === "number" && parsed.page >= 1) setPage(parsed.page);
       } catch {
         // Ignore malformed or legacy preferences and retain the defaults.
       }
@@ -390,9 +393,9 @@ export default function TasksPage() {
     if (!filtersHydrated) return;
     setLocalStorageValue(
       TASK_FILTER_PREFERENCE_KEY,
-      JSON.stringify({ status: statusFilter, category: categoryFilter }),
+      JSON.stringify({ status: statusFilter, category: categoryFilter, query, page }),
     );
-  }, [categoryFilter, filtersHydrated, statusFilter]);
+  }, [categoryFilter, filtersHydrated, page, query, statusFilter]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
