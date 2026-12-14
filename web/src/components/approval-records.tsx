@@ -68,8 +68,9 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
     query.set("c", String(row.conversation_id));
     href = `/chat?${query}`;
   } else if (row.task_id) {
-    query.set("id", row.task_id);
-    href = `/function/tasks/detail?${query}`;
+    // 2026-12-14 P5：任务详情已废弃，改到「项目与任务」页按 task 参数定位。
+    query.set("task", row.task_id);
+    href = `/function/projects?${query}`;
   }
   return href ? (
     <a

@@ -201,6 +201,10 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 
+	// 2026-12-14 P8：把 mitmproxy 的「目标侧正常断连」错误从 ERROR 降噪，
+	// 否则 EOF / context canceled 每条都带完整 goroutine stack，淹没真实报错。
+	installMitmLogFilter()
+
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,

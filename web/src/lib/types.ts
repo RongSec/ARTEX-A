@@ -1042,6 +1042,9 @@ export interface TrafficHost {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  /** 2026-12-14 P10：流量保留天数（0=不清理，默认 30）；白名单 host 逗号分隔。 */
+  traffic_retention_days?: number;
+  traffic_keep_hosts?: string;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   packet_shot_enabled?: boolean; // T22 漏洞报文自动截图，V9-SHOT 起默认开启；关闭后报告不带截图（手动生成不受此闸约束）
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
@@ -1081,6 +1084,11 @@ export interface Settings {
   // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
   // 之后启动的 run 生效。
   noa_compaction?: boolean;
+  /** noa 可调参数（2026-12-14 P7）；0/缺省 = 用 norma 默认。 */
+  noa_context_limit?: number;
+  noa_nudge_max_pct?: number;
+  noa_preserve_recent_tokens?: number;
+  noa_min_compress_range?: number;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

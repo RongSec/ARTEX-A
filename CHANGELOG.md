@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [v0.4.15] - 2026-12-14
+
+### 性能
+- **`/api/tasks` 真分页**：`limit`/`offset`/`project_id`/`status` 生效，先过滤再构 DTO，
+  响应带 `total`。此前 `limit` 被完全忽略，每次返回全部任务（419 个 / 400KB）。
+- **`/api/projects` 去重**：`CreateTaskSheet` 改为抽屉打开时才拉 profiles/companies/projects；
+  `interceptPending` 加 3s 单飞缓存，避免侧栏与仪表盘同一帧重复请求。
+- **token 用量接口**：`days=365` 按天聚合 200k 行耗时 0.53s；加 60s 缓存 + `idx_llm_usage_ts` 索引。
+
+### 修复
+- **旧任务页链接收敛**：全站 21 处 `/function/tasks/detail?id=` 改为 `/function/projects?task=`；
+  项目任务树支持 `?task=` 自动展开/翻页/高亮定位。修复"点阅读者关联任务跳废弃页"。
+- **删除项目级并发废弃逻辑**：`projectOccupiedSlots`、`resumeProjectBacklog` 的 budget 分支移除；
+  任务恢复统一走全量 + 全局 FIFO 排队。DB 的 `projects.concurrency` 列保留不删。
+- **MITM 日志降噪**：`EOF`/`context canceled` 等目标侧正常断连从 ERROR 降为静默，
+  此前占 53% 日志且带完整 goroutine stack。
+
+### 新增配置
+- **系统配置 → 实验功能**：noa 压缩新增 4 个可调参数（上下文窗口、催压阈值、
+  尾部保留 token、最小压缩区间），留空用 norma 默认；启动时注入 resolver，每 run 读。
+- **系统配置 → 流量捕获**：新增流量保留天数（默认 30，0=不清理）与永久保留 host 白名单；
+  启动时按 `exchanges.ts` 清理过期记录，复用既有级联删除与 blob 引用保护。
+
+### 数据
+- 删除外网项目 567 个冗余任务（260 个同 host 同服务 + 307 个无服务），任务数 978 → 411。
+
 ## [v0.4.14] - 2026-12-11
 
 ### 修复

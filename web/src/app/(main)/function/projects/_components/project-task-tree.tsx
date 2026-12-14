@@ -176,6 +176,8 @@ interface Props {
   onCreateTask: () => void;
   onRefresh: () => void;
   onDeleteProject: (p: ProjectWithStats) => void;
+  /** 2026-12-14 P5：从其它页面 ?task=<id> 跳来时，自动展开/翻页/高亮该任务。 */
+  focusTaskId?: string;
 }
 
 export function ProjectTaskTree({
@@ -186,6 +188,7 @@ export function ProjectTaskTree({
   onCreateTask,
   onRefresh,
   onDeleteProject,
+  focusTaskId,
 }: Props) {
   const [query, setQuery] = React.useState("");
   // 折叠集合按「行 key」记：项目用 `p<id>`，未分组用 `orphans`。
@@ -274,8 +277,19 @@ export function ProjectTaskTree({
   React.useEffect(() => {
     if (collapsedInit.current || rows.length === 0) return;
     collapsedInit.current = true;
-    setCollapsed(new Set(rows.map((r) => r.key)));
-  }, [rows]);
+    const all = rows.map((r) => r.key);
+    if (focusTaskId) {
+      // 目标任务所在分组展开，其余保持收起；没有匹配就全收起（维持原行为）。
+      const hit = rows.find((r) => r.tasks.some((t) => t.id === focusTaskId));
+      if (hit) {
+        setCollapsed(new Set(all.filter((k) => k !== hit.key)));
+        const idx = hit.tasks.findIndex((t) => t.id === focusTaskId);
+        if (idx >= 0) setPages({ [hit.key]: Math.floor(idx / pageSize) + 1 });
+        return;
+      }
+    }
+    setCollapsed(new Set(all));
+  }, [rows, focusTaskId, pageSize]);
 
   const allCollapsed = rows.length > 0 && rows.every((r) => collapsed.has(r.key));
 
@@ -655,13 +669,17 @@ export function ProjectTaskTree({
                   </TableRow>
                   {!isCollapsed &&
                     pagedTasks(list, pageOf(key), pageSize).map((t) => (
-                      <TableRow key={`t${t.id}`} className="hover:bg-muted/20">
+                      <TableRow
+                        key={`t${t.id}`}
+                        ref={focusTaskId === t.id ? (el) => { if (el) setTimeout(() => el.scrollIntoView({ block: "center", behavior: "smooth" }), 120); } : undefined}
+                        className={`hover:bg-muted/20${focusTaskId === t.id ? " bg-primary/10 ring-1 ring-primary/40" : ""}`}
+                      >
                         <TableCell />
                         <TableCell>
                           <div className="flex min-w-0 items-center gap-2 pl-5">
                             <span className="bg-border h-4 w-px shrink-0" />
                             <Link
-                              href={`/function/tasks/detail?id=${t.id}`}
+                              href={`/function/projects?task=${t.id}`}
                               className="min-w-0 truncate hover:underline"
                               title={t.description}
                             >
@@ -693,7 +711,7 @@ export function ProjectTaskTree({
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1">
                             <Button size="icon" variant="ghost" aria-label="打开任务" asChild>
-                              <Link href={`/function/tasks/detail?id=${t.id}`}>
+                              <Link href={`/function/projects?task=${t.id}`}>
                                 <ExternalLinkIcon className="size-4" />
                               </Link>
                             </Button>

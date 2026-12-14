@@ -328,6 +328,19 @@ export function sseUrl(path: string): string {
 }
 
 const get = <T>(p: string) => http<T>(p);
+
+// interceptPending 的 3s 单飞缓存（见 api.interceptPending 注释）。
+let pendingCache: { at: number; p: Promise<InterceptPending[]> } | null = null;
+function interceptPendingCached(): Promise<InterceptPending[]> {
+  const now = Date.now();
+  if (pendingCache && now - pendingCache.at < 3000) return pendingCache.p;
+  const p = get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending));
+  pendingCache = { at: now, p };
+  p.catch(() => {
+    pendingCache = null;
+  });
+  return p;
+}
 const post = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
 const put = <T>(p: string, body?: unknown) =>
@@ -1440,7 +1453,13 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
 
   // ---- intercept pending (ask) ----
-  interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  // 2026-12-14 P2：侧边栏（nav-main）与仪表盘会同时请求同一接口，
+  // 造成首屏重复一次。这里做 3s 单飞缓存——3s 足够合并同帧内的并发调用，
+  // 又不会让「刚审批完」的界面等太久；审批动作后调 invalidateInterceptPending 立即失效。
+  interceptPending: () => interceptPendingCached(),
+  invalidateInterceptPending: () => {
+    pendingCache = null;
+  },
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),

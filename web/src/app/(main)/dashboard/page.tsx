@@ -1109,7 +1109,7 @@ export default function DashboardPage() {
                 return a.task_id ? (
                   <Link
                     key={a.seq}
-                    href={`/function/tasks/detail?id=${a.task_id}`}
+                    href={`/function/projects?task=${a.task_id}`}
                     prefetch={false}
                     className="block rounded transition-colors hover:bg-muted/30"
                     title={a.task_name ? `打开任务 #${a.task_id} ${a.task_name}` : `打开任务 #${a.task_id}`}
@@ -1212,7 +1212,7 @@ export default function DashboardPage() {
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
-                      <Link href={`/function/tasks/detail?id=${t.id}`} className="group flex flex-col">
+                      <Link href={`/function/projects?task=${t.id}`} className="group flex flex-col">
                         <span className="truncate font-medium group-hover:underline">{t.description}</span>
                         <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{t.id}</span>
                       </Link>

@@ -246,15 +246,12 @@ func (s *Server) projectsPause(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "status": "paused", "paused": paused})
 }
 
-// projectsResume 继续项目：状态置 active，只恢复「因项目暂停而暂停」的任务；
-// 用户此前手动暂停的任务保持暂停。排队中的批量任务留在队列，dispatcher 下一
-// tick 按项目额度继续放行。
+// projectsResume 继续项目：状态置 active，把所有「因项目暂停而暂停」的任务
+// 一次性恢复；用户此前手动暂停的任务（无 paused_by_project 标记）保持暂停。
 //
-// V16-CONC：恢复也吃项目额度。原先这里无脑逐个 applyTaskControl("resume")，
-// 而 resume 走的是原版通道（只认全局并发上限，不认 projects.concurrency）——
-// 项目暂停时若有 N 个任务在跑，恢复就把 N 个一起放起来，N 大于当前并发额度时
-// 就出现「并发设置没生效」。现在按额度只恢复前 budget 个，其余保持暂停并如实
-// 回报，等额度空出来再点一次「继续项目」。
+// 2026-12-14：项目级并发额度已作为产品功能取消，恢复不再做额度截断——
+// 全部 resume，超额部分由 admitTaskWhen 转 queued 排队（该进行进行、该排队排队），
+// 避免出现「留在 paused 等一个永远不会来的下次」。
 func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 	pid, ok := projectIDParam(w, r)
 	if !ok {
@@ -272,7 +269,7 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 	if p.Status == "active" {
 		// 项目已经是 active，但可能有「因项目暂停而暂停、额度不够没恢复」的任务
 		// （paused_by_project=true）。原实现直接 return，这批任务就永远醒不过来。
-		if n := s.resumeProjectBacklog(pid, p.Concurrency); n > 0 {
+		if n := s.resumeProjectBacklog(pid); n > 0 {
 			writeJSON(w, 200, map[string]any{"ok": true, "status": "active", "resumed": n})
 			return
 		}
@@ -318,23 +315,6 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "status": "active", "resumed": resumed, "still_paused": kept,
 		"concurrency": p.Concurrency,
 	})
-}
-
-// projectOccupiedSlots 数一个项目当前占并发槽的任务数（与 reconcileConcurrency
-// 的占地口径同源：queued/paused/终态不计，engine 在跑或正在等模型才算）。
-// 不加 concMu：这里只用于「恢复多少个」的预算估算，真正的准入仍由
-// dispatcher / admitTaskWhen 在锁内逐条判定，估多了也不会超发。
-func (s *Server) projectOccupiedSlots(projectID int64) int {
-	if projectID <= 0 {
-		return 0
-	}
-	n := 0
-	for _, t := range s.m.List() {
-		if t.ProjectID != nil && *t.ProjectID == projectID && s.occupiesConcurrencySlot(t) {
-			n++
-		}
-	}
-	return n
 }
 
 // projectsList 返回项目列表（?status=active|archived|paused 过滤；默认全部）。
@@ -894,19 +874,16 @@ func scopeCanonicalValue(sc db.TaskScope) string {
 	}
 }
 
-// resumeProjectBacklog 在项目 active 时把「因项目暂停而暂停」的任务按剩余额度恢复，
+// resumeProjectBacklog 在项目 active 时把「因项目暂停而暂停」的任务全部恢复，
 // 并清掉 paused_by_project 标记。返回恢复个数。
 //
-// 为什么需要它：projectsResume 只恢复 budget 个，多出来的保留 paused_by_project=true
-// 等下次「继续」。但任务收官空出槽位后没有任何地方再触发一次恢复，这批任务就永久
-// 停在 paused（sdwan 三个任务卡了 9 小时的根因）。终态钩子与「继续」都会调这里。
-func (s *Server) resumeProjectBacklog(pid int64, concurrency int) int {
+// 为什么需要它：终态钩子与「继续项目」都会调这里，把因为项目暂停而挂起、
+// 但被漏掉的任务补齐（sdwan 三个任务曾卡在 paused 9 小时）。
+// 2026-12-14：项目级并发额度已取消，函数不再有 concurrency 参数与预算截断。
+func (s *Server) resumeProjectBacklog(pid int64) int {
 	p, err := s.m.PG().GetProject(pid)
 	if err != nil || p == nil || p.Status != "active" {
 		return 0
-	}
-	if concurrency <= 0 {
-		concurrency = p.Concurrency
 	}
 	ids, err := s.m.PG().ProjectPausedTaskIDs(pid)
 	if err != nil || len(ids) == 0 {

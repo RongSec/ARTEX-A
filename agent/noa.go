@@ -5,8 +5,25 @@ import (
 	"path/filepath"
 
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/noa"
 	"github.com/Autumn-27/norma/noaadapter"
 )
+
+// NoaRuntimeConfig 是系统配置页暴露的 noa 可调参数（2026-12-14 P7）。
+// 零值字段表示"用 norma 默认"，让用户在设置页留空即可回落。
+type NoaRuntimeConfig struct {
+	ModelContextLimit    int
+	NudgeMaxPct          float64
+	PreserveRecentTokens int
+	MinCompressRange     int
+}
+
+// noaConfigResolver 由 server 启动时注册，每 run 读一次 settings。
+// 未注册（单测/独立使用）时返回 nil → 全用 norma 默认，行为与此前一致。
+var noaConfigResolver func() *NoaRuntimeConfig
+
+// SetNoaConfigResolver 注入 noa 参数解析器（进程级，启动调一次）。
+func SetNoaConfigResolver(fn func() *NoaRuntimeConfig) { noaConfigResolver = fn }
 
 // noaWarn returns a diagnostics sink tagging non-fatal noa messages with the
 // session, routed through the package logger (agents have no per-instance one).
@@ -33,11 +50,34 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	if opts.OnWarn == nil {
 		opts.OnWarn = onWarn
 	}
-	if err := noaadapter.Enable(opts, noaadapter.Options{
+	opts2 := noaadapter.Options{
 		ArchiveBaseDir: filepath.Join(archiveRoot, "noa"),
 		SessionID:      sessionID,
 		OnWarn:         onWarn,
-	}); err != nil {
+	}
+	if noaConfigResolver != nil {
+		if c := noaConfigResolver(); c != nil {
+			// 只填非零项；其余交给 DefaultConfig，保持"留空=默认"语义。
+			if c.ModelContextLimit > 0 || c.NudgeMaxPct > 0 || c.PreserveRecentTokens > 0 || c.MinCompressRange > 0 {
+				limit := c.ModelContextLimit
+				if limit <= 0 {
+					limit = 200000
+				}
+				cfg := noa.DefaultConfig(limit)
+				if c.NudgeMaxPct > 0 && c.NudgeMaxPct <= 1 {
+					cfg.Nudge.MaxContextLimitPct = c.NudgeMaxPct
+				}
+				if c.PreserveRecentTokens > 0 {
+					cfg.PreserveRecentTokens = c.PreserveRecentTokens
+				}
+				if c.MinCompressRange > 0 {
+					cfg.Compress.MinCompressRange = c.MinCompressRange
+				}
+				opts2.Config = &cfg
+			}
+		}
+	}
+	if err := noaadapter.Enable(opts, opts2); err != nil {
 		if onWarn != nil {
 			onWarn("noa 压缩启用失败,回退内置压缩:" + err.Error())
 		}

@@ -559,7 +559,7 @@ function ReaderTraceCard({ item }: { item: ReaderTraceItem }) {
     <div className="rounded-lg border p-3 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         <Link
-          href={`/function/tasks/detail?id=${encodeURIComponent(String(item.related_task_id))}`}
+          href={`/function/projects?task=${encodeURIComponent(String(item.related_task_id))}`}
           className="text-sm font-medium hover:underline"
         >
           {item.related_task_name || `任务 #${item.related_task_id}`}
@@ -656,7 +656,7 @@ function ReaderDrillRow({ drill }: { drill: ReaderDrill }) {
           {modeLabel}
         </Badge>
         <Link
-          href={`/function/tasks/detail?id=${encodeURIComponent(String(drill.related_task_id))}`}
+          href={`/function/projects?task=${encodeURIComponent(String(drill.related_task_id))}`}
           className="font-medium hover:underline"
         >
           参考任务 #{drill.related_task_id}

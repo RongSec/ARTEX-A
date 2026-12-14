@@ -70,7 +70,7 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "dashboard", title: "仪表盘", url: "/dashboard", icon: LayoutDashboard },
       { id: "chat", title: "对话", url: "/chat", icon: MessageSquare },
-      // V12-MERGE：项目与任务合并为一个树状入口；任务详情仍走 /function/tasks/detail。
+      // V12-MERGE：项目与任务合并为一个树状入口；任务定位走 /function/projects?task=<id>。
       { id: "projects", title: "项目与任务", url: "/function/projects", icon: FolderKanban },
       { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
       { id: "traffic", title: "流量", url: "/function/traffic", icon: Activity },

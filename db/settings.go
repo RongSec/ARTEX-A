@@ -1,6 +1,10 @@
 package db
 
-import "database/sql"
+import (
+	"database/sql"
+	"strconv"
+	"strings"
+)
 
 // Settings is a tiny key-value store for global app config the UI toggles at
 // runtime (e.g. traffic_capture). Missing keys fall back to caller defaults.
@@ -50,6 +54,39 @@ func (d *DB) GetBool(key string, def bool) bool {
 		return def
 	}
 	return v == "true" || v == "1"
+}
+
+// GetInt returns an integer setting, or def when unset/unparseable.
+// 2026-12-14 P7：给 noa 可调参数用；0 常用来表示"未设置=走默认"。
+func (d *DB) GetInt(key string, def int) int {
+	v, ok, err := d.GetSetting(key)
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return def
+	}
+	n, e := strconv.Atoi(strings.TrimSpace(v))
+	if e != nil {
+		return def
+	}
+	return n
+}
+
+// GetFloat returns a float setting, or def when unset/unparseable.
+func (d *DB) GetFloat(key string, def float64) float64 {
+	v, ok, err := d.GetSetting(key)
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return def
+	}
+	f, e := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if e != nil {
+		return def
+	}
+	return f
+}
+
+// SetInt/SetFloat store numeric settings as decimal strings.
+func (d *DB) SetInt(key string, val int) error { return d.SetSetting(key, strconv.Itoa(val)) }
+func (d *DB) SetFloat(key string, val float64) error {
+	return d.SetSetting(key, strconv.FormatFloat(val, 'g', -1, 64))
 }
 
 // SetBool stores a boolean setting as "true"/"false".

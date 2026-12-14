@@ -182,7 +182,7 @@ func (m *Manager) autoReportLockFor(projectID int64) *sync.Mutex {
 func (s *Server) settleProjectAndReport(pid, taskID int64, status string, boundTemplate *int64) {
 	// 一个任务收官 = 项目空出一个并发槽：先把「因项目额度排队暂停」的任务捡起来，
 	// 否则它们会一直停到有人手动点「继续项目」（sdwan 三个任务卡 9 小时的根因）。
-	s.resumeProjectBacklog(pid, 0)
+	s.resumeProjectBacklog(pid)
 	pg := s.m.pg
 	mu := s.m.autoReportLockFor(pid)
 	mu.Lock()

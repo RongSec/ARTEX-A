@@ -53,6 +53,14 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // 2026-12-14 P7：noa 压缩参数（留空=默认）
+  const [noaCtxLimit, setNoaCtxLimit] = React.useState("");
+  const [noaNudgePct, setNoaNudgePct] = React.useState("");
+  const [noaPreserveTok, setNoaPreserveTok] = React.useState("");
+  const [noaMinRange, setNoaMinRange] = React.useState("");
+  // 2026-12-14 P10：流量保留策略
+  const [trafficDays, setTrafficDays] = React.useState("");
+  const [trafficKeep, setTrafficKeep] = React.useState("");
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -72,6 +80,12 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setNoaCtxLimit(s.noa_context_limit ? String(s.noa_context_limit) : "");
+    setNoaNudgePct(s.noa_nudge_max_pct ? String(s.noa_nudge_max_pct) : "");
+    setNoaPreserveTok(s.noa_preserve_recent_tokens ? String(s.noa_preserve_recent_tokens) : "");
+    setNoaMinRange(s.noa_min_compress_range ? String(s.noa_min_compress_range) : "");
+    setTrafficDays(s.traffic_retention_days ? String(s.traffic_retention_days) : "");
+    setTrafficKeep(s.traffic_keep_hosts ?? "");
   }, []);
 
   // 存储管理（2026-12-07 用户要求放系统配置，不放拦截配置页）
@@ -224,6 +238,39 @@ export default function SystemSettingsPage() {
       .setSettings({ constraints_inject_worker: v })
       .then(apply)
       .catch(() => setInjectWorker(!v)); // revert on failure
+  };
+
+  // 2026-12-14 P7：保存 noa 参数。空串→0（回落默认），非数字本地拦截。
+  const saveNoaParams = () => {
+    const vals: Record<string, number> = {
+      noa_context_limit: Number(noaCtxLimit || 0),
+      noa_nudge_max_pct: Number(noaNudgePct || 0),
+      noa_preserve_recent_tokens: Number(noaPreserveTok || 0),
+      noa_min_compress_range: Number(noaMinRange || 0),
+    };
+    if (Object.values(vals).some((n) => !Number.isFinite(n) || n < 0)) {
+      toast.error("noa 参数必须是非负数，留空表示用默认值");
+      return;
+    }
+    api
+      .setSettings(vals)
+      .then((s) => {
+        apply(s);
+        toast.success("noa 压缩参数已保存（对之后启动的运行生效）");
+      })
+      .catch((e) => toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`));
+  };
+
+  const saveTrafficRetention = () => {
+    const days = Number(trafficDays || 0);
+    if (!Number.isFinite(days) || days < 0 || days > 3650) {
+      toast.error("保留天数需在 0~3650 之间（0=不清理）");
+      return;
+    }
+    api
+      .setSettings({ traffic_retention_days: days, traffic_keep_hosts: trafficKeep.trim() })
+      .then((s) => { apply(s); toast.success("流量保留策略已保存（下次启动生效）"); })
+      .catch((e) => toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`));
   };
 
   const toggleNoaCompaction = (v: boolean) => {
@@ -521,16 +568,35 @@ export default function SystemSettingsPage() {
               <b>不会</b>拿到代理配置与流量工具，提示词也<b>不含</b>代理相关内容。切换后会即时重建 Agent 生效。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
-            </Label>
-            <Switch
-              id="traffic-capture"
-              checked={trafficCapture}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleTraffic}
-            />
+          <CardContent className="space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
+                {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
+              </Label>
+              <Switch
+                id="traffic-capture"
+                checked={trafficCapture}
+                disabled={!loaded || saving}
+                onCheckedChange={toggleTraffic}
+              />
+            </div>
+            {/* 2026-12-14 P10：保留策略，留空=默认 30 天；0=不清理。 */}
+            <div className="grid gap-3 rounded-md border bg-muted/30 p-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="traffic-days" className="text-xs">保留天数（0=不清理）</Label>
+                <Input id="traffic-days" type="number" min={0} max={3650} placeholder="默认 30"
+                  value={trafficDays} onChange={(e) => setTrafficDays(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="traffic-keep" className="text-xs">永久保留的 host（逗号分隔）</Label>
+                <Input id="traffic-keep" placeholder="例：app.example.com,sso.example.org"
+                  value={trafficKeep} onChange={(e) => setTrafficKeep(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="sm:col-span-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">清理在启动时执行；白名单 host 永远保留证据</span>
+                <Button size="sm" variant="outline" onClick={saveTrafficRetention} disabled={!loaded}>保存策略</Button>
+              </div>
+            </div>
           </CardContent>
         </Card>
 
@@ -774,16 +840,45 @@ export default function SystemSettingsPage() {
               关闭后立即恢复内置压缩。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
-            </Label>
-            <Switch
-              id="noa-compaction"
-              checked={noaCompaction}
-              disabled={!loaded}
-              onCheckedChange={toggleNoaCompaction}
-            />
+          <CardContent className="space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
+                noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="noa-compaction"
+                checked={noaCompaction}
+                disabled={!loaded}
+                onCheckedChange={toggleNoaCompaction}
+              />
+            </div>
+            {/* 2026-12-14 P7：压缩参数入口。留空=用 norma 默认值。 */}
+            <div className="grid gap-3 rounded-md border bg-muted/30 p-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="noa-ctx-limit" className="text-xs">上下文窗口（token）</Label>
+                <Input id="noa-ctx-limit" type="number" min={0} max={2000000} placeholder="默认 200000"
+                  value={noaCtxLimit} onChange={(e) => setNoaCtxLimit(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="noa-nudge-pct" className="text-xs">催压阈值占比（0~1）</Label>
+                <Input id="noa-nudge-pct" type="number" min={0} max={1} step={0.05} placeholder="默认 0.75"
+                  value={noaNudgePct} onChange={(e) => setNoaNudgePct(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="noa-preserve-tok" className="text-xs">尾部保留 token</Label>
+                <Input id="noa-preserve-tok" type="number" min={0} max={100000} placeholder="默认 5000"
+                  value={noaPreserveTok} onChange={(e) => setNoaPreserveTok(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="noa-min-range" className="text-xs">最小压缩区间（字符）</Label>
+                <Input id="noa-min-range" type="number" min={0} max={200000} placeholder="默认 5000"
+                  value={noaMinRange} onChange={(e) => setNoaMinRange(e.target.value)} disabled={!loaded} />
+              </div>
+              <div className="sm:col-span-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">留空即用 norma 内置默认值；保存后对之后启动的运行生效</span>
+                <Button size="sm" variant="outline" onClick={saveNoaParams} disabled={!loaded}>保存参数</Button>
+              </div>
+            </div>
           </CardContent>
         </Card>
 

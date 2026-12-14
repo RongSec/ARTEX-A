@@ -323,7 +323,14 @@ const (
 	// 实验功能:noa 模型驱动上下文压缩(norma v0.4.0)。默认关闭——开启后平台接入的四类
 	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
 	// 每 run 读一次,切换只影响之后启动的 run。
-	settingNoaCompaction = "noa_compaction"
+	settingNoaCompaction       = "noa_compaction"
+	settingNoaContextLimit     = "noa_context_limit"
+	settingNoaNudgeMaxPct      = "noa_nudge_max_pct"
+	settingNoaPreserveTokens   = "noa_preserve_recent_tokens"
+	settingNoaMinCompressRange = "noa_min_compress_range"
+	// 2026-12-14 P10：流量保留天数（0=不清理；默认 30）。
+	settingTrafficRetentionDays = "traffic_retention_days"
+	settingTrafficKeepHosts     = "traffic_keep_hosts"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -461,6 +468,25 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}
 		}
 		if tr != nil {
+			// 2026-12-14 P10：启动时按保留天数清理过期流量（默认 30 天，
+			// 0=禁用）。失败只记日志不影响启动；有 finding 关联的 host 无法从
+			// traffic 索引判断，故宁可保守——只删时间超线的，并跳过用户配置的
+			// 白名单 host（traffic_keep_hosts，逗号分隔）。
+			retentionDays := m.pg.GetInt(settingTrafficRetentionDays, 30)
+			if retentionDays > 0 {
+				keep := map[string]bool{}
+				keepRaw, _, _ := m.pg.GetSetting(settingTrafficKeepHosts)
+				for _, h := range strings.Split(keepRaw, ",") {
+					if h = strings.TrimSpace(h); h != "" {
+						keep[h] = true
+					}
+				}
+				if n, e := tr.PruneOlderThan(retentionDays, keep); e != nil {
+					log.Printf("[traffic-retention] 清理失败（忽略）: %v", e)
+				} else if n > 0 {
+					log.Printf("[traffic-retention] 已清理 %d 条超过 %d 天的流量", n, retentionDays)
+				}
+			}
 			m.traffic = tr
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
@@ -572,6 +598,19 @@ func (m *Manager) NoaCompactionEnabled() bool {
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// NoaRuntimeConfig 从 settings 读 4 个可调参数（0 = 未设置 = 用 norma 默认）。
+func (m *Manager) NoaRuntimeConfig() *agent.NoaRuntimeConfig {
+	if m == nil || m.pg == nil {
+		return nil
+	}
+	return &agent.NoaRuntimeConfig{
+		ModelContextLimit:    m.pg.GetInt(settingNoaContextLimit, 0),
+		NudgeMaxPct:          m.pg.GetFloat(settingNoaNudgeMaxPct, 0),
+		PreserveRecentTokens: m.pg.GetInt(settingNoaPreserveTokens, 0),
+		MinCompressRange:     m.pg.GetInt(settingNoaMinCompressRange, 0),
+	}
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；

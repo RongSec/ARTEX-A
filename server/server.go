@@ -572,6 +572,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+	// 2026-12-14 P7：noa 参数从 settings 读，每 run 解析一次。
+	agent.SetNoaConfigResolver(s.m.NoaRuntimeConfig)
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
 	s.llmProv = prov
 	s.llmCfg = cfg
@@ -1294,11 +1296,44 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	if t := s.m.ActiveTask(); t != nil {
 		active = t.ID
 	}
-	list := s.m.List()
+	all := s.m.List()
+
+	// 2026-12-14 P1：真分页。limit<=0 = 全量（旧调用方语义不变）。
+	// 关键在「先过滤再构 DTO」：DTO 要算 resolvedTaskStatus + 挂 metrics，
+	// 419 个任务一起构就是首屏 400KB / 0.42s 的主因；单页 20 个只做 5% 的活。
+	projectID := queryInt(r, "project_id", 0)
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	filtered := make([]*Task, 0, len(all))
+	for _, t := range all {
+		if projectID > 0 && (t.ProjectID == nil || *t.ProjectID != int64(projectID)) {
+			continue
+		}
+		if statusFilter != "" && s.resolvedTaskStatus(t) != statusFilter {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	total := len(filtered)
+	limit := queryInt(r, "limit", 0)
+	offset := queryInt(r, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	if limit > 0 {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		filtered = filtered[offset:end]
+	}
+
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
-	dtos := make([]TaskDTO, 0, len(list))
-	for _, t := range list {
+	dtos := make([]TaskDTO, 0, len(filtered))
+	for _, t := range filtered {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
@@ -1320,7 +1355,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		dtos = append(dtos, dto)
 	}
-	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
+	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active, "total": total})
 }
 
 func (s *Server) resolvedTaskStatus(t *Task) string {
@@ -3751,7 +3786,11 @@ func (s *Server) settingsPayload() map[string]any {
 		"constraints_inject_worker":  s.constraintInjectWorker(),
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
-		"noa_compaction": s.m.NoaCompactionEnabled(),
+		"noa_compaction":             s.m.NoaCompactionEnabled(),
+		"noa_context_limit":          s.m.pg.GetInt(settingNoaContextLimit, 0),
+		"noa_nudge_max_pct":          s.m.pg.GetFloat(settingNoaNudgeMaxPct, 0),
+		"noa_preserve_recent_tokens": s.m.pg.GetInt(settingNoaPreserveTokens, 0),
+		"noa_min_compress_range":     s.m.pg.GetInt(settingNoaMinCompressRange, 0),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -3830,6 +3869,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
+		// 2026-12-14 P7：noa 可调参数。指针=不改；0=回落 norma 默认。
+		NoaContextLimit     *int     `json:"noa_context_limit"`
+		NoaNudgeMaxPct      *float64 `json:"noa_nudge_max_pct"`
+		NoaPreserveTokens   *int     `json:"noa_preserve_recent_tokens"`
+		NoaMinCompressRange *int     `json:"noa_min_compress_range"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3857,6 +3901,51 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// 2026-12-14 P7：noa 参数落库，负数/越界直接拒绝；0 = 回落默认。
+	if req.NoaContextLimit != nil {
+		v := *req.NoaContextLimit
+		if v < 0 || v > 2_000_000 {
+			writeErr(w, 400, "noa_context_limit 需在 0~2000000 之间（0=默认）")
+			return
+		}
+		if err := s.m.pg.SetInt(settingNoaContextLimit, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.NoaNudgeMaxPct != nil {
+		v := *req.NoaNudgeMaxPct
+		if v < 0 || v > 1 {
+			writeErr(w, 400, "noa_nudge_max_pct 需在 0~1 之间（0=默认）")
+			return
+		}
+		if err := s.m.pg.SetFloat(settingNoaNudgeMaxPct, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.NoaPreserveTokens != nil {
+		v := *req.NoaPreserveTokens
+		if v < 0 || v > 100_000 {
+			writeErr(w, 400, "noa_preserve_recent_tokens 需在 0~100000 之间（0=默认）")
+			return
+		}
+		if err := s.m.pg.SetInt(settingNoaPreserveTokens, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.NoaMinCompressRange != nil {
+		v := *req.NoaMinCompressRange
+		if v < 0 || v > 200_000 {
+			writeErr(w, 400, "noa_min_compress_range 需在 0~200000 之间（0=默认）")
+			return
+		}
+		if err := s.m.pg.SetInt(settingNoaMinCompressRange, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

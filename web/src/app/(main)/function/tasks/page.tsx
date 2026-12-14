@@ -1172,7 +1172,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
         <Link
-          href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
+          href={`/function/projects?task=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title={task.description}
         >
@@ -1257,7 +1257,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
-            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
+            <Link href={`/function/projects?task=${encodeURIComponent(task.id)}`}>
               <EyeIcon />
             </Link>
           </Button>
@@ -1341,7 +1341,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
   return (
     <div className="flex min-w-0 items-center gap-1">
       <Link
-        href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
+        href={`/function/projects?task=${encodeURIComponent(task.id)}`}
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={task.name?.trim() ? task.name : task.description}
       >
@@ -2553,7 +2553,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
       </ItemMedia>
       <ItemContent className="min-w-0">
         <ItemTitle className="w-full min-w-0">
-          <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
+          <Link href={`/function/projects?task=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
             {task.name?.trim() || task.description || `任务 #${task.id}`}
           </Link>
         </ItemTitle>
@@ -2974,23 +2974,38 @@ export function CreateTaskSheet({
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
 
-  // load LLM profiles once for the create-task profile picker.
+  // 2026-12-14 P2：抽屉没打开就不拉这三个列表。
+  // 原实现在组件挂载时无条件请求，而 projects 页 import 了 CreateTaskSheet，
+  // 导致「项目与任务」页凭空多出 llmProfiles/companies/projects?status=active 三次请求。
+  // 改成打开时按需拉一次（loadedRef 防重复）。
+  const sheetOpen = openProp ?? internalOpen;
+  const sheetOptionsLoaded = React.useRef(false);
   React.useEffect(() => {
+    if (!sheetOpen || sheetOptionsLoaded.current) return;
+    sheetOptionsLoaded.current = true;
     api
       .llmProfiles()
       .then(setProfiles)
-      .catch(() => setProfiles([]));
+      .catch(() => {
+        sheetOptionsLoaded.current = false;
+        setProfiles([]);
+      });
     api
       .companies()
       .then(setCompanies)
-      .catch(() => setCompanies([]));
-    // 项目列表建任务时要选；只在打开抽屉/首次加载时拉一次，失败按空列表降级
-    // （空列表时只能选「未分类」，仍然能建出任务）。
+      .catch(() => {
+        sheetOptionsLoaded.current = false;
+        setCompanies([]);
+      });
+    // 项目列表建任务时要选；失败按空列表降级（只能选「未分类」，仍能建出任务）。
     api
       .projects("active")
       .then((r) => setProjects(r.projects))
-      .catch(() => setProjects([]));
-  }, []);
+      .catch(() => {
+        sheetOptionsLoaded.current = false;
+        setProjects([]);
+      });
+  }, [sheetOpen]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.

@@ -286,7 +286,7 @@ function FindingDetailInner() {
                 <FieldRow label="所属任务">
                   {finding.task_id ? (
                     <Link
-                      href={`/function/tasks/detail?id=${finding.task_id}`}
+                      href={`/function/projects?task=${finding.task_id}`}
                       className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
                       title={finding.task_description}
                     >

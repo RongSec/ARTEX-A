@@ -566,7 +566,7 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
               <TableRow key={t.id}>
                 <TableCell className="max-w-80">
                   <Link
-                    href={`/function/tasks/detail?id=${encodeURIComponent(t.id)}`}
+                    href={`/function/projects?task=${encodeURIComponent(t.id)}`}
                     className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     title={t.description}
                   >

@@ -1,12 +1,24 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+// usageCacheEntry 是 pgUsageStats 的进程内缓存项（见该 handler 注释）。
+type usageCacheEntry struct {
+	at   time.Time
+	body map[string]any
+}
+
+// usageStatsCache 保存各 days 窗口的 token 用量聚合结果，60s 过期。
+var usageStatsCache sync.Map
 
 // pgListCommands returns tool executions (any tool) from the activity table.
 func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +117,16 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days := atoiDefault(r.URL.Query().Get("days"), 365)
+	// 2026-12-14 P3：仪表盘每次首屏都拉 days=365，两个聚合计 200k+ 行的 llm_usage。
+	// 加 60s 进程内缓存：token 用量是小时级变化的指标，60s 延迟无感；
+	// 缓存键含 days，避免不同窗口互相污染。
+	key := fmt.Sprintf("usage:%d", days)
+	if v, ok := usageStatsCache.Load(key); ok {
+		if e, ok := v.(*usageCacheEntry); ok && time.Since(e.at) < 60*time.Second {
+			writeJSON(w, 200, e.body)
+			return
+		}
+	}
 	byProfile, err := pg.UsageByProfile()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -115,7 +137,9 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
+	body := map[string]any{"by_profile": byProfile, "daily": daily}
+	usageStatsCache.Store(key, &usageCacheEntry{at: time.Now(), body: body})
+	writeJSON(w, 200, body)
 }
 
 // pgLLMTasks returns distinct recorded tasks with counts, for the page's task

@@ -82,6 +82,12 @@ function FindingCells({ f }: { f: Record<string, number> }) {
 export default function ProjectsPage() {
   const [projects, setProjects] = React.useState<ProjectWithStats[]>([]);
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  // 2026-12-14 P5：?task=<id> 来自其它页面的跳转，定位到具体任务。
+  const [focusTaskId, setFocusTaskId] = React.useState<string | undefined>(undefined);
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    setFocusTaskId(new URLSearchParams(window.location.search).get("task") ?? undefined);
+  }, []);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [createOpen, setCreateOpen] = React.useState(false);
@@ -114,6 +120,7 @@ export default function ProjectsPage() {
         onCreateTask={() => setTaskCreateOpen(true)}
         onRefresh={load}
         onDeleteProject={setDeleteTarget}
+        focusTaskId={focusTaskId}
       />
 
       <ProjectFormDialog

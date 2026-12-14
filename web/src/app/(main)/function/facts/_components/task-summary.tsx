@@ -55,7 +55,7 @@ export function TaskSummaryBar({
         </Button>
         {taskId ? (
           <Link
-            href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}`}
+            href={`/function/projects?task=${encodeURIComponent(taskId)}`}
             className="hover:text-primary min-w-0 truncate text-sm font-semibold"
             title={name}
           >
@@ -72,7 +72,7 @@ export function TaskSummaryBar({
         )}
         {taskId && (
           <Link
-            href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}`}
+            href={`/function/projects?task=${encodeURIComponent(taskId)}`}
             className="text-muted-foreground hover:text-foreground ml-auto flex shrink-0 items-center gap-0.5 text-[11px]"
           >
             任务详情 <ExternalLinkIcon className="size-3" />
