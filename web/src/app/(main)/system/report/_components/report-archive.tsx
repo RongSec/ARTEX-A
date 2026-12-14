@@ -132,6 +132,15 @@ export function ReportArchiveSection() {
       setPreview(null);
       return;
     }
+    // 2026-12-14：无报告任务用伪 id（TASK_OFFSET + taskId）挂在树上，
+    // 它没有 report job，请求预览必然 404「报告任务不存在」。
+    // 直接给可操作的提示，引导先「重新生成」，不发注定失败的请求。
+    if (previewId >= TASK_OFFSET) {
+      setPreview(null);
+      setPreviewBusy(false);
+      setPreviewErr("该任务尚未生成报告。勾选它并点「重新生成」，会按该任务的 findings 生成一份。");
+      return;
+    }
     previewAbortRef.current?.abort();
     const ac = new AbortController();
     previewAbortRef.current = ac;
@@ -648,7 +657,11 @@ function TaskNode(props: {
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-sm"
-          onClick={() => ids.length > 0 && onPreview(ids[0])}
+          onClick={() =>
+            ids.length > 0
+              ? onPreview(ids[0])
+              : toast.info("该任务尚未生成报告。勾选它并点「重新生成」，会按它的 findings 生成一份。")
+          }
           title={`任务 #${task.id}`}
         >
           {/* 资产左侧加任务 id：一个任务多个目标时资产名超长，靠 id 区分 */}
@@ -660,7 +673,7 @@ function TaskNode(props: {
             无报告
           </Badge>
         )}
-        <CountsBadges counts={task.counts} />
+        {task.reports.length > 0 && <CountsBadges counts={task.counts} />}
       </div>
       <div className="ml-6 flex flex-col">
         {open &&

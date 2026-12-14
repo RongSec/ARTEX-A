@@ -159,11 +159,34 @@ func (s *Server) reportsTree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tree := groupReportTree(rows)
-	// 2026-12-14 用户口径变更：报告归档树**只列真正有报告的任务**。
-	// 此前会把「有 finding 但无报告（未收官）」的任务补进树，
-	// 造成「34 个任务 / 34 份报告」的假象——点预览时该任务根本没有报告 job，
-	// 返回 404「报告任务不存在」。未收官任务不应出现在归档树里；
-	// 需要出报告时走任务详情的「重新生成」入口，由终态钩子自动触发。
+	// 2026-12-14 用户口径（修正版）：归档树必须涵盖**所有产出过漏洞的任务**，
+	// 不管它有没有报告——删掉某个任务的报告后，任务条目要留在树上，
+	// 否则它直接从列表消失，用户无法再对它重新生成报告。
+	// 计数只统计真实报告行（Reports 数组），无报告任务的 counts 全 0，
+	// 前端显示「无报告」徽标，不会虚增报告数。
+	if noRep, err := s.m.pg.ListTasksWithoutTaskReports(); err == nil {
+		projIdx := map[int64]*reportTreeProject{}
+		for _, p := range tree.Projects {
+			projIdx[p.ID] = p
+		}
+		for _, t := range noRep {
+			pid := t.ProjectID
+			if pid <= 0 {
+				continue // 无项目归属的任务不进项目组（与孤儿报告口径一致）
+			}
+			p := projIdx[pid]
+			if p == nil {
+				name := strings.TrimSpace(t.ProjectName)
+				if name == "" {
+					name = fmt.Sprintf("项目#%d", pid)
+				}
+				p = &reportTreeProject{ID: pid, Name: name, Reports: []*db.Report{}, Tasks: []*reportTreeTask{}}
+				projIdx[pid] = p
+				tree.Projects = append(tree.Projects, p)
+			}
+			p.Tasks = append(p.Tasks, newReportTreeTask(t.ID, t.Name))
+		}
+	}
 	writeJSON(w, 200, tree)
 }
 
