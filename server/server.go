@@ -1377,8 +1377,11 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		// 从未跑过（FirstRunAt=0）→ 待发车；跑过再暂停才算 paused。
-		if t.FirstRunAt == 0 {
+		// 2026-12-14：只有「从未跑过 且 从未入过队」才是待发车（仅创建不执行）。
+		// 项目暂停会把排队任务批量置为 paused 并保留 queued_at，若仍按 FirstRunAt==0
+		// 判成 queued_departure，界面上就会显示成「排队/待发车」——用户看到的就是
+		// 「一暂停，任务被打成排队」。保留入队痕迹后这里能正确显示 paused。
+		if t.FirstRunAt == 0 && t.QueuedAt == 0 {
 			return "queued_departure"
 		}
 		return "paused"

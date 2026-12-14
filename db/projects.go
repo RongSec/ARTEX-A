@@ -702,7 +702,7 @@ WHERE exploration_id IN (SELECT (w.value)::bigint FROM jsonb_array_elements_text
 // 且恢复项目时 ProjectPausedTaskIDs（要求 paused_by_project=true）查不到它们。
 func (d *DB) PauseQueuedTasksByProject(projectID int64) (int64, error) {
 	res, err := d.Exec(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL, paused_by_project=true
+		SET paused=true, queued=false, paused_by_project=true
 		WHERE deleted_at IS NULL AND project_id=$1 AND queued=true
 		  AND status NOT IN ('done','failed','timeout')`, projectID)
 	if err != nil {

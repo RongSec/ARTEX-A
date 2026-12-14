@@ -1511,7 +1511,8 @@ func (m *Manager) SyncProjectQueuedPausedInMemory(projectID int64) int {
 			t.updateLifecycle(func(st *taskLifecycleState) {
 				st.Paused = true
 				st.Queued = false
-				st.QueuedAt = 0
+				// 刻意保留 QueuedAt：它是「这个任务入过队」的证据，
+				// resolvedTaskStatus 靠它区分「项目暂停」与「仅创建不执行（待发车）」。
 			})
 			n++
 		}
