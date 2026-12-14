@@ -296,11 +296,16 @@ func (s *Server) projectsResume(w http.ResponseWriter, r *http.Request) {
 	// 而不是留在 paused 等一个「下次」。
 	resumed, kept := 0, 0
 	for _, id := range ids {
-		t, ok := s.m.Task(strconv.FormatInt(id, 10))
+		tid := strconv.FormatInt(id, 10)
+		t, ok := s.m.Task(tid)
 		if !ok {
 			_ = s.m.PG().ClearTaskPausedByProject(id)
 			continue
 		}
+		// 2026-12-14：DB 已确认该任务 paused（ProjectPausedTaskIDs 的查询条件），
+		// 先把内存对齐再 resume——批量 SQL 不走 applyTaskControl，内存可能仍是
+		// queued，requirePaused 检查会直接拒绝，导致「恢复项目拉不起来」。
+		s.m.ForcePausedInMemory(tid)
 		if _, err := s.applyTaskControl(t, "resume"); err != nil {
 			log.Printf("[project-resume] task %d 恢复失败: %v", id, err)
 			kept++

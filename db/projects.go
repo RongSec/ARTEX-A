@@ -694,3 +694,36 @@ WHERE exploration_id IN (SELECT (w.value)::bigint FROM jsonb_array_elements_text
 	}
 	return out, rows.Err()
 }
+
+// PauseQueuedTasksByProject 把项目下「排队中」的任务批量置为暂停，并打项目标记。
+//
+// 2026-12-14：暂停项目必须覆盖排队任务。原实现只 pause 运行中的任务、把 queued
+// 的直接跳过，于是项目暂停后 dispatcher 仍会从 FIFO 把该项目排队任务拉起来跑，
+// 且恢复项目时 ProjectPausedTaskIDs（要求 paused_by_project=true）查不到它们。
+func (d *DB) PauseQueuedTasksByProject(projectID int64) (int64, error) {
+	res, err := d.Exec(`UPDATE tasks
+		SET paused=true, queued=false, queued_at=NULL, paused_by_project=true
+		WHERE deleted_at IS NULL AND project_id=$1 AND queued=true
+		  AND status NOT IN ('done','failed','timeout')`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// PausedProjectIDs 返回已暂停项目的 id 集合，供调度出队时跳过其任务。
+func (d *DB) PausedProjectIDs() map[int64]bool {
+	out := map[int64]bool{}
+	rows, err := d.Query(`SELECT id FROM projects WHERE status='paused'`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			out[id] = true
+		}
+	}
+	return out
+}

@@ -445,12 +445,20 @@ func (s *Server) reconcileConcurrency() {
 	}
 	// 项目级并发已取消（用户口径 2026-12-02）：全局额度是唯一闸门，所有运行中
 	// 项目共享。准入只看全局 slots，FIFO 顺序不变。
+	//
+	// 2026-12-14：但「项目暂停」必须硬拦——暂停项目的排队任务一律不得出队。
+	// 此前只看全局 slots，暂停项目后 dispatcher 会把该项目排队任务拉起来接着跑，
+	// 这就是「项目暂停但任务在跑」反复复发的根因。
+	pausedProjects := s.m.PG().PausedProjectIDs()
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
 		}
 		task := entry.task
 		lifecycle := task.lifecycleSnapshot()
+		if task.ProjectID != nil && pausedProjects[*task.ProjectID] {
+			continue
+		}
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.

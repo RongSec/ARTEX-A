@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [v0.4.17] - 2026-12-14
+
+### 修复（项目暂停/恢复状态机，用户实测不通过后的二次修复）
+- **暂停项目不再漏掉排队任务**：`pauseProjectTasks` 原本 `if row.Queued ... continue`
+  直接跳过排队任务，导致项目暂停后 dispatcher 仍从 FIFO 把它们拉起来跑，
+  且恢复时 `ProjectPausedTaskIDs`（要求 `paused_by_project=true`）查不到。
+  改为 `DB.PauseQueuedTasksByProject` 批量落库 + 内存同步（`SyncProjectQueuedPausedInMemory`）。
+- **调度出队硬拦暂停项目**：`reconcileConcurrency` 出队循环此前只看全局 slots、
+  不检查任务所属项目状态。增加 `PausedProjectIDs()` 过滤，双保险堵住
+  「项目暂停但任务在跑」。
+- **恢复项目前对齐内存**：新增 `Manager.ForcePausedInMemory`。`ProjectPausedTaskIDs`
+  从 DB 查出的任务在内存里可能仍是 queued（批量 SQL 不走 `applyTaskControl`），
+  `admitTaskWhen` 的 `requirePaused` 检查读内存会直接拒绝，导致「恢复拉不起来」。
+
 ## [v0.4.16] - 2026-12-14
 
 ### 修复

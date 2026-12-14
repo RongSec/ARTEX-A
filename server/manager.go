@@ -1480,6 +1480,45 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	return nil
 }
 
+// ForcePausedInMemory 把单个任务的内存生命周期对齐为「暂停」。
+// 项目恢复时 DB 已确认这些任务 paused=true（ProjectPausedTaskIDs 查出来的），
+// 但内存可能因批量 SQL 未逐条同步而仍是 queued——admitTaskWhen 的 requirePaused
+// 检查读内存，不一致就会报「仅已暂停的任务可以继续」，任务永远拉不起来。
+func (m *Manager) ForcePausedInMemory(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(st *taskLifecycleState) {
+			st.Paused = true
+			st.Queued = false
+			st.QueuedAt = 0
+		})
+	}
+}
+
+// SyncProjectQueuedPausedInMemory 把内存中该项目「排队中」的任务同步为暂停态。
+// 与 DB.PauseQueuedTasksByProject 的批量落库配对：resolvedTaskStatus 读内存快照，
+// 只改库不改内存会让界面继续显示「排队中」。
+func (m *Manager) SyncProjectQueuedPausedInMemory(projectID int64) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, t := range m.tasks {
+		if t == nil || t.ProjectID == nil || *t.ProjectID != projectID {
+			continue
+		}
+		if t.Queued && !isTerminalStatus(t.Status) {
+			t.updateLifecycle(func(st *taskLifecycleState) {
+				st.Paused = true
+				st.Queued = false
+				st.QueuedAt = 0
+			})
+			n++
+		}
+	}
+	return n
+}
+
 // ApplyTaskPause atomically removes a task from the admission queue and records
 // the user pause. queue_mode is intentionally retained so resuming a never-run
 // bootstrap task still performs goal decomposition, but the next enqueue receives
