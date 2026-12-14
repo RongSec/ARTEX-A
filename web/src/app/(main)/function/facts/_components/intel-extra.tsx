@@ -159,7 +159,7 @@ export function IntelExtraSections({
                     <TableCell>
                       {v.finding_id ? (
                         <Link
-                          href={`/function/projects?task=${encodeURIComponent(taskId)}`}
+                          href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=findings`}
                           className="hover:text-primary block max-w-[320px] truncate text-xs"
                           title={v.title}
                         >

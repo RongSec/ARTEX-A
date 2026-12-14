@@ -1172,7 +1172,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
         <Link
-          href={`/function/projects?task=${encodeURIComponent(task.id)}`}
+          href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title={task.description}
         >
@@ -1257,7 +1257,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
-            <Link href={`/function/projects?task=${encodeURIComponent(task.id)}`}>
+            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
               <EyeIcon />
             </Link>
           </Button>
@@ -1341,7 +1341,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
   return (
     <div className="flex min-w-0 items-center gap-1">
       <Link
-        href={`/function/projects?task=${encodeURIComponent(task.id)}`}
+        href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={task.name?.trim() ? task.name : task.description}
       >
@@ -2553,7 +2553,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
       </ItemMedia>
       <ItemContent className="min-w-0">
         <ItemTitle className="w-full min-w-0">
-          <Link href={`/function/projects?task=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
+          <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
             {task.name?.trim() || task.description || `任务 #${task.id}`}
           </Link>
         </ItemTitle>

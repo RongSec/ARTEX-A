@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v0.4.22] - 2026-12-14
+
+### 修复（回滚 P5 的错误改动）
+- **任务详情页链接恢复**：v0.4.15 的 P5 误把全站 20 处 `/function/tasks/detail?id=`
+  改成 `/function/projects?task=`，导致「项目与任务」页点任务只是原地跳自己、进不去详情。
+  任务详情页并未废弃，全部改回；同时恢复被误删的 `&tab=findings` / `&tab=graph` 参数
+  （facts 端点表、情报补充、项目大图三处）。
+- 审批来源链接同步恢复为 `/function/tasks/detail?id=<task>&approval=<id>`。
+
+> 说明：被废弃的是任务**列表页** `/function/tasks`（已并入「项目与任务」），
+> 任务**详情页** `/function/tasks/detail` 一直保留。
+
 ## [v0.4.21] - 2026-12-14
 
 ### 修复（报告归档口径修正，覆盖 v0.4.16 的过度删减）

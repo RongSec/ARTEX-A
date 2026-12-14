@@ -687,7 +687,7 @@ export function ProjectTaskTree({
                           <div className="flex min-w-0 items-center gap-2 pl-5">
                             <span className="bg-border h-4 w-px shrink-0" />
                             <Link
-                              href={`/function/projects?task=${t.id}`}
+                              href={`/function/tasks/detail?id=${t.id}`}
                               className="min-w-0 truncate hover:underline"
                               title={t.description}
                             >
@@ -719,7 +719,7 @@ export function ProjectTaskTree({
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1">
                             <Button size="icon" variant="ghost" aria-label="打开任务" asChild>
-                              <Link href={`/function/projects?task=${t.id}`}>
+                              <Link href={`/function/tasks/detail?id=${t.id}`}>
                                 <ExternalLinkIcon className="size-4" />
                               </Link>
                             </Button>

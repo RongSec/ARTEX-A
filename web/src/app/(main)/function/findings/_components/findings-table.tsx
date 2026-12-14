@@ -263,7 +263,7 @@ export function FindingsTable({
                 <TableCell>
                   {f.task_id ? (
                     <Link
-                      href={`/function/projects?task=${f.task_id}`}
+                      href={`/function/tasks/detail?id=${f.task_id}`}
                       onClick={(e) => e.stopPropagation()}
                       className="inline-flex max-w-full items-center gap-1 text-primary hover:underline"
                       title={f.task_description}

@@ -195,7 +195,7 @@ export function ProjectGraphTab({ project, onChanged }: { project: Project; onCh
 function GraphTaskCard({ g }: { g: GraphTaskGroup }) {
   // 下钻=新 tab 打开该任务详情页的探索链路 tab（graph tab 不按节点定位，
   // 摘要行给的是全貌入口；节点级定位留待真实需求，别造假锚点）。
-  const taskHref = `/function/projects?task=${encodeURIComponent(String(g.task_id))}`;
+  const taskHref = `/function/tasks/detail?id=${encodeURIComponent(String(g.task_id))}&tab=graph`;
   return (
     <Card size="sm">
       <CardHeader>

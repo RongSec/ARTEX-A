@@ -36,8 +36,8 @@ function methodTone(method: string) {
 
 // evidenceHref 把证据指到任务详情对应 tab：finding→发现，fact→探索链路。
 function evidenceHref(taskId: string, e: TaskIntelEvidence): string {
-  if (e.finding_id) return `/function/projects?task=${encodeURIComponent(taskId)}`;
-  if (e.fact_node_id) return `/function/projects?task=${encodeURIComponent(taskId)}`;
+  if (e.finding_id) return `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=findings`;
+  if (e.fact_node_id) return `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=graph`;
   return "";
 }
 
