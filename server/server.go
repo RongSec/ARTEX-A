@@ -386,6 +386,14 @@ func (s *Server) restoreTaskRuntimes() {
 				}
 			}
 			s.engine.Run(s.ctx, t)
+			// 2026-12-14 修复：被项目暂停/手动暂停后又恢复的任务，DB 里已是
+			// paused=false/queued=false，但 Engine 的 Pause gate 在重启时由
+			// lifecycle 恢复逻辑重新挂上（或上次关闭前就带着）。Run() 对
+			// 已 started 的任务只是 Notify，不会清 gate——于是任务停在
+			// 「非排队/非暂停/非终态」却不跑的僵尸态。这里显式 Resume。
+			if !lifecycle.Paused && s.engine.IsPaused(t.ID) {
+				s.engine.Resume(t)
+			}
 		}
 	}
 }

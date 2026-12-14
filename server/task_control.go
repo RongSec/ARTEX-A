@@ -168,6 +168,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 				return out, fmt.Errorf("所属项目已暂停，无法继续任务（先恢复项目）")
 			}
 		}
+		// 2026-12-14 修复：项目暂停/继续后，引擎的 planner/worker session 可能
+		// 已被关闭（重启、或长时间暂停），此时 admitTaskWhen 里 ReadyFor(t)=false
+		// 会判 shouldQueue=true，把「继续」变成「重新入队」——用户看到任务停在
+		// 排队、且因为并发槽占满再也不启动。先 Run 把 session 建起来再准入。
+		// Run 对已 started 的任务只 Notify，幂等无副作用。
+		s.engine.Run(s.ctx, t)
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
