@@ -668,12 +668,7 @@ function TaskNode(props: {
           <span className="text-muted-foreground shrink-0 font-mono text-xs">#{task.id}</span>
           <span className="truncate">{task.name}</span>
         </button>
-        {task.reports.length === 0 && (
-          <Badge variant="outline" className="border-muted-foreground/40 text-muted-foreground shrink-0 text-[10px]">
-            无报告
-          </Badge>
-        )}
-        {task.reports.length > 0 && <CountsBadges counts={task.counts} />}
+        <ReportStateBadge reports={task.reports} />
       </div>
       <div className="ml-6 flex flex-col">
         {open &&
@@ -701,6 +696,38 @@ function TaskNode(props: {
         ))}
       </div>
     </div>
+  );
+}
+
+// ReportStateBadge 是任务行最右侧的报告状态标注（2026-12-14 用户口径）：
+//   已有 done 报告        → 绿色「已有报告 N 份」
+//   有 pending/running    → 蓝色「正在生成」
+//   都没有（含报告被删）  → 红色「暂无报告」
+// 归档树恒定列出「已收官且有发现」的任务，所以这三个状态覆盖了全部情况。
+function ReportStateBadge({ reports }: { reports: ReportTreeTask["reports"] }) {
+  const done = reports.filter((r) => r.status === "done").length;
+  const generating = reports.some((r) => r.status === "pending" || r.status === "running");
+  if (done > 0) {
+    return (
+      <Badge
+        variant="outline"
+        className="shrink-0 border-emerald-500/40 text-[10px] text-emerald-600 dark:text-emerald-400"
+      >
+        已有报告 {done} 份
+      </Badge>
+    );
+  }
+  if (generating) {
+    return (
+      <Badge variant="outline" className="shrink-0 border-sky-500/40 text-[10px] text-sky-600 dark:text-sky-400">
+        正在生成
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="shrink-0 border-rose-500/40 text-[10px] text-rose-600 dark:text-rose-400">
+      暂无报告
+    </Badge>
   );
 }
 

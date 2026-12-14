@@ -39,6 +39,12 @@ func (d *DB) ListReportTreeRows(status, q string) ([]*ReportTreeRow, error) {
 		LEFT JOIN projects p ON p.id = COALESCE(r.project_id, t.project_id)
 		WHERE ($1 = '' OR r.status = $1)
 		  AND ($2 = '' OR t.name ILIKE '%'||$2||'%' OR t.description ILIKE '%'||$2||'%' OR p.name ILIKE '%'||$2||'%')
+		  -- 2026-12-14 用户口径：归档树恒定只列「已收官且产出过漏洞」的任务。
+		  -- 项目级报告不受此限；任务级报告要求所属任务 status=done 且有 findings。
+		  AND (r.scope <> 'task' OR (
+		        t.id IS NOT NULL AND t.status = 'done'
+		        AND EXISTS (SELECT 1 FROM findings f WHERE f.task_id = t.id)
+		      ))
 		ORDER BY r.created_at DESC, r.id DESC`
 	rows, err := d.Query(query, status, q)
 	if err != nil {
@@ -91,6 +97,8 @@ WHERE t.deleted_at IS NULL
   AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.scope='task' AND r.task_ids = t.id)
   -- 只列「产出过漏洞」的任务：没有 findings 的任务没有可重新生成的内容，列了也是噪音。
   AND EXISTS (SELECT 1 FROM findings f WHERE f.task_id = t.id)
+  -- 2026-12-14 用户口径：归档树恒定显示**已收官**的任务；未收官的还没定稿，不进归档。
+  AND t.status = 'done'
 ORDER BY COALESCE(t.project_id, 0), t.id DESC`)
 	if err != nil {
 		return nil, err
