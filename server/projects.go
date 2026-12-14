@@ -924,8 +924,28 @@ func (s *Server) pauseProjectTasks(pid int64) (int, error) {
 		return 0, err
 	}
 	paused := 0
+	// 2026-12-14：排队任务批量落库为暂停。原实现 `if row.Queued ... continue`
+	// 直接跳过，项目暂停后它们仍在 FIFO 里被 dispatcher 拉起，界面上也一直
+	// 显示「排队中」而不是「暂停」。
+	if n, err := s.m.PG().PauseQueuedTasksByProject(pid); err != nil {
+		log.Printf("[project-pause] project %d 批量暂停排队任务失败: %v", pid, err)
+	} else if n > 0 {
+		paused += int(n)
+		log.Printf("[project-pause] project %d 批量暂停 %d 个排队任务", pid, n)
+	}
+	if n := s.m.SyncProjectQueuedPausedInMemory(pid); n > 0 {
+		log.Printf("[project-pause] project %d 内存同步 %d 个排队任务为暂停态", pid, n)
+	}
+
 	for _, row := range rows {
-		if row.Queued || row.Paused || isTerminalStatus(row.Status) {
+		if isTerminalStatus(row.Status) || row.Queued {
+			continue // 终态跳过；排队任务已在上面批量处理
+		}
+		if row.Paused {
+			// 已暂停：只补项目标记（幂等），保证恢复时 ProjectPausedTaskIDs 能查到
+			if err := s.m.PG().MarkTaskPausedByProject(row.ID); err != nil {
+				log.Printf("[project-pause] task %d 补标记失败: %v", row.ID, err)
+			}
 			continue
 		}
 		t, ok := s.m.Task(strconv.FormatInt(row.ID, 10))
@@ -933,7 +953,6 @@ func (s *Server) pauseProjectTasks(pid int64) (int, error) {
 			continue
 		}
 		if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByProject); err != nil {
-			// 「任务已经暂停」也算达成目的（只是标记缺失），补打标记即可。
 			log.Printf("[project-pause] task %d 暂停失败: %v", row.ID, err)
 			continue
 		}
