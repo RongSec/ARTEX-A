@@ -274,21 +274,29 @@ export function ProjectTaskTree({
   }, [byProject, projects, q]);
 
   // 全展开/全收起：一次改完所有可见分组（含「未分组」）。
+  // 首次：默认全收起（保持原行为）。focusTaskId 的展开交给下面独立 effect，
+  // 因为它由父页面异步从 URL 读出，往往晚于 rows 第一次就绪。
   React.useEffect(() => {
     if (collapsedInit.current || rows.length === 0) return;
     collapsedInit.current = true;
-    const all = rows.map((r) => r.key);
-    if (focusTaskId) {
-      // 目标任务所在分组展开，其余保持收起；没有匹配就全收起（维持原行为）。
-      const hit = rows.find((r) => r.tasks.some((t) => t.id === focusTaskId));
-      if (hit) {
-        setCollapsed(new Set(all.filter((k) => k !== hit.key)));
-        const idx = hit.tasks.findIndex((t) => t.id === focusTaskId);
-        if (idx >= 0) setPages({ [hit.key]: Math.floor(idx / pageSize) + 1 });
-        return;
-      }
-    }
-    setCollapsed(new Set(all));
+    setCollapsed(new Set(rows.map((r) => r.key)));
+  }, [rows]);
+
+  // 2026-12-14 P5：?task= 定位。数据或参数任一后到都能触发；
+  // 目标任务分组展开、翻到对应页，并清除该行的收起状态。
+  const focusedOnce = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!focusTaskId || rows.length === 0 || focusedOnce.current === focusTaskId) return;
+    const hit = rows.find((r) => r.tasks.some((t) => String(t.id) === String(focusTaskId)));
+    if (!hit) return; // 数据还没到，等下次 rows 变化
+    focusedOnce.current = focusTaskId;
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      next.delete(hit.key); // 展开目标分组
+      return next;
+    });
+    const idx = hit.tasks.findIndex((t) => String(t.id) === String(focusTaskId));
+    if (idx >= 0) setPages((prev) => ({ ...prev, [hit.key]: Math.floor(idx / pageSize) + 1 }));
   }, [rows, focusTaskId, pageSize]);
 
   const allCollapsed = rows.length > 0 && rows.every((r) => collapsed.has(r.key));
