@@ -39,15 +39,39 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix()
+
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+
+	// 2026-12-15 实测：批删 SQL 每批 ~0.1s，但默认 synchronous=FULL 下 commit 的
+	// fsync 要 20-30s/批（同日测得关闭后 0.03s）——21 万条会跑十几小时。
+	// 清理期间把这条连接的 synchronous 降到 NORMAL（WAL 官方推荐档：断电最多丢最近
+	// 未 checkpoint 的事务、不损坏库；流量属可重删数据可接受），并关掉自动 checkpoint
+	// （统一在收尾做一次）。归还连接前恢复。
+	_, _ = conn.ExecContext(ctx, `PRAGMA synchronous=NORMAL`)
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_autocheckpoint=0`)
+	defer func() {
+		bg, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, _ = conn.ExecContext(bg, `PRAGMA synchronous=FULL`)
+		_, _ = conn.ExecContext(bg, `PRAGMA wal_autocheckpoint=1000`)
+		cancel()
+	}()
+
 	var total int64
 	const batch = 500
 	for {
 		if err := ctx.Err(); err != nil {
 			log.Printf("[traffic-retention] 清理被取消（已删除 %d 条）: %v", total, err)
+			t.finishPrune(conn, total > 0)
 			return total, err
 		}
-		n, more, err := t.pruneBatch(cutoff, keepHosts, batch)
+		n, more, err := t.pruneBatchOn(ctx, conn, cutoff, keepHosts, batch)
 		if err != nil {
+			log.Printf("[traffic-retention] 清理出错（已删除 %d 条）: %v", total, err)
+			t.finishPrune(conn, total > 0)
 			return total, err
 		}
 		total += n
@@ -58,11 +82,48 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 	if total > 0 {
 		log.Printf("[traffic-retention] 清理 %d 天前流量 %d 条（白名单 host %d 个跳过）", days, total, len(keepHosts))
 	}
+	t.finishPrune(conn, total > 0)
 	return total, nil
 }
 
-// pruneBatch 删一批（≤limit 条）并独立提交，返回删除条数与是否可能还有下一批。
-func (t *Traffic) pruneBatch(cutoff int64, keepHosts map[string]bool, limit int) (int64, bool, error) {
+// finishPrune 清理收尾：合并 FTS 墓碑 → incremental_vacuum 回收空闲页 →
+// wal_checkpoint(TRUNCATE) → 回收无引用的 blob 文件。
+// 不调用 t.reclaim()（它按 5 分钟后台预算慢慢跑）：清理接口要立刻看到磁盘占用
+// 下降，这里同步做完；与 reclaim 共用 reclaimChunk（同一套 merge/vacuum 逻辑）。
+func (t *Traffic) finishPrune(conn *sql.Conn, changed bool) {
+	if !changed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	merges := reclaimMergeSteps
+	for i := 0; i < 96; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		t.wmu.Lock()
+		progressed, err := t.reclaimChunk(ctx, conn, &merges)
+		t.wmu.Unlock()
+		if err != nil {
+			log.Printf("[traffic-retention] 收尾（合并/回收页）失败: %v", err)
+			break
+		}
+		if !progressed {
+			break
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		log.Printf("[traffic-retention] WAL 截断失败: %v", err)
+	}
+	t.wmu.Lock()
+	if err := t.gcBlobs(); err != nil {
+		log.Printf("[traffic-retention] 回收 blob 失败: %v", err)
+	}
+	t.wmu.Unlock()
+}
+
+// pruneBatchOn 在指定连接（已设 synchronous=NORMAL / 关自动 checkpoint）上删一批。
+func (t *Traffic) pruneBatchOn(ctx context.Context, conn *sql.Conn, cutoff int64, keepHosts map[string]bool, limit int) (int64, bool, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
@@ -82,7 +143,7 @@ func (t *Traffic) pruneBatch(cutoff int64, keepHosts map[string]bool, limit int)
 	}
 	q += ` LIMIT ?`
 	args = append(args, limit)
-	rows, err := t.db.Query(q, args...)
+	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return 0, false, err
 	}
@@ -101,7 +162,7 @@ func (t *Traffic) pruneBatch(cutoff int64, keepHosts map[string]bool, limit int)
 	if len(ids) == 0 {
 		return 0, false, nil
 	}
-	tx, err := t.db.Begin()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
 	}

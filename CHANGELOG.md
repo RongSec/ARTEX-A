@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [v0.4.27] - 2026-12-15
+
+### 修复：LLM 录制「清理过期」误清全部 raw 报文
+- `storageCleanup` 里对 `BlobCols` 的无条件 `UPDATE ... SET raw_request/raw_response/...=NULL
+  WHERE col IS NOT NULL` 已移除（原来不管是否过期，整表大字段全清）；清理只删过期行。
+
+### 清理空间回收（占用不降）
+- 根因：删行后从未做 FTS 合并 / incremental_vacuum / leaf checkpoint / blob GC，SQLite 文件不缩。
+- `PruneOlderThanCtx` 收尾新增 `finishPrune`：reclaimChunk(FTS merge+incremental_vacuum) →
+  `wal_checkpoint(TRUNCATE)` → `gcBlobs`。
+- 实测：清理后 DB 21.39G→21.02G（-370MB，部分 vacuum 生效），WAL 1.56G→0（TRUNCATE）；
+  freelist 仍 97,254 页（~400MB），还要完整跑完一次收尾。
+
+### 清理速度（未根本解决，已定位根因）
+- 改：prune 用独立连接 `PRAGMA synchronous=NORMAL` + `wal_autocheckpoint=0`，批间提交保留。
+- **实测 commit 仍是瓶颈：500 行一批 commit 写 WAL 161.8MB、21.75s**。不是 fsync（NORMAL 后
+  仍 18s），而是 **FTS5 trigram 全文索引的删除写入放大**（`fts` 语句 0.04s，脏页在 commit 落盘）。
+  磁盘 fdatasync 基准 32.9 MB/s → 折算 ~25-35 行/秒。
+- 待办：要根治需改 FTS 删除策略（如 bulk 清理后重建/跳过 FTS 删除、或把 FTS 独立成可丢弃索引）。
+
 ## [v0.4.26] - 2026-12-15
 
 ### 阅读者阈值 75/85 + 服务端强制

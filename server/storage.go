@@ -186,12 +186,9 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, derr.Error())
 		return
 	}
-	// 大字段单独清空（保留行）：用于 LLM 录制只想留元数据、不留请求体时。
-	if len(target.BlobCols) > 0 {
-		for _, col := range target.BlobCols {
-			_, _ = s.m.pg.ExecContext(ctx, `UPDATE `+target.Table+` SET `+col+`=NULL WHERE `+col+` IS NOT NULL`)
-		}
-	}
+	// 2026-12-15 移除：原来这里会无条件把整张表的 raw_request/raw_response 等
+	// 大字段全部置 NULL（不只是过期行）——「清理过期」会把未过期录制也洗掉。
+	// 清理只删过期行，不动其它行的大字段。
 	s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(deleted, 10)+" 行")
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted})
 }
