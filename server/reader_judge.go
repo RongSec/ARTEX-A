@@ -57,6 +57,14 @@ const readerJudgePrompt = `你是渗透测试平台的【阅读者·裁判】。
 4. 证据不足以下结论时给低分（<40），并在 reason 里写「缺少什么证据」，不要猜。
 5. 判分要能解释：分数落在哪一档，就按那一档的条件逐条对照，reason 里写清满足/不满足。`
 
+// 采纳阈值（2026-12-15 用户口径：原同项目 60 / 跨项目 75 偏低，62-74 这一档
+// 大量无关 pair 被采纳 → 提到同项目 75 / 跨项目 85）。单一来源：judge 返回的
+// threshold、adopt 的服务端校验、触发消息与工具描述都引用这里。
+const (
+	readerThresholdSameProject  = 75
+	readerThresholdCrossProject = 85
+)
+
 // readerJudgeVerdict 是单个候选的判定结果。
 type readerJudgeVerdict struct {
 	CandidateTaskID int64            `json:"candidate_task_id"`
@@ -203,10 +211,10 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 	}
 	// 范围与门槛：同项目 60、跨项目 75（门槛可改，所以只在判定结果里标注，
 	// 不在服务端硬拦——用户明确要求门槛放在提示词里可调）。
-	out.Scope, out.Threshold = "cross_project", 75
+	out.Scope, out.Threshold = "cross_project", readerThresholdCrossProject
 	if at, e1 := s.m.pg.GetTask(taskID); e1 == nil && at != nil && at.ProjectID != nil {
 		if ct, e2 := s.m.pg.GetTask(candID); e2 == nil && ct != nil && ct.ProjectID != nil && *ct.ProjectID == *at.ProjectID {
-			out.Scope, out.Threshold = "same_project", 60
+			out.Scope, out.Threshold = "same_project", readerThresholdSameProject
 		}
 	}
 	if t, err := s.m.pg.GetTask(candID); err == nil && t != nil {
@@ -384,7 +392,7 @@ func normalizeJudgeChains(in []db.ReaderChain, n int) []db.ReaderChain {
 func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 	return wrTool("judge_related_tasks",
 		"阅读者专用：一次判定多个候选，每个候选一个【独立上下文】（发起方摘要 + 该候选摘要），互不影响。"+
-			"返回每个候选的 score(0-100)/reason/overlap/chains，以及 scope/threshold（同项目 60、跨项目 75）；达到该候选 threshold 的用 adopt_related_task 采纳（把 chains/overlap 原样带上），低于的用 dismiss_related_task。"+
+			fmt.Sprintf("返回每个候选的 score(0-100)/reason/overlap/chains，以及 scope/threshold（同项目 %d、跨项目 %d）；达到该候选 threshold 的用 adopt_related_task 采纳（把 chains/overlap 原样带上），低于的用 dismiss_related_task。每个候选必须有结论，不得留 candidate。", readerThresholdSameProject, readerThresholdCrossProject)+
 			"这比逐个 read_task_graph 省很多上下文：不要再用 read_task_graph 读全部候选；只有某个候选裁判说「证据不足」、且你确实需要补证时，才单独读那一张图。",
 		objSchema(map[string]any{
 			"task_id":       strParam("发起方任务 id（本轮图变更消息里的 task_id）"),
@@ -445,8 +453,8 @@ func (s *Server) toolJudgeRelatedTasks() actool.CoreTool {
 			return jsonResult(map[string]any{
 				"task_id":  taskID,
 				"verdicts": verdicts,
-				"note": fmt.Sprintf("每个候选独立判定（%d/%d 成功）。score ≥ verdicts[].threshold（同项目 60 / 跨项目 75）→ adopt_related_task 并带上 chains/overlap；低于门槛 → dismiss_related_task；error 项可单独 read_task_graph 补证。",
-					ok, len(verdicts)),
+				"note": fmt.Sprintf("每个候选独立判定（%d/%d 成功）。score ≥ verdicts[].threshold（同项目 %d / 跨项目 %d）→ adopt_related_task 并带上 chains/overlap；低于门槛 → dismiss_related_task；error 项可单独 read_task_graph 补证；仍失败也必须 dismiss（不许留 candidate）。",
+					ok, len(verdicts), readerThresholdSameProject, readerThresholdCrossProject),
 			})
 		})
 }

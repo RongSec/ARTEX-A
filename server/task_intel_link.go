@@ -613,13 +613,13 @@ func (s *Server) toolAdoptRelatedTask() actool.CoreTool {
 		"阅读者专用：你读完【发起方任务】与【被勾连任务】两边上下文（get_task_graph_digest，读摘要不读全文）后，判定两者相关（同一攻击面/同一资产可复用/同一利用链）时调用。"+
 			"记 decision=adopted，并写一条【方向提示】hint（来源任务+相关性分+重合接口）唤醒发起方规划者。"+
 			"注意：hint 不承载测法（不写请求/参数/凭据），只在发起方一轮上下文里有效；细节由规划者/执行者用 ask_reader 向你下钻。"+
-			"必须给 relevance_score（1-100，读完两张完整图后的判断），没有分数不接受采纳。"+
+			"必须给 relevance_score（1-100，读完两张完整图后的判断），没有分数不接受采纳；低于门槛（同项目<75 / 跨项目<85）服务端拒绝 adopt。"+
 			"无关的候选请用 dismiss_related_task；重复采纳同一对任务是幂等的（不重复写 hint）。",
 		objSchema(map[string]any{
 			"task_id":         strParam("发起方任务 id：本轮图变更消息里的 task_id（要被暴露情报、被唤醒规划者的任务）"),
 			"related_task_id": strParam("被勾连任务 id：情报来源任务（读到的旧任务）"),
 			"reason":          strParam("判定相关的理由：必须写「读到了什么」（如两边都有未授权 /api/user/{id} 且旧任务已验证越权），不能只写「键相同」"),
-			"relevance_score": map[string]any{"type": "integer", "description": "必填：读完两边完整图后的相关性评分 1-100（采纳门槛：同项目 ≥60、跨项目 ≥75，见判定结果的 scope/threshold）。没有分数就不许采纳——档位兜底会把分数写成固定值，审计会失真"},
+			"relevance_score": map[string]any{"type": "integer", "description": "必填：读完两边完整图后的相关性评分 1-100（采纳门槛：同项目 ≥75、跨项目 ≥85，见判定结果的 scope/threshold）。没有分数就不许采纳——档位兜底会把分数写成固定值，审计会失真"},
 			"chains": map[string]any{"type": "array", "description": "读到并确认可迁移的利用链摘要（最多 6 条）。规划者靠它判断值不值得迁移，不靠原始边 id", "items": objSchema(map[string]any{
 				"entry":    strParam("入口，如 GET /api/sso/userinfo"),
 				"steps":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "中间结论，2-4 条短句"},
@@ -662,13 +662,20 @@ func (s *Server) toolAdoptRelatedTask() actool.CoreTool {
 				// 不接受「读完图但说不出相关性」的采纳，也不再用档位兜底：旧逻辑
 				// 会把 strong 写成固定 70，审计里看起来像真打了分（实测 3 条采纳
 				// 只有 1 条真给分）。
-				return actool.Errorf("必须给 relevance_score（1-100）：读完两张完整图后的相关性评分。≥60 才暴露；40-59 可采纳但需说明；<40 请用 dismiss_related_task。档位（strength）不再兜底分数"), nil
+				return actool.Errorf("必须给 relevance_score（1-100）：读完两张完整图后的相关性评分。低于门槛（同项目<75 / 跨项目<85）请用 dismiss_related_task。档位（strength）不再兜底分数"), nil
 			}
 			if score > 100 {
 				score = 100
 			}
-			if score < 40 {
-				return actool.Errorf(fmt.Sprintf("relevance_score=%d 低于最低门槛（40）：同项目要 ≥60、跨项目要 ≥75：不要 adopt。请用 dismiss_related_task 并写明「还缺什么证据」", score)), nil
+			// 2026-12-15 用户口径：门槛 60/75 → 75/85，且服务端硬校验（此前只拦 <40，
+			// 低于门槛的采纳只能靠提示词自觉）。同项目（project_id 相同）=75，其它=85。
+			threshold := readerThresholdCrossProject
+			if rt0, e0 := s.m.pg.GetTask(relatedID); e0 == nil && rt0 != nil && rt0.ProjectID != nil &&
+				tctx.ProjectID > 0 && *rt0.ProjectID == tctx.ProjectID {
+				threshold = readerThresholdSameProject
+			}
+			if score < threshold {
+				return actool.Errorf(fmt.Sprintf("relevance_score=%d 低于采纳门槛 %d（同项目≥%d、跨项目≥%d）：不要 adopt。请用 dismiss_related_task 并写明「还缺什么证据」", score, threshold, readerThresholdSameProject, readerThresholdCrossProject)), nil
 			}
 			relStrength := "medium"
 			if score >= 60 {

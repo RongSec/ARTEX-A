@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [v0.4.26] - 2026-12-15
+
+### 阅读者阈值 75/85 + 服务端强制
+- 采纳阈值：同项目 60 → **75**、跨项目 75 → **85**（常量 `readerThresholdSameProject/CrossProject`）。
+  judge 返回值、触发消息、工具描述、adopt 校验全部引用同一常量。
+- `adopt_related_task` 服务端硬校验：score < 阈值直接拒绝（此前只拦 <40，低分采纳靠模型自觉）。
+- 数据依据：旧阈值下同项目 62-74 分这档 adopted 24 / dismissed 19（噪音带）；≥75 的 79 对保留。
+- reader 默认提示词升级 **V16**（`upgradeReaderPromptV16`，仅替换未编辑过的默认正文）：
+  门槛 75/85 + **候选必须全部出结论（adopt/dismiss 二选一，不许留 candidate）**。
+
+### 清理不再大事务阻塞
+- `traffic.PruneOlderThan` → `PruneOlderThanCtx` + `pruneBatch`：每批 500 条独立小事务提交，
+  wmu 每批释放（原来整段持锁 + 单事务 commit，21 万条卡死启动）；白名单 host 改 SQL 排除。
+- PG 数据集（llm/activity/intercept）清理改 `deleteWherePG` 分批 5000 删除（不再一条大 DELETE）。
+- `storageCleanup` 超时 60s → 10 分钟；autoCleanupIfNeeded 同步支持分批/ctx。
+
+### 实测（用户授权删流量）
+```
+流量 1,929,256 → 1,687,756（删 241,500 条；多次调用，每次被 10min 超时中断后已提交保留）
+health 全程 200、延迟 <1ms（清理不再阻塞服务）
+单次速度：首次 182k/10min(~300/s)，后续 ~23-30/s（SQLite 大表删除慢，10min 上限会断，需多次触发）
+提示词 DB: V16(1573 字符) has_new_th=t has_force=t ✓
+```
+
 ## [v0.4.25] - 2026-12-15
 
 ### 阅读者 / 判官

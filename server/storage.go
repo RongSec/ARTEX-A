@@ -146,7 +146,9 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	if keep == 0 {
 		keep = 0 // 0 = 全清
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	// 2026-12-15：改分批提交后 21 万条流量清理要几分钟；给 10 分钟预算（ctx 取消时
+	// 已提交的批次保留，返回 deleted 与错误）。
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
 	// 2026-12-15：Dir 型（流量）此前走 `DELETE FROM ` 空表名直接 SQL 报错——
@@ -162,7 +164,7 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 		if days == 0 {
 			days = 36500 // 0=全清：PruneOlderThan 只吃正数天数，100 年等效全删
 		}
-		n, err := tr.PruneOlderThan(days, s.trafficKeepHosts())
+		n, err := tr.PruneOlderThanCtx(ctx, days, s.trafficKeepHosts())
 		if err != nil {
 			writeErr(w, 500, "清理流量失败: "+err.Error())
 			return
@@ -172,23 +174,17 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 2026-12-15：PG 侧同样改分批小事务删（每批 5000），避免一条大 DELETE 长事务。
 	var deleted int64
+	var derr error
 	if keep == 0 {
-		res, err := s.m.pg.ExecContext(ctx, `DELETE FROM `+target.Table)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		deleted, _ = res.RowsAffected()
+		deleted, derr = s.deleteWherePG(ctx, target.Table, target.TSCol, time.Time{}, true, storageDeleteBatch)
 	} else {
-		cutoff := time.Now().AddDate(0, 0, -keep)
-		res, err := s.m.pg.ExecContext(ctx,
-			`DELETE FROM `+target.Table+` WHERE `+target.TSCol+` < $1`, cutoff)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		deleted, _ = res.RowsAffected()
+		deleted, derr = s.deleteWherePG(ctx, target.Table, target.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
+	}
+	if derr != nil {
+		writeErr(w, 500, derr.Error())
+		return
 	}
 	// 大字段单独清空（保留行）：用于 LLM 录制只想留元数据、不留请求体时。
 	if len(target.BlobCols) > 0 {
@@ -210,6 +206,38 @@ func (s *Server) trafficKeepHosts() map[string]bool {
 		}
 	}
 	return keep
+}
+
+// storageDeleteBatch 是 PG 分批删除每批行数。
+const storageDeleteBatch = 5000
+
+// deleteWherePG 分批删除（每批独立语句/事务，避免大 DELETE 长事务锁表）。
+// all=true 删除全表（keep=0 全清）；否则按 tsCol < cutoff 删。
+func (s *Server) deleteWherePG(ctx context.Context, table, tsCol string, cutoff time.Time, all bool, batch int) (int64, error) {
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		var res sql.Result
+		var err error
+		if all {
+			res, err = s.m.pg.ExecContext(ctx,
+				`DELETE FROM `+table+` WHERE ctid IN (SELECT ctid FROM `+table+` LIMIT $1)`, batch)
+		} else {
+			res, err = s.m.pg.ExecContext(ctx,
+				`DELETE FROM `+table+` WHERE ctid IN (SELECT ctid FROM `+table+` WHERE `+tsCol+` < $1 LIMIT $2)`, cutoff, batch)
+		}
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < int64(batch) {
+			break
+		}
+	}
+	return total, nil
 }
 
 // storageKeepDays 读某类数据的保留天数（默认 30）。
@@ -368,17 +396,13 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 			if tr == nil {
 				continue
 			}
-			if n, err := tr.PruneOlderThan(keep, s.trafficKeepHosts()); err == nil && n > 0 {
+			if n, err := tr.PruneOlderThanCtx(ctx, keep, s.trafficKeepHosts()); err == nil && n > 0 {
 				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 条（水位触发）")
 			}
 			continue
 		}
-		cutoff := time.Now().AddDate(0, 0, -keep)
-		res, err := s.m.pg.ExecContext(ctx, `DELETE FROM `+tbl.Table+` WHERE `+tbl.TSCol+` < $1`, cutoff)
-		if err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（水位触发）")
-			}
+		if n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch); err == nil && n > 0 {
+			s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（水位触发）")
 		}
 	}
 }

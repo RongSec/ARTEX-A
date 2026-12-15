@@ -425,16 +425,19 @@ func renderReaderAnchorMessage(a readerAnchor, now time.Time) string {
 		readerLinkMinScoreSameProject, readerLinkMinScoreCrossProject)
 	for _, c := range a.Cands {
 		scope := "跨项目"
-		threshold := 75
+		threshold := readerThresholdCrossProject
 		if c.ProjectID == a.ProjectID {
-			scope, threshold = "同项目", 60
+			scope, threshold = "同项目", readerThresholdSameProject
 		}
 		fmt.Fprintf(&b, "\n- task#%d %s（%s，%s，采纳门槛 %d，命中 %d 条）：%s",
 			c.TaskID, clipText(c.TaskName, 40), c.ScoreParts, scope, threshold, c.HitCount, renderCandidateHits(c.Hits, 4))
 	}
 	fmt.Fprintf(&b, "\n\n判定方式：对每个候选 judge_related_tasks(task_id=%d, candidate_ids=[...]) 一次判完；"+
-		"裁判会读两边完整图并给 0-100 分。门槛：同项目 ≥60 采纳、跨项目 ≥75 采纳。"+
-		"采纳必须带 task_id=%d（hint 落到这个任务上）。不要再调 request_reader_links 现查候选。", a.TaskID, a.TaskID)
+		"裁判会读两边完整图并给 0-100 分。门槛：同项目 ≥%d 采纳、跨项目 ≥%d 采纳。"+
+		"采纳必须带 task_id=%d（hint 落到这个任务上）。"+
+		"★本轮每个候选都必须有结论（adopt_related_task 或 dismiss_related_task 二选一），不许留在 candidate；"+
+		"判官 error 的候选先重试一次，仍失败也要 dismiss 并写明理由。不要再调 request_reader_links 现查候选。",
+		a.TaskID, readerThresholdSameProject, readerThresholdCrossProject, a.TaskID)
 	return b.String()
 }
 
