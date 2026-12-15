@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [v0.4.28] - 2026-12-16
+
+### 发现页：复测并发设置 + 复测队列 + 进度条（用户 2026-12-15 要求）
+- 新 finding 状态 **`retest_pending`（待复测）**（db.ValidFindingStatus / status.ts label「待复测」/ 发现表与详情
+  页状态下拉、批量标记都含该选项）。
+- 标记为待复测 → 进入队列：后台 worker `runFindingRetestQueue`（3s tick）取 `status='retest_pending'` 且无进行中
+  复测的 finding，**并发上限 = setting `finding_retest_concurrency`**（默认 2，1..20），走与单条复测相同的
+  `launchFindingRetest`（`startFindingRetest` 重构出该 helper 复用）。
+- 复测结束：`FinishFindingRetest` — verdict=fixed → fixed；否则若仍是 retest_pending → 回退 `findings.retest_prev_status`
+  （入队时记录，`RememberRetestPrevStatus`；缺省 pending），避免停在待复测被反复捞起。新增列迁移
+  `EnsureFindingRetestQueueSchema`（`ALTER TABLE findings ADD COLUMN IF NOT EXISTS retest_prev_status`）。
+- 进度：settings `finding_retest_queue_batch`={total,done}；入队（patch + batch-status）total+=n（上轮 done>=total 开新轮），
+  finishRetest 后 done+=1；`GET /api/exploration/findings/retest-queue` → {concurrency,waiting,running,batch_total,batch_done}。
+- 发现页顶部（统计卡上方）新增横条：并发输入框（保存 `PUT /api/settings finding_retest_concurrency`）+
+  进度条 + 「已复测 x/y（%）· 待复测 a · 进行中 b」，3s 轮询。
+- 实现验证：mark 894 → waiting=1 → 6s 内 worker 启动(running=1, 会话1531, verdict reproduced) → 结束回退
+  pending/prev 清空；batch mark 891,890 → total=3, running=2(并发2), waiting=1；done 1→2→3；三题全 reproduced
+  回退 pending。UI 浏览器实测顶部条「复测队列 并发 已复测 0/3（0%）· 待复测 1 · 进行中 2」与「待复测」选项可见。
+
+## [v0.4.29] - 2026-12-16
+
+### FTS 清理速度根治（拆两半）
+- **prune 不再逐行删 ex_fts**：`deleteWhereNoFTS`（仅删 exchange_bodies/blob_refs/exchanges）。
+  实测只删 FTS 500 行 commit 15s/WAL+157MB（FTS5 trigram 写放大），不动 FTS 只删其余 0.54s/+1.3MB。
+  实测 prune 22516 条从 20+ 分钟 → **<20s**。
+- prune 结束后 **`RebuildFTSAsync`** 后台整表重建 ex_fts：DROP+重建（ftsSchema）+按 rowid 2 万/段
+  INSERT SELECT（exchanges JOIN exchange_bodies，按 content_type 过滤 text/json/xml/js）；atomic 防并发。
+  （重建期间旧索引被删，搜索降级；完成日志 `[traffic-fts] 重建完成`）
+- v0.4.29 实测：`清理 7 天前流量 22516 条` 完成、响应 `{deleted:22516, ok:true}`；
+  **重建是否完成/日志 需下一轮确认**（发版时后台仍在跑，WAL 仍在涨）。
+
 ## [v0.4.27] - 2026-12-15
 
 ### 修复：LLM 录制「清理过期」误清全部 raw 报文

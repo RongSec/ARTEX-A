@@ -425,6 +425,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// 导入数据库（库里已有非空值就不动）。必须在下面的 LoadSettings 之前跑，
 	// 否则本次启动读到的还是旧值。
 	pg.SeedSecretsFromEnv()
+	if err := pg.EnsureFindingRetestQueueSchema(); err != nil {
+		log.Printf("[retest] 迁移 retest_prev_status 列失败（忽略）: %v", err)
+	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)

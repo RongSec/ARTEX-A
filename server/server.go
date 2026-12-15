@@ -331,6 +331,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 启动恢复：补发未完成漏洞报告 + 清理中断的报告 job（2026-12-03）。
 	go s.reviveReporterBacklog()
 	go s.sweepStaleReportJobs()
+	go s.runFindingRetestQueue() // 2026-12-15 复测队列 worker（待复测 → 按并发复测）
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定
@@ -907,6 +908,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
+	mux.HandleFunc("GET /api/exploration/findings/retest-queue", s.findingRetestQueueStats)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
 	// T17 批量状态：字面段 batch-status 与 /{id} 模式在方法+路径上双隔离
 	//（照 :801 findings/retests/active 先例），注册位置无先后依赖。
@@ -2744,6 +2746,9 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "bad status: "+*body.Status)
 			return
 		}
+		if *body.Status == db.FindingRetestPending {
+			_ = s.m.pg.RememberRetestPrevStatus(r.Context(), id)
+		}
 		// 走带通知的版本：状态更新与「状态变更推送事件」在同一事务里落库，
 		// 避免出现状态已改而推送事件丢失的窗口。事件登记失败不影响状态更新，
 		// 所以只记日志、不向调用方报错。
@@ -2758,6 +2763,9 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if !notified && from != *body.Status {
 			log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, *body.Status)
+		}
+		if *body.Status == db.FindingRetestPending && from != db.FindingRetestPending {
+			s.retestQueueEnqueued(1)
 		}
 	}
 	if body.Severity != nil {
@@ -3798,6 +3806,7 @@ func (s *Server) settingsPayload() map[string]any {
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
 		"noa_compaction":             s.m.NoaCompactionEnabled(),
+		"finding_retest_concurrency": s.findingRetestConcurrency(), // 复测队列并发（默认 2，1..20）
 		"noa_context_limit":          s.m.pg.GetInt(settingNoaContextLimit, 0),
 		"noa_nudge_max_pct":          s.m.pg.GetFloat(settingNoaNudgeMaxPct, 0),
 		"noa_preserve_recent_tokens": s.m.pg.GetInt(settingNoaPreserveTokens, 0),
@@ -3883,10 +3892,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 2026-12-14 P7：noa 可调参数。指针=不改；0=回落 norma 默认。
-		NoaContextLimit     *int     `json:"noa_context_limit"`
-		NoaNudgeMaxPct      *float64 `json:"noa_nudge_max_pct"`
-		NoaPreserveTokens   *int     `json:"noa_preserve_recent_tokens"`
-		NoaMinCompressRange *int     `json:"noa_min_compress_range"`
+		FindingRetestConcurrency *int     `json:"finding_retest_concurrency"` // 复测队列并发 1..20
+		NoaContextLimit          *int     `json:"noa_context_limit"`
+		NoaNudgeMaxPct           *float64 `json:"noa_nudge_max_pct"`
+		NoaPreserveTokens        *int     `json:"noa_preserve_recent_tokens"`
+		NoaMinCompressRange      *int     `json:"noa_min_compress_range"`
 		// 2026-12-15：流量保留天数已并入存储管理（storage_keep_days_traffic），
 		// 这里只保留「永久保留 host」白名单。
 		TrafficKeepHosts *string `json:"traffic_keep_hosts"`
@@ -3922,6 +3932,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 2026-12-14 P7：noa 参数落库，负数/越界直接拒绝；0 = 回落默认。
+	if req.FindingRetestConcurrency != nil {
+		v := *req.FindingRetestConcurrency
+		if v < 1 || v > maxFindingRetestConcurrency {
+			writeErr(w, 400, "finding_retest_concurrency 需在 1~20 之间")
+			return
+		}
+		if err := s.m.pg.SetInt(settingFindingRetestConcurrency, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if req.NoaContextLimit != nil {
 		v := *req.NoaContextLimit
 		if v < 0 || v > 2_000_000 {

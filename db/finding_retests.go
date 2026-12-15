@@ -238,6 +238,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	if finalStatus == "completed" && verdict == "fixed" {
+		_, _ = tx.Exec(`UPDATE findings SET retest_prev_status='' WHERE id=$1`, findingID)
 		// 走带通知的版本，与人工在详情页改状态共用同一套语义。
 		//
 		// 此前这里是裸的 UPDATE：复测判「已修复」时状态确实变了，但配了
@@ -250,6 +251,21 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
 			return err
 		}
+	} else {
+		// 2026-12-15 复测队列：入队时记了 retest_prev_status。结论不是「已修复」（含 reproduced/
+		// inconclusive/失败/中断）时回退到入队前状态（缺省 pending），否则会一直停在
+		// retest_pending 被队列反复捞起。
+		var cur, prev string
+		_ = tx.QueryRow(`SELECT status, COALESCE(retest_prev_status,'') FROM findings WHERE id=$1`, findingID).Scan(&cur, &prev)
+		if cur == FindingRetestPending {
+			if prev == "" {
+				prev = FindingPending
+			}
+			if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, prev); err != nil {
+				return err
+			}
+		}
+		_, _ = tx.Exec(`UPDATE findings SET retest_prev_status='' WHERE id=$1`, findingID)
 	}
 	return tx.Commit()
 }
@@ -257,4 +273,55 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 func (d *DB) RecoverFindingRetests() error {
 	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='服务重启，复测已中断，请重新发起', finished_at=now() WHERE status IN ('pending','running')`)
 	return err
+}
+
+// ---------- 2026-12-15 复测队列（发现页「待复测」→ 并发复测） ----------
+
+// EnsureFindingRetestQueueSchema 迁移：记录入队前状态（复测结束回退用）。
+func (d *DB) EnsureFindingRetestQueueSchema() error {
+	_, err := d.Exec(`ALTER TABLE findings ADD COLUMN IF NOT EXISTS retest_prev_status TEXT NOT NULL DEFAULT ''`)
+	return err
+}
+
+// RememberRetestPrevStatus 在把 finding 标为「待复测」前记下原状态（已待复测则不变）。
+func (d *DB) RememberRetestPrevStatus(ctx context.Context, id int64) error {
+	_, err := d.ExecContext(ctx, `UPDATE findings SET retest_prev_status = CASE WHEN status <> 'retest_pending' THEN status ELSE retest_prev_status END WHERE id=$1`, id)
+	return err
+}
+
+// ListRetestPendingFindings 取待复测队列：状态=待复测、且没有进行中的复测，按 id 先入先出。
+func (d *DB) ListRetestPendingFindings(ctx context.Context, limit int) ([]int64, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT f.id FROM findings f
+		WHERE f.status='retest_pending'
+		  AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.finding_id=f.id AND r.status IN ('pending','running'))
+		ORDER BY f.id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// RetestQueueCounts 队列统计：waiting=待复测且无进行中复测；running=进行中的复测数。
+func (d *DB) RetestQueueCounts(ctx context.Context) (waiting, running int, err error) {
+	if err = d.QueryRowContext(ctx, `SELECT count(*) FROM findings f
+		WHERE f.status='retest_pending'
+		  AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.finding_id=f.id AND r.status IN ('pending','running'))`).Scan(&waiting); err != nil {
+		return 0, 0, err
+	}
+	if err = d.QueryRowContext(ctx, `SELECT count(*) FROM finding_retests WHERE status IN ('pending','running')`).Scan(&running); err != nil {
+		return 0, 0, err
+	}
+	return waiting, running, nil
 }

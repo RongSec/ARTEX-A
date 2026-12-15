@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -66,12 +67,18 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 		if err := ctx.Err(); err != nil {
 			log.Printf("[traffic-retention] 清理被取消（已删除 %d 条）: %v", total, err)
 			t.finishPrune(conn, total > 0)
+			if total > 0 {
+				t.RebuildFTSAsync()
+			}
 			return total, err
 		}
 		n, more, err := t.pruneBatchOn(ctx, conn, cutoff, keepHosts, batch)
 		if err != nil {
 			log.Printf("[traffic-retention] 清理出错（已删除 %d 条）: %v", total, err)
 			t.finishPrune(conn, total > 0)
+			if total > 0 {
+				t.RebuildFTSAsync()
+			}
 			return total, err
 		}
 		total += n
@@ -83,6 +90,9 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 		log.Printf("[traffic-retention] 清理 %d 天前流量 %d 条（白名单 host %d 个跳过）", days, total, len(keepHosts))
 	}
 	t.finishPrune(conn, total > 0)
+	if total > 0 {
+		t.RebuildFTSAsync()
+	}
 	return total, nil
 }
 
@@ -173,7 +183,7 @@ func (t *Traffic) pruneBatchOn(ctx context.Context, conn *sql.Conn, cutoff int64
 		ph[i] = "?"
 		dargs[i] = id
 	}
-	n, err := t.deleteWhere(tx, `id IN (`+strings.Join(ph, ",")+`)`, dargs...)
+	n, err := t.deleteWhereNoFTS(tx, `id IN (`+strings.Join(ph, ",")+`)`, dargs...)
 	if err != nil {
 		return 0, false, err
 	}
@@ -211,4 +221,102 @@ func (t *Traffic) pruneOldBlobs(retention time.Duration) (int, error) {
 		return nil
 	})
 	return removed, err
+}
+
+// deleteWhereNoFTS 与 deleteWhere 相同，但不删 ex_fts（2026-12-15）。
+//
+// 原因（实测）：FTS5 trigram 全文索引逐行删除的写放大 ~310KB WAL/行——
+//   - 只删 ex_fts 500 行：commit 15.4s、WAL +157MB；
+//   - 只删 bodies/blob_refs/exchanges 500 行：0.54s、WAL +1.3MB。
+//
+// 所以 prune 不再逐行删 FTS，改为整批删完后后台重建索引（RebuildFTSAsync）。
+// 注意：这里跳过 FTS 后，在重建完成前 ex_fts 里还留着被删行的索引项（rowid 已不在
+// exchanges 中，搜索走 rowid IN (SELECT rowid FROM ex_fts ...) 过滤，不会命中）；
+// 重建完成后一致。
+func (t *Traffic) deleteWhereNoFTS(tx *sql.Tx, where string, args ...any) (int64, error) {
+	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("删除正文: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("删除 blob 引用: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
+	if err != nil {
+		return 0, fmt.Errorf("删除索引行: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// RebuildFTSAsync 后台整表重建 ex_fts（trigram 全文索引）。
+// 从 exchanges + exchange_bodies（req_head/req_body/resp_head/resp_body）按 rowid
+// 分段 INSERT（每段 2 万行一个事务），顺序写比逐行删除快一个数量级（实测 2000 条
+// 正文建索引 ~1.6s）。同一时刻只允许一个重建。
+func (t *Traffic) RebuildFTSAsync() {
+	if !t.fts {
+		return
+	}
+	if !t.ftsRebuild.CompareAndSwap(false, true) {
+		return
+	}
+	t.reaping.Go(func() {
+		defer t.ftsRebuild.Store(false)
+		if err := t.rebuildFTS(); err != nil {
+			log.Printf("[traffic-fts] 重建失败: %v", err)
+		}
+	})
+}
+
+func (t *Traffic) rebuildFTS() error {
+	ctx := context.Background()
+	start := time.Now()
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, _ = conn.ExecContext(ctx, `PRAGMA synchronous=NORMAL`)
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_autocheckpoint=1000`)
+
+	t.wmu.Lock()
+	_, err = conn.ExecContext(ctx, `DROP TABLE IF EXISTS ex_fts`)
+	if err == nil {
+		_, err = conn.ExecContext(ctx, ftsSchema)
+	}
+	t.wmu.Unlock()
+	if err != nil {
+		return fmt.Errorf("重建 FTS 表: %w", err)
+	}
+	var maxRow int64
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0) FROM exchanges`).Scan(&maxRow); err != nil {
+		return err
+	}
+	const step = 20000
+	var last, total int64
+	for last < maxRow {
+		hi := last + step
+		t.wmu.Lock()
+		res, ierr := conn.ExecContext(ctx, `INSERT INTO ex_fts(rowid, content)
+			SELECT e.rowid,
+			  e.url || char(10) || COALESCE(b.req_head,'') || char(10) || COALESCE(CAST(b.req_body AS TEXT),'') || char(10) ||
+			  COALESCE(b.resp_head,'') || char(10) || COALESCE(CAST(b.resp_body AS TEXT),'')
+			FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id
+			WHERE e.rowid > ? AND e.rowid <= ?
+			  AND (e.content_type LIKE 'text/%' OR e.content_type LIKE '%json%' OR e.content_type LIKE '%xml%' OR e.content_type LIKE '%javascript%')`,
+			last, hi)
+		t.wmu.Unlock()
+		if ierr != nil {
+			return fmt.Errorf("重建 FTS 段 %d..%d: %w", last, hi, ierr)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total += n
+		}
+		last = hi
+		if (last/step)%10 == 0 && last > 0 {
+			log.Printf("[traffic-fts] 重建中 rowid<=%d 已索引 %d 条（%.0fs）", last, total, time.Since(start).Seconds())
+		}
+	}
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	log.Printf("[traffic-fts] 重建完成：索引 %d 条，耗时 %.0fs", total, time.Since(start).Seconds())
+	return nil
 }

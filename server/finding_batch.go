@@ -71,6 +71,12 @@ func (s *Server) findingsBatchStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	updated := []int64{}
 	notFound := append([]string{}, invalid...)
+	enqueued := 0
+	if req.Status == db.FindingRetestPending {
+		for _, id := range ids {
+			_ = s.m.pg.RememberRetestPrevStatus(r.Context(), id)
+		}
+	}
 	for _, id := range ids {
 		from, found, notified, err := s.m.pg.SetFindingStatusWithNotify(r.Context(), id, req.Status)
 		if err != nil {
@@ -84,7 +90,13 @@ func (s *Server) findingsBatchStatus(w http.ResponseWriter, r *http.Request) {
 		if !notified && from != req.Status {
 			log.Printf("[notify] 批量状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, req.Status)
 		}
+		if req.Status == db.FindingRetestPending && from != db.FindingRetestPending {
+			enqueued++
+		}
 		updated = append(updated, id)
+	}
+	if enqueued > 0 {
+		s.retestQueueEnqueued(enqueued)
 	}
 	writeJSON(w, 200, map[string]any{"updated": updated, "not_found": notFound})
 }

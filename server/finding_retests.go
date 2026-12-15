@@ -88,42 +88,51 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	retest, _, created, code, err := s.launchFindingRetest(r.Context(), f, req.Notes)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, code, err.Error())
 		return
 	}
+	if created {
+		code = http.StatusAccepted
+	} else {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
+}
+
+// launchFindingRetest 校验 + 创建复测 + 启动会话。HTTP 单条复测与复测队列共用；
+// 失败时 code 是建议的 HTTP 状态码。
+func (s *Server) launchFindingRetest(ctx context.Context, f *db.DBFinding, notes string) (*db.FindingRetest, *db.Conversation, bool, int, error) {
+	pg := s.m.pg
+	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		return nil, nil, false, 500, err
+	}
 	if a == nil || !a.Enabled {
-		writeErr(w, 409, "漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
-		return
+		return nil, nil, false, 409, errors.New("漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
 	}
 	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
 		t, err := pg.GetTool(key)
 		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
+			return nil, nil, false, 500, err
 		}
 		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
-			writeErr(w, 409, "请为复测 Agent 启用并绑定工具："+key)
-			return
+			return nil, nil, false, 409, errors.New("请为复测 Agent 启用并绑定工具：" + key)
 		}
 	}
 	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
-		return
+		return nil, nil, false, 503, errors.New(s.chatUnavailableReason())
 	}
 	if s.ctx.Err() != nil {
-		writeErr(w, 503, "服务正在停止")
-		return
+		return nil, nil, false, 503, errors.New("服务正在停止")
 	}
-	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
+	retest, conv, created, err := pg.CreateFindingRetest(ctx, f.ID, notes)
 	if errors.Is(err, sql.ErrNoRows) {
-		writeErr(w, 404, "finding not found")
-		return
+		return nil, nil, false, 404, errors.New("finding not found")
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		return nil, nil, false, 500, err
 	}
 	if created {
 		busyKey := s.convBusyKey(conv.ID)
@@ -132,11 +141,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		s.chatMu.Unlock()
 		s.runConversation(conv, retest.InitialMessage(), busyKey)
 	}
-	code := http.StatusOK
-	if created {
-		code = http.StatusAccepted
-	}
-	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
+	return retest, conv, created, http.StatusOK, nil
 }
 
 // Both tools derive the finding from server-owned conversation context. Tool
@@ -244,5 +249,8 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
 	}
+	// 复测队列进度（仅当当前有 batch 时累加）。
+	s.retestQueueFinished(1)
 }

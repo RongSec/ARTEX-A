@@ -882,6 +882,11 @@ export const api = {
     ),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
+  // 2026-12-15 复测队列：并发设置/进度条数据（发现页顶部轮询）。
+  retestQueue: () =>
+    get<{ concurrency: number; waiting: number; running: number; batch_total: number; batch_done: number }>(
+      "/exploration/findings/retest-queue",
+    ),
   startFindingRetest: (id: string, notes: string) =>
     post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
       notes,

@@ -525,7 +525,8 @@ export type FindingStatus =
   | "false_positive"
   | "ignored"
   | "duplicate"
-  | "risk_accepted";
+  | "risk_accepted"
+  | "retest_pending";
 
 // FindingAsset 是一个漏洞绑定的资产(已在后端预渲染 label)。
 export interface FindingAsset {
@@ -1041,6 +1042,8 @@ export interface TrafficHost {
 
 // ---- App settings (runtime toggles) ----
 export interface Settings {
+  /** 2026-12-15 复测队列并发（1..20，默认 2）。 */
+  finding_retest_concurrency?: number;
   traffic_capture: boolean;
   /** 白名单 host 逗号分隔（保留天数统一在存储管理 → storage_keep_days_traffic）。 */
   traffic_keep_hosts?: string;

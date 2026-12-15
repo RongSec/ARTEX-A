@@ -156,6 +156,8 @@ type Traffic struct {
 	// reclaiming keeps a single background reclamation in flight. Concurrent ones
 	// would only contend for wmu, never finish sooner.
 	reclaiming atomic.Bool
+	// 2026-12-15：prune 跳过 FTS 逐行删除后，后台重建全文索引只允许一个在跑。
+	ftsRebuild atomic.Bool
 	// closed is shut by Close so a reclamation abandons its remaining budget
 	// instead of holding shutdown open for minutes. Nil on the zero value, which
 	// stopping() treats as "not closing".

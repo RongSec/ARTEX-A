@@ -160,6 +160,12 @@ export default function FindingsPage() {
   const [groupFindings, setGroupFindings] = React.useState<Record<string, GroupFindingsState>>({});
   const [total, setTotal] = React.useState(0);
   const [stats, setStats] = React.useState<FindingStats>(EMPTY_STATS);
+  // 2026-12-15 复测队列：并发设置 + 进度（顶部条，每 3s 轮询）。
+  const [retestQueue, setRetestQueue] = React.useState<{
+    concurrency: number; waiting: number; running: number; batch_total: number; batch_done: number;
+  } | null>(null);
+  const [retestConcDraft, setRetestConcDraft] = React.useState("");
+  const [retestConcSaving, setRetestConcSaving] = React.useState(false);
   const [statsLoaded, setStatsLoaded] = React.useState(false);
   const [preferencesHydrated, setPreferencesHydrated] = React.useState(false);
   const [page, setPage] = React.useState(1);
@@ -207,6 +213,44 @@ export default function FindingsPage() {
       clearTimeout(timer);
     };
   }, []);
+
+  // 2026-12-15 复测队列轮询：顶部进度条（并发/待复测/进行中/本轮进度）。
+  React.useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshQueue() {
+      try {
+        const q = await api.retestQueue();
+        if (!disposed) {
+          setRetestQueue(q);
+          setRetestConcDraft((d) => (d === "" ? String(q.concurrency) : d));
+        }
+      } catch {
+        /* 队列条数据失败不弹错，下一轮再试 */
+      } finally {
+        if (!disposed) timer = setTimeout(() => void refreshQueue(), 3000);
+      }
+    }
+    void refreshQueue();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  const saveRetestConcurrency = React.useCallback(() => {
+    const n = Number(retestConcDraft);
+    if (!Number.isFinite(n) || n < 1 || n > 20) {
+      toast.error("复测并发需在 1~20 之间");
+      return;
+    }
+    setRetestConcSaving(true);
+    api
+      .setSettings({ finding_retest_concurrency: Math.trunc(n) })
+      .then(() => toast.success(`复测并发已设为 ${Math.trunc(n)}`))
+      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+      .finally(() => setRetestConcSaving(false));
+  }, [retestConcDraft]);
 
   React.useEffect(() => {
     const raw = getLocalStorageValue(FINDING_LIST_PREFERENCE_KEY);
@@ -983,6 +1027,46 @@ export default function FindingsPage() {
         </Tabs>
       </div>
       <div className="flex flex-1 flex-col gap-4 md:gap-6">
+        {/* 2026-12-15 复测队列：并发设置 + 进度条。标记「待复测」的漏洞入队，按并发依次复测。 */}
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/30 px-3 py-2 text-sm">
+          <span className="font-medium whitespace-nowrap">复测队列</span>
+          <label className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-muted-foreground">并发</span>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              className="h-7 w-16 rounded-md border bg-background px-2 text-sm tabular-nums"
+              value={retestConcDraft}
+              disabled={retestConcSaving}
+              onChange={(e) => setRetestConcDraft(e.target.value)}
+              onBlur={saveRetestConcurrency}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") saveRetestConcurrency();
+              }}
+              aria-label="复测并发"
+            />
+          </label>
+          {(() => {
+            const total = retestQueue?.batch_total ?? 0;
+            const done = retestQueue?.batch_done ?? 0;
+            const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+            return (
+              <>
+                <div className="h-2 min-w-24 flex-1 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-violet-500 transition-all"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <span className="text-muted-foreground tabular-nums whitespace-nowrap">
+                  已复测 {done}/{total}（{pct}%） · 待复测 {retestQueue?.waiting ?? 0} · 进行中{" "}
+                  {retestQueue?.running ?? 0}
+                </span>
+              </>
+            );
+          })()}
+        </div>
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
           {statCards.map((stat) => {
             const StatIcon = stat.icon;

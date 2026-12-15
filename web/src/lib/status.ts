@@ -66,6 +66,7 @@ const severity: Record<string, StatusMeta> = {
 const finding: Record<string, StatusMeta> = {
   pending: { label: "待处理", tone: "amber" },
   in_progress: { label: "处理中", tone: "blue" },
+  retest_pending: { label: "待复测", tone: "violet" },
   confirmed: { label: "已确认", tone: "red" },
   resolved: { label: "已处理", tone: "green" },
   fixed: { label: "已修复", tone: "green" },

@@ -52,13 +52,16 @@ const (
 	FindingIgnored       = "ignored"        // 忽略
 	FindingDuplicate     = "duplicate"      // 重复
 	FindingRiskAccepted  = "risk_accepted"  // 风险接受
+	// 2026-12-15 复测队列：标记为待复测 → 队列按并发自动复测（复测完回退原状态或 fixed）。
+	FindingRetestPending = "retest_pending" // 待复测
 )
 
 // ValidFindingStatus reports whether s is a known triage state.
 func ValidFindingStatus(s string) bool {
 	switch s {
 	case FindingPending, FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed,
-		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted:
+		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted,
+		FindingRetestPending:
 		return true
 	}
 	return false

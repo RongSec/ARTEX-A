@@ -29,6 +29,7 @@ const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 const FINDING_STATUSES: FindingStatus[] = [
   "pending",
   "in_progress",
+  "retest_pending",
   "confirmed",
   "resolved",
   "fixed",
