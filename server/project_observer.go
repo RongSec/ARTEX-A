@@ -596,7 +596,7 @@ func (s *Server) seedReaderAgent() {
 	if exist, _ := s.m.pg.GetAgentByKey("reader"); exist != nil {
 		return
 	}
-	a, err := s.m.pg.CreateAgent("reader", "跨项目阅读者",
+	a, err := s.m.pg.CreateAgent("reader", "阅读者",
 		"跨项目阅读者：项目内视角称「跨任务阅读者」（图变更触发），跨项目视角称「跨项目阅读者」（定时触发），共用一个 agent、一条双条件触发器。读全项目投影/单任务图、写项目洞察、必要时提醒任务；定时读跨项目资产信号、写跨项目洞察。")
 	if err != nil {
 		log.Printf("[reader] 创建 agent 失败: %v", err)
@@ -824,7 +824,7 @@ func (s *Server) reconcileReaderAgentNames() {
 	if pg == nil {
 		return
 	}
-	const flag = "reader_agent_names_v8"
+	const flag = "reader_agent_names_v9"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -837,8 +837,9 @@ func (s *Server) reconcileReaderAgentNames() {
 	}{
 		{"observer", "跨任务观察者", "跨任务阅读者",
 			"项目级跨任务观察：项目探索图变更时自动触发，读全项目投影，把可借鉴处写成项目洞察、必要时提醒相关任务。默认惰性（项目未开观察者开关时不触发）。", observerDesc},
-		{"reader", "统一阅读者", "跨项目阅读者",
+		{"reader", "统一阅读者", "阅读者",
 			"统一阅读者：项目内观察(图变更触发)与跨项目串联(定时触发)共用一个 agent、一条双条件触发器。读全项目投影/单任务图、写项目洞察、必要时提醒任务；定时读跨项目资产信号、写跨项目洞察。", readerDesc},
+		{"reader", "跨项目阅读者", "阅读者", readerDesc, readerDesc},
 	} {
 		a, err := pg.GetAgentByKey(r.key)
 		if err != nil || a == nil || a.Name != r.oldName {

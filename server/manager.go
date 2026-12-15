@@ -328,9 +328,9 @@ const (
 	settingNoaNudgeMaxPct      = "noa_nudge_max_pct"
 	settingNoaPreserveTokens   = "noa_preserve_recent_tokens"
 	settingNoaMinCompressRange = "noa_min_compress_range"
-	// 2026-12-14 P10：流量保留天数（0=不清理；默认 30）。
-	settingTrafficRetentionDays = "traffic_retention_days"
-	settingTrafficKeepHosts     = "traffic_keep_hosts"
+	// 2026-12-15：流量保留天数已并入 storage_keep_days_traffic（存储管理），
+	// 这里只留 host 白名单。
+	settingTrafficKeepHosts = "traffic_keep_hosts"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -468,25 +468,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}
 		}
 		if tr != nil {
-			// 2026-12-14 P10：启动时按保留天数清理过期流量（默认 30 天，
-			// 0=禁用）。失败只记日志不影响启动；有 finding 关联的 host 无法从
-			// traffic 索引判断，故宁可保守——只删时间超线的，并跳过用户配置的
-			// 白名单 host（traffic_keep_hosts，逗号分隔）。
-			retentionDays := m.pg.GetInt(settingTrafficRetentionDays, 30)
-			if retentionDays > 0 {
-				keep := map[string]bool{}
-				keepRaw, _, _ := m.pg.GetSetting(settingTrafficKeepHosts)
-				for _, h := range strings.Split(keepRaw, ",") {
-					if h = strings.TrimSpace(h); h != "" {
-						keep[h] = true
-					}
-				}
-				if n, e := tr.PruneOlderThan(retentionDays, keep); e != nil {
-					log.Printf("[traffic-retention] 清理失败（忽略）: %v", e)
-				} else if n > 0 {
-					log.Printf("[traffic-retention] 已清理 %d 条超过 %d 天的流量", n, retentionDays)
-				}
-			}
+			// 2026-12-15 用户口径：流量保留天数统一走存储管理「流量记录」
+			// （storage_keep_days_traffic，与「清理过期」按钮 / 水位自动清理同一份），
+			// **启动不再同步做全量清理**——22G 的 SQLite 上删 21 万条大事务会阻塞启动
+			// 好几分钟（v0.4.24 实测卡死）。清理交给 storageCleanup（手动）与
+			// autoCleanupIfNeeded（磁盘水位触发）。白名单 host 的过滤在 storage.go。
 			m.traffic = tr
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())

@@ -47,7 +47,7 @@ var storageTables = []storageTable{
 
 // dirStats 统计 data/<dir> 的磁盘占用与索引行数。
 // 流量目录结构：index.sqlite（SQLite 索引）+ _blobs（报文分片）+ _ca（证书）。
-func (s *Server) dirStats(dir string) (size, rows int64) {
+func (s *Server) dirStats(dir string) (size, rows, last24 int64) {
 	base := filepath.Join(s.m.dir, dir)
 	_ = filepath.Walk(base, func(_ string, info os.FileInfo, err error) error {
 		if err == nil && info != nil && !info.IsDir() {
@@ -58,13 +58,15 @@ func (s *Server) dirStats(dir string) (size, rows int64) {
 	// 行数从 SQLite 索引里读；失败不影响大小展示。
 	db, err := sql.Open("sqlite", filepath.Join(base, "_index", "index.sqlite")+"?mode=ro")
 	if err != nil {
-		return size, 0
+		return size, 0, 0
 	}
 	defer db.Close()
 	// 一条 exchanges 记录 = 一次请求/响应（页面「共 N 条」就是这个数）；
 	// blob_refs 只是报文分片引用，不能当条数用。
 	_ = db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&rows)
-	return size, rows
+	// 2026-12-15：近 24h 新增（此前 Dir 型写死 0，页面恒显示 —）。exchanges.ts 是 unix 秒，有 idx_ex_ts。
+	_ = db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE ts > ?`, time.Now().Add(-24*time.Hour).Unix()).Scan(&last24)
+	return size, rows, last24
 }
 
 // GET /api/storage/stats
@@ -72,15 +74,18 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
 	items := []map[string]any{}
 	for _, t := range storageTables {
-		var size int64
-		var rows int64
+		var size, rows, last24 int64
 		if t.Dir != "" {
 			// 目录型数据集（流量）：大小取目录内文件总和，行数取 SQLite 索引的行数。
-			size, rows = s.dirStats(t.Dir)
+			size, rows, last24 = s.dirStats(t.Dir)
 			keep := s.storageKeepDays(t.Key)
+			var last24Bytes int64
+			if rows > 0 && last24 > 0 {
+				last24Bytes = size * last24 / rows
+			}
 			items = append(items, map[string]any{
 				"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows,
-				"last24h_rows": int64(0), "last24h_bytes": int64(0), "keep_days": keep,
+				"last24h_rows": last24, "last24h_bytes": last24Bytes, "keep_days": keep,
 				"dir": t.Dir,
 			})
 			continue
@@ -144,6 +149,29 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
+	// 2026-12-15：Dir 型（流量）此前走 `DELETE FROM ` 空表名直接 SQL 报错——
+	// 这里改走 traffic.PruneOlderThan。保留天数与存储管理「流量记录」同一份
+	// （storage_keep_days_traffic）。
+	if target.Dir != "" {
+		tr := s.m.Traffic()
+		if tr == nil {
+			writeErr(w, 400, "流量记录：流量捕获未启用，无法清理")
+			return
+		}
+		days := keep
+		if days == 0 {
+			days = 36500 // 0=全清：PruneOlderThan 只吃正数天数，100 年等效全删
+		}
+		n, err := tr.PruneOlderThan(days, s.trafficKeepHosts())
+		if err != nil {
+			writeErr(w, 500, "清理流量失败: "+err.Error())
+			return
+		}
+		s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 条")
+		writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
+		return
+	}
+
 	var deleted int64
 	if keep == 0 {
 		res, err := s.m.pg.ExecContext(ctx, `DELETE FROM `+target.Table)
@@ -170,6 +198,18 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(deleted, 10)+" 行")
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted})
+}
+
+// trafficKeepHosts 读 traffic_keep_hosts 白名单（逗号分隔）。
+func (s *Server) trafficKeepHosts() map[string]bool {
+	keep := map[string]bool{}
+	raw, _, _ := s.m.pg.GetSetting(settingTrafficKeepHosts)
+	for _, h := range strings.Split(raw, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			keep[h] = true
+		}
+	}
+	return keep
 }
 
 // storageKeepDays 读某类数据的保留天数（默认 30）。
@@ -298,7 +338,11 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 	var rows []row
 	for _, t := range storageTables {
 		var size int64
-		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
+		if t.Dir != "" {
+			size, _, _ = s.dirStats(t.Dir)
+		} else {
+			_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
+		}
 		rows = append(rows, row{t.Key, size})
 	}
 	for i := 0; i < len(rows); i++ {
@@ -317,6 +361,16 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 			}
 		}
 		if tbl == nil || keep <= 0 {
+			continue
+		}
+		if tbl.Dir != "" {
+			tr := s.m.Traffic()
+			if tr == nil {
+				continue
+			}
+			if n, err := tr.PruneOlderThan(keep, s.trafficKeepHosts()); err == nil && n > 0 {
+				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 条（水位触发）")
+			}
 			continue
 		}
 		cutoff := time.Now().AddDate(0, 0, -keep)

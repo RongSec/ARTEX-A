@@ -881,7 +881,9 @@ func (d *DB) FindingsForReport(taskIDs, ids []int64) ([]*DBFinding, error) {
 	// 环境下无法为展开后的中间参数推断类型，PostgreSQL 直接报
 	// "could not determine data type of parameter $3"（任务级+勾选子集必现）。
 	args := []any{taskIDs}
-	where := `WHERE f.task_id = ANY($1::bigint[])`
+	// 2026-12-15 用户口径：报告只按「待处置」（pending）生成——已确认/已修复/忽略
+	// 的不进报告。显式勾选的 finding_ids 仍可指定（人工指定优先）。
+	where := `WHERE f.task_id = ANY($1::bigint[]) AND f.status = 'pending'`
 	if len(ids) > 0 {
 		args = append(args, ids)
 		where += ` AND f.id = ANY($2::bigint[])`

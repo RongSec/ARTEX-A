@@ -1042,8 +1042,7 @@ export interface TrafficHost {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
-  /** 2026-12-14 P10：流量保留天数（0=不清理，默认 30）；白名单 host 逗号分隔。 */
-  traffic_retention_days?: number;
+  /** 白名单 host 逗号分隔（保留天数统一在存储管理 → storage_keep_days_traffic）。 */
   traffic_keep_hosts?: string;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   packet_shot_enabled?: boolean; // T22 漏洞报文自动截图，V9-SHOT 起默认开启；关闭后报告不带截图（手动生成不受此闸约束）

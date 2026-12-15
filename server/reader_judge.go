@@ -213,11 +213,15 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 		out.CandidateName = t.Name
 	}
 	user := "【发起方任务 A】\n" + a + "\n\n【参考任务 B】\n" + bb + "\n\n只输出 JSON。"
-	// 180s：裁判读的是【两边完整图】（不截断，用户口径），输入常 3-8 万字，
-	// 网关实测吞吐 ~20 tok/s，原来 75s 会把大任务全部判成超时。并发也从 3 降到 2：
-	// 多个几万字请求同时打网关会互相拖慢，反而更容易一起超时。
+	// 2026-12-15 用户口径：单候选「完整读双图判定」的预算 = 阅读者 agent 的
+	// run_seconds（agents 表，当前 2400s），不再写死 180s（此前 1048 次判定
+	// 都在 180s 被掐断）。并发维持 2。
+	budget := time.Duration(s.agentRunSeconds("reader")) * time.Second
+	if budget <= 0 {
+		budget = 1200 * time.Second
+	}
 	started := time.Now()
-	callCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	callCtx = llmrec.WithWorker(callCtx, "reader")
 	msg, _, _, err := rt.Complete(callCtx, llm.CompletionRequest{

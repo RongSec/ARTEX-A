@@ -3803,8 +3803,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"noa_preserve_recent_tokens": s.m.pg.GetInt(settingNoaPreserveTokens, 0),
 		"noa_min_compress_range":     s.m.pg.GetInt(settingNoaMinCompressRange, 0),
 		// 2026-12-14 P10：流量保留策略（0=不清理，默认 30 天）。
-		"traffic_retention_days": s.m.pg.GetInt(settingTrafficRetentionDays, 30),
-		"traffic_keep_hosts":     func() string { v, _, _ := s.m.pg.GetSetting(settingTrafficKeepHosts); return v }(),
+		"traffic_keep_hosts": func() string { v, _, _ := s.m.pg.GetSetting(settingTrafficKeepHosts); return v }(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -3888,9 +3887,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaNudgeMaxPct      *float64 `json:"noa_nudge_max_pct"`
 		NoaPreserveTokens   *int     `json:"noa_preserve_recent_tokens"`
 		NoaMinCompressRange *int     `json:"noa_min_compress_range"`
-		// 2026-12-14 P10：流量保留策略。
-		TrafficRetentionDays *int    `json:"traffic_retention_days"`
-		TrafficKeepHosts     *string `json:"traffic_keep_hosts"`
+		// 2026-12-15：流量保留天数已并入存储管理（storage_keep_days_traffic），
+		// 这里只保留「永久保留 host」白名单。
+		TrafficKeepHosts *string `json:"traffic_keep_hosts"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3963,17 +3962,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetInt(settingNoaMinCompressRange, v); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.TrafficRetentionDays != nil {
-		v := *req.TrafficRetentionDays
-		if v < 0 || v > 3650 {
-			writeErr(w, 400, "traffic_retention_days 需在 0~3650 之间")
-			return
-		}
-		if err := s.m.pg.SetInt(settingTrafficRetentionDays, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

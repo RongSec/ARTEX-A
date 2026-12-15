@@ -4,6 +4,47 @@
 
 ## [Unreleased]
 
+## [v0.4.25] - 2026-12-15
+
+### 阅读者 / 判官
+- **判官单候选超时跟随 reader agent 的 run_seconds**（当前 2400s），不再写死 180s
+  （此前 1048 次判定在 180s 被掐断）。
+- **方案 A：已 adopted 的 pair 不再重复调 judge**。`buildOneAnchor` 里遇到
+  `adopted` 且 `linkNeedsRejudge`（出现新命中键）时，直接把新命中并入
+  `task_intel_links.matched`（`extendAdoptedLink`），跳过「读两张完整图重新打分」。
+  此前 1947/1989 次判定打在已决策 pair 上（38↔28 判过 157 次）。
+- **agent 改名**：`reader` 的显示名「跨项目阅读者」→「阅读者」（seed 字符串 +
+  `reconcileReaderAgentNames` 换 flag v9 存量化）。评分标准未变：judge 仍按
+  pair 是否同项目给 `same_project=60 / cross_project=75`（抽查 adopted 105+2 对
+  全部 ≥ 阈值，0 条低于阈值）。
+- **planner 提示词**：新增「hint 必须尽快收口（硬性要求）」——hint 只有两个结局：
+  被使用（建 borrow 意图 / steer_work）或被废弃（complete_hint 标掉），不许挂着
+  等下一轮；无超时自动清理。
+
+### 存储管理
+- 去掉「流量捕获」卡片里的「保留天数」输入（只留 host 白名单）；保留天数统一走
+  存储管理的 `storage_keep_days_traffic`（`storageCleanup` / `autoCleanupIfNeeded`
+  共用）；移除 settings API 的 `traffic_retention_days` 字段。
+- **流量（Dir 型）清理实现**：`storageCleanup` / `autoCleanupIfNeeded` 不再拼
+  `DELETE FROM ` 空表名（原来直接 SQL 报错），改走 `traffic.PruneOlderThan`。
+- **流量 24h 新增**：`dirStats` 补 `SELECT COUNT(*) FROM exchanges WHERE ts > now-24h`
+  （原来 Dir 型写死 0 → 页面恒显示 —）。实测流量记录 +3.00 GB / 267,344 条。
+- **启动不再同步清理流量**：22G SQLite 上删 21 万条大事务会阻塞启动（v0.4.24 实测卡死，
+  SIGQUIT 栈停在 `PruneOlderThan(…,7,…)`）。改为只由存储管理手动清理 / 磁盘水位触发。
+
+### 报告
+- `FindingsForReport` 加 `f.status='pending'` —— 报告只按当前任务的**待处置**生成
+  （显式 finding_ids 仍可指定）。done 任务当前 195 条 pending / 37 个任务有 pending。
+
+### 验收
+```
+reader name      = 阅读者 ✓
+storage traffic  rows=1929256 last24h_rows=267344 (+3.00 GB) keep=7 ✓
+storage cleanup  traffic keep=365 → 200 {ok:true, deleted:0}（不再 SQL 报错）✓
+设置页           无 #traffic-days 输入；有 host 白名单 + 提示去存储管理 ✓
+v0.4.25          health ok，启动 ~40s（v0.4.24 因同步清理卡死）✓
+```
+
 ## [v0.4.23] - 2026-12-14
 
 ### 报告归档（按用户口径定型）

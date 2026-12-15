@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -172,9 +173,16 @@ func (s *Server) buildOneAnchor(ctx context.Context, rt db.RunningTaskRef) (read
 		if perr != nil {
 			continue
 		}
-		if linkNeedsRejudge(prev, c) {
-			need = append(need, c)
+		if !linkNeedsRejudge(prev, c) {
+			continue
 		}
+		// 方案 A（2026-12-15 用户拍板）：已 adopted 的 pair 出现新命中时，
+		// 不再调判官重读两张完整图（此前同一 pair 重复判 16 次、最高 157 次），
+		// 直接把新命中并入 matched。
+		if prev != nil && prev.Decision == "adopted" && s.extendAdoptedLink(ctx, rt.ID, c, prev) {
+			continue
+		}
+		need = append(need, c)
 	}
 	if len(need) == 0 {
 		return readerAnchor{}, false
@@ -263,6 +271,53 @@ func (s *Server) readerCandidatesFor(ctx context.Context, projectID, anchorTaskI
 		}
 	}
 	return out
+}
+
+// extendAdoptedLink 把「已 adopted」pair 的新命中并入 task_intel_links.matched，
+// 不调判官。返回 true 表示已处理（无需再判）；false 走原 judge 路径。
+// 这是方案 A：已相关任务图变更时不再重读双图重新打分——SQL 归一化命中本身
+// 就是「同一个接口/凭据/资产又对上了」的证据，没必要再让 LLM 判一遍分数。
+func (s *Server) extendAdoptedLink(ctx context.Context, taskID int64, c readerLinkCandidate, prev *db.TaskIntelLink) bool {
+	if prev == nil || prev.Decision != "adopted" || len(c.Hits) == 0 {
+		return false
+	}
+	var old []readerLinkHit
+	if len(prev.Matched) > 0 {
+		_ = json.Unmarshal(prev.Matched, &old)
+	}
+	seen := make(map[string]bool, len(old))
+	merged := append([]readerLinkHit{}, old...)
+	for _, h := range old {
+		seen[strings.ToLower(strings.TrimSpace(h.Kind))+"\x00"+strings.ToLower(strings.TrimSpace(h.Key))] = true
+	}
+	added := 0
+	for _, h := range c.Hits {
+		k := strings.ToLower(strings.TrimSpace(h.Kind)) + "\x00" + strings.ToLower(strings.TrimSpace(h.Key))
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		merged = append(merged, h)
+		added++
+	}
+	if added == 0 {
+		return false
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return false
+	}
+	if _, err := s.m.pg.SaveTaskIntelLink(ctx, db.TaskIntelLink{
+		ProjectID: prev.ProjectID, TaskID: taskID, RelatedTaskID: c.TaskID,
+		Decision: "adopted", Reason: prev.Reason, Matched: raw, DecidedBy: prev.DecidedBy,
+		MatchStrength: c.MatchStrength, MatchScore: c.MatchScore, MatchHits: c.HitCount,
+		RelevanceScore: prev.RelevanceScore, RelevanceStrength: prev.RelevanceStrength, Chains: prev.Chains,
+	}); err != nil {
+		log.Printf("[reader] 已采纳 pair %d↔%d 新命中并入失败（回退判官）: %v", taskID, c.TaskID, err)
+		return false
+	}
+	log.Printf("[reader] 已采纳 pair %d↔%d 新增 %d 条命中并入 matched（跳过判官）", taskID, c.TaskID, added)
+	return true
 }
 
 // linkNeedsRejudge 判断一对 (锚点, 候选) 是否值得再判一次。

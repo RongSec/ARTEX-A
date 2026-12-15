@@ -58,8 +58,7 @@ export default function SystemSettingsPage() {
   const [noaNudgePct, setNoaNudgePct] = React.useState("");
   const [noaPreserveTok, setNoaPreserveTok] = React.useState("");
   const [noaMinRange, setNoaMinRange] = React.useState("");
-  // 2026-12-14 P10：流量保留策略
-  const [trafficDays, setTrafficDays] = React.useState("");
+  // 2026-12-15：流量保留天数已并入「存储管理 → 流量记录」，这里只留 host 白名单
   const [trafficKeep, setTrafficKeep] = React.useState("");
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
@@ -84,7 +83,6 @@ export default function SystemSettingsPage() {
     setNoaNudgePct(s.noa_nudge_max_pct ? String(s.noa_nudge_max_pct) : "");
     setNoaPreserveTok(s.noa_preserve_recent_tokens ? String(s.noa_preserve_recent_tokens) : "");
     setNoaMinRange(s.noa_min_compress_range ? String(s.noa_min_compress_range) : "");
-    setTrafficDays(s.traffic_retention_days ? String(s.traffic_retention_days) : "");
     setTrafficKeep(s.traffic_keep_hosts ?? "");
   }, []);
 
@@ -261,15 +259,10 @@ export default function SystemSettingsPage() {
       .catch((e) => toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`));
   };
 
-  const saveTrafficRetention = () => {
-    const days = Number(trafficDays || 0);
-    if (!Number.isFinite(days) || days < 0 || days > 3650) {
-      toast.error("保留天数需在 0~3650 之间（0=不清理）");
-      return;
-    }
+  const saveTrafficKeep = () => {
     api
-      .setSettings({ traffic_retention_days: days, traffic_keep_hosts: trafficKeep.trim() })
-      .then((s) => { apply(s); toast.success("流量保留策略已保存（下次启动生效）"); })
+      .setSettings({ traffic_keep_hosts: trafficKeep.trim() })
+      .then((s) => { apply(s); toast.success("流量白名单已保存（下次启动生效）"); })
       .catch((e) => toast.error(`保存失败：${e instanceof Error ? e.message : String(e)}`));
   };
 
@@ -580,21 +573,16 @@ export default function SystemSettingsPage() {
                 onCheckedChange={toggleTraffic}
               />
             </div>
-            {/* 2026-12-14 P10：保留策略，留空=默认 30 天；0=不清理。 */}
-            <div className="grid gap-3 rounded-md border bg-muted/30 p-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="traffic-days" className="text-xs">保留天数（0=不清理）</Label>
-                <Input id="traffic-days" type="number" min={0} max={3650} placeholder="默认 30"
-                  value={trafficDays} onChange={(e) => setTrafficDays(e.target.value)} disabled={!loaded} />
-              </div>
+            {/* 2026-12-15 用户口径：保留天数统一在「存储管理 → 流量记录」设置，这里不再重复。 */}
+            <div className="grid gap-3 rounded-md border bg-muted/30 p-3">
               <div className="space-y-1">
                 <Label htmlFor="traffic-keep" className="text-xs">永久保留的 host（逗号分隔）</Label>
                 <Input id="traffic-keep" placeholder="例：app.example.com,sso.example.org"
                   value={trafficKeep} onChange={(e) => setTrafficKeep(e.target.value)} disabled={!loaded} />
               </div>
-              <div className="sm:col-span-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-muted-foreground">清理在启动时执行；白名单 host 永远保留证据</span>
-                <Button size="sm" variant="outline" onClick={saveTrafficRetention} disabled={!loaded}>保存策略</Button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">保留天数在「存储管理 → 流量记录」设置；白名单 host 永远保留证据</span>
+                <Button size="sm" variant="outline" onClick={saveTrafficKeep} disabled={!loaded}>保存</Button>
               </div>
             </div>
           </CardContent>
