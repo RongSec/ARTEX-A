@@ -9,6 +9,8 @@ import {
   CheckIcon,
   ClockIcon,
   CoinsIcon,
+  EyeIcon,
+  EyeOffIcon,
   ListChecksIcon,
   PencilIcon,
   PlusIcon,
@@ -1070,14 +1072,47 @@ const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntr
 
 // ---- 测试资产（总览内直接编辑，不必切 tab） ----
 
+let taskAssetRowSeq = 0;
+
 type TaskAssetRow = {
+  key: string;
   assetId?: number;
   /** 载入时的资产名；用来发现「目标被改成了另一个资产」。 */
   original?: string;
   target: string;
   username: string;
   password: string;
+  /** 原 auth 条目，保存时保留 type/token/description 等未在卡片里展示的字段。 */
+  raw?: Record<string, unknown>;
 };
+
+function blankTaskAssetRow(patch: Partial<TaskAssetRow> = {}): TaskAssetRow {
+  taskAssetRowSeq += 1;
+  return { key: `task-asset-${taskAssetRowSeq}`, target: "", username: "", password: "", ...patch };
+}
+
+// authItemsFromRows 把同一资产的多条凭据行合成 assets.auth：
+// 一行一条凭据，保留原条目里未展示的字段；账号密码都被清空且没有其它凭据内容的行丢弃。
+function authItemsFromRows(rows: TaskAssetRow[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    const item: Record<string, unknown> = { ...(row.raw ?? {}) };
+    const username = row.username.trim();
+    const password = row.password.trim();
+    if (username) item.username = username;
+    else delete item.username;
+    if (password) item.password = password;
+    else delete item.password;
+    if (!item.type) item.type = "password";
+    const hasCredential = ["username", "password", "token", "cookie", "key"].some((k) => {
+      const v = item[k];
+      return typeof v === "string" ? v.trim() !== "" : v !== undefined && v !== null && v !== "";
+    });
+    if (!hasCredential) continue;
+    out.push(item);
+  }
+  return out;
+}
 
 // assetTarget 取资产的展示值：IP 优先，其次 URL、域名。
 function assetTarget(a: Asset): string {
@@ -1097,12 +1132,14 @@ function assetPayloadFor(target: string): Record<string, unknown> {
 
 // TaskTestAssetsCard 把该任务的资产与凭据做成一张可编辑卡片，放在资产拦截规则
 // 之前：先看「测什么、拿什么测」，再看「哪些不许测」。保存语义：
-//   - 删掉的行：从任务解绑（资产行本身保留，可能被别的任务引用）；
+//   - 删掉某资产的全部行：从任务解绑（资产行本身保留，可能被别的任务引用）；
+//   - 同一资产多套账号密码：多行共用同一个 assetId / target，保存时整段替换 auth；
 //   - 已有资产：整段替换 auth（改密码要顶掉旧条目，Upsert 会合并）；
 //   - 新行：按目标类型 Upsert 并挂到本任务。
 function TaskTestAssetsCard({ taskId }: { taskId: string }) {
   const [rows, setRows] = React.useState<TaskAssetRow[]>([]);
-  const [removed, setRemoved] = React.useState<number[]>([]);
+  const [initialAssetIds, setInitialAssetIds] = React.useState<number[]>([]);
+  const [revealed, setRevealed] = React.useState<Record<string, boolean>>({});
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [err, setErr] = React.useState("");
@@ -1113,23 +1150,34 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
       // declared=1：只取任务创建时登记 + 人工新增的资产。测试资产是授权边界，
       // 不是情报仓库——agent 运行期扫到的域名/接口不在这张表里（它们去资产 tab）。
       const r = await api.taskAssets(taskId, "", 200, 0, true);
-      const list = (r.assets ?? [])
-        // 兜底：接口（endpoint）永远不算测试资产。
-        .filter((a) => a.type !== "endpoint")
-        .map((a) => {
-          const auth = (a.auth ?? [])[0] ?? {};
-          const target = assetTarget(a);
-          return {
-            assetId: a.id,
-            original: target,
-            target,
-            username: String(auth.username ?? ""),
-            password: String(auth.password ?? ""),
-          };
-        })
-        .filter((row) => row.target);
-      setRows(list.length > 0 ? list : [{ target: "", username: "", password: "" }]);
-      setRemoved([]);
+      const next: TaskAssetRow[] = [];
+      const ids: number[] = [];
+      for (const a of (r.assets ?? []).filter((asset) => asset.type !== "endpoint")) {
+        const target = assetTarget(a);
+        if (!target) continue;
+        ids.push(a.id);
+        const auths = a.auth ?? [];
+        if (auths.length === 0) {
+          next.push(blankTaskAssetRow({ assetId: a.id, original: target, target }));
+          continue;
+        }
+        // 同一资产的 auth 是凭据池：每条凭据一行，不能只取第一条。
+        for (const auth of auths) {
+          next.push(
+            blankTaskAssetRow({
+              assetId: a.id,
+              original: target,
+              target,
+              username: String(auth.username ?? ""),
+              password: String(auth.password ?? ""),
+              raw: auth,
+            }),
+          );
+        }
+      }
+      setRows(next.length > 0 ? next : [blankTaskAssetRow()]);
+      setInitialAssetIds(ids);
+      setRevealed({});
     } catch {
       // 瞬时错误不打断页面
     } finally {
@@ -1141,40 +1189,110 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
     void load();
   }, [load]);
 
-  function updateRow(index: number, patch: Partial<TaskAssetRow>) {
-    setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  function updateRow(key: string, patch: Partial<TaskAssetRow>) {
+    setRows((current) => current.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   }
 
-  function removeRow(index: number) {
+  function updateTarget(key: string, target: string) {
     setRows((current) => {
-      const row = current[index];
-      if (row?.assetId) setRemoved((ids) => [...ids, row.assetId as number]);
-      const next = current.filter((_, i) => i !== index);
-      return next.length > 0 ? next : [{ target: "", username: "", password: "" }];
+      const row = current.find((r) => r.key === key);
+      const assetId = row?.assetId;
+      return current.map((r) => {
+        if (r.key === key) return { ...r, target };
+        // 同一资产的多条凭据共用目标：改目标同步到该资产所有凭据行。
+        if (assetId && r.assetId === assetId) return { ...r, target };
+        return r;
+      });
     });
   }
+
+  function addCredentialRow(index: number) {
+    setRows((current) => {
+      const source = current[index];
+      if (!source) return current;
+      const next = [...current];
+      next.splice(
+        index + 1,
+        0,
+        blankTaskAssetRow({
+          assetId: source.assetId,
+          original: source.original,
+          target: source.target,
+        }),
+      );
+      return next;
+    });
+  }
+
+  function removeRow(key: string) {
+    setRows((current) => {
+      const next = current.filter((row) => row.key !== key);
+      return next.length > 0 ? next : [blankTaskAssetRow()];
+    });
+  }
+
+  function toggleReveal(key: string) {
+    setRevealed((current) => ({ ...current, [key]: !current[key] }));
+  }
+
+  const activeRows = rows.filter((row) => row.target.trim() !== "");
+  const activeAssetIds = new Set(
+    activeRows.map((row) => row.assetId).filter((id): id is number => typeof id === "number"),
+  );
+  const removedAssetCount = initialAssetIds.filter((id) => !activeAssetIds.has(id)).length;
+  const dirty = removedAssetCount > 0 || activeRows.length > 0;
 
   async function save() {
     setSaving(true);
     setErr("");
     try {
-      for (const id of removed) {
-        await api.detachTaskAsset(taskId, id);
+      const validRows = rows.filter((row) => row.target.trim() !== "");
+      const keptIds = new Set<number>();
+      for (const row of validRows) {
+        if (row.assetId) keptIds.add(row.assetId);
       }
-      for (const row of rows) {
+      for (const id of initialAssetIds) {
+        if (!keptIds.has(id)) await api.detachTaskAsset(taskId, id);
+      }
+
+      // 同一目标的新增行归并到已有资产；已有资产的同 assetId 多行归为一组。
+      const idByTarget = new Map<string, number>();
+      for (const row of validRows) {
+        if (row.assetId) idByTarget.set(row.target.trim().toLowerCase(), row.assetId);
+      }
+      const groups = new Map<
+        string,
+        { assetId?: number; original?: string; target: string; rows: TaskAssetRow[] }
+      >();
+      for (const row of validRows) {
         const target = row.target.trim();
-        if (!target) continue;
-        const auth =
-          row.username.trim() || row.password.trim()
-            ? [{ type: "password", username: row.username.trim(), password: row.password.trim() }]
-            : [];
-        if (row.assetId) {
-          if (row.original && row.original !== target) {
+        const targetKey = target.toLowerCase();
+        const assetId = row.assetId ?? idByTarget.get(targetKey);
+        const key = assetId ? `id:${assetId}` : `target:${targetKey}`;
+        const group = groups.get(key);
+        if (group) {
+          group.rows.push(row);
+          if (group.original === undefined && row.original !== undefined) group.original = row.original;
+        } else {
+          groups.set(key, {
+            assetId,
+            original: row.original,
+            target,
+            rows: [row],
+          });
+        }
+      }
+
+      for (const group of groups.values()) {
+        const target = group.rows[0].target.trim();
+        const auth = authItemsFromRows(group.rows);
+        if (group.assetId) {
+          if (group.original && group.original !== target) {
             // 目标被改成另一个资产：旧资产解绑（行本身保留），新目标重新 Upsert 挂上来。
-            await api.detachTaskAsset(taskId, row.assetId);
+            await api.detachTaskAsset(taskId, group.assetId);
             await api.createAssets(Number(taskId), [{ ...assetPayloadFor(target), auth }]);
           } else {
-            await api.setAssetAuth(row.assetId, auth);
+            await api.setAssetAuth(group.assetId, auth);
           }
         } else {
           await api.createAssets(Number(taskId), [{ ...assetPayloadFor(target), auth }]);
@@ -1188,8 +1306,6 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
       setSaving(false);
     }
   }
-
-  const dirty = rows.some((r) => r.target.trim() !== "") || removed.length > 0;
 
   return (
     <Card>
@@ -1206,42 +1322,73 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
           <p className="text-muted-foreground text-sm">加载中…</p>
         ) : (
           <>
-            <div className="grid grid-cols-[1fr_1fr_1fr_auto] gap-2 text-xs text-muted-foreground">
+            <div className="grid grid-cols-[1fr_1fr_1fr_2rem_2rem] gap-2 text-xs text-muted-foreground">
               <span>资产</span>
               <span>用户名</span>
               <span>密码</span>
               <span />
+              <span />
             </div>
             {rows.map((row, index) => (
-              <div key={`${row.assetId ?? "new"}-${index}`} className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-2">
+              <div
+                key={row.key}
+                className="grid grid-cols-[1fr_1fr_1fr_2rem_2rem] items-center gap-2"
+              >
                 <Input
                   value={row.target}
-                  onChange={(e) => updateRow(index, { target: e.target.value })}
+                  onChange={(e) => updateTarget(row.key, e.target.value)}
                   placeholder="10.0.0.5 / https://host:8443"
                   disabled={saving}
                 />
                 <Input
                   value={row.username}
-                  onChange={(e) => updateRow(index, { username: e.target.value })}
+                  onChange={(e) => updateRow(row.key, { username: e.target.value })}
                   placeholder="用户名"
                   disabled={saving}
                   autoComplete="off"
                 />
-                <Input
-                  value={row.password}
-                  onChange={(e) => updateRow(index, { password: e.target.value })}
-                  placeholder="密码"
-                  type="password"
-                  disabled={saving}
-                  autoComplete="new-password"
-                />
+                <div className="relative">
+                  <Input
+                    value={row.password}
+                    onChange={(e) => updateRow(row.key, { password: e.target.value })}
+                    placeholder="密码"
+                    type={revealed[row.key] ? "text" : "password"}
+                    disabled={saving}
+                    autoComplete="new-password"
+                    className="pr-8"
+                  />
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-1 -translate-y-1/2"
+                    onClick={() => toggleReveal(row.key)}
+                    disabled={saving}
+                    aria-label={revealed[row.key] ? "隐藏密码" : "显示密码"}
+                    title={revealed[row.key] ? "隐藏密码" : "显示密码"}
+                  >
+                    {revealed[row.key] ? <EyeOffIcon /> : <EyeIcon />}
+                  </Button>
+                </div>
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="ghost"
-                  onClick={() => removeRow(index)}
+                  onClick={() => addCredentialRow(index)}
+                  disabled={saving || !row.target.trim()}
+                  aria-label="同一资产新增一条凭据"
+                  title="同一资产再加一套账号密码"
+                >
+                  <PlusIcon />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  onClick={() => removeRow(row.key)}
                   disabled={saving}
                   aria-label="删除这一行"
+                  title="删除这一行"
                 >
                   <Trash2Icon />
                 </Button>
@@ -1252,7 +1399,7 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => setRows((current) => [...current, { target: "", username: "", password: "" }])}
+                onClick={() => setRows((current) => [...current, blankTaskAssetRow()])}
                 disabled={saving}
               >
                 <PlusIcon data-icon="inline-start" /> 添加一行
@@ -1265,7 +1412,7 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
               </div>
             </div>
             <p className="text-muted-foreground text-xs">
-              一行一个资产，行内填账号密码；同一资产多套口令点「添加一行」。凭据写入目标资产 auth，执行者用 list_assets 读取。
+              一行一条凭据；同一资产多套账号密码点行尾「＋」。凭据写入目标资产 auth，执行者用 list_assets 读取。
             </p>
           </>
         )}

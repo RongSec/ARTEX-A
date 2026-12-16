@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v0.4.34] - 2026-12-16
+
+### 任务总览「测试资产」多凭据展示/编辑 + 密码明暗切换
+- 修复：任务总览卡片原先按资产只读 `auth[0]`，同一资产的多条凭据只显示第一条，且保存时会把 `auth` 覆盖成单条；现改为每条凭据一行，同一资产多行共享 `assetId`（保存时按资产分组），行尾「＋」可在同一资产下追加账号密码。
+- 保存时保留原 auth 条目里未展示的字段（type/token/description 等）；删除某资产全部凭据行才解绑资产；目标被改成另一资产时先解绑旧资产再 Upsert 新目标。
+- 密码输入框默认仍为 `type=password`，每行增加眼睛按钮切换明文/黑点（`aria-label` 显示密码/隐藏密码）。
+- 验证：生产任务 #1043（`auth` 含 2 条凭据）总览显示 2 行用户名/密码与 2 个眼睛按钮；Playwright 点击眼睛 `password→text→password` 正常、无页面报错；点「保存资产」后接口返回的 auth 与保存前完全一致（仍为 2 条）。`npm run build:static`（Next 16.2.9）与交叉编译 v0.4.34 成功。
+
+### 待发车任务并发口径确认
+- `Server.occupiesConcurrencySlot` 对 `Queued || Paused || terminal` 直接返回 false；待发车（`queued_departure`：从未跑过且从未入队、`Paused=true`）不占用并发槽，也不计入 `runningTaskCount`；仅手动发车后走正常准入。
+- 生产核查：并发开关开启、上限 3，当前占槽任务 0，待发车任务 #1043（`paused=true, queued=false, first_run_at=NULL, queued_at=NULL`）不占槽。新增回归测试 `server/queued_departure_test.go`。
+
 ## [v0.4.33] - 2026-12-16
 
 ### LLM 录制（PostgreSQL `llm_records`）按自然日范围分区
