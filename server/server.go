@@ -348,6 +348,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 「按保留天数每日自动清理」：开关打开后每天按各数据集 keep_days 清一次
 	// （流量记录 = 整片删除过期的日分片）。
 	s.startStorageDaysCleanup(s.ctx)
+	s.startLLMPartitionMaintenance(s.ctx)
 	s.mcpReg.byAgent = map[string]*mcpToolCacheEntry{}
 	return s
 }

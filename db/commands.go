@@ -158,8 +158,8 @@ type LLMRecord struct {
 
 const llmRecordsSchema = `
 CREATE TABLE IF NOT EXISTS llm_records (
-    id            BIGSERIAL PRIMARY KEY,
-    ts            TIMESTAMPTZ DEFAULT now(),
+    id            BIGSERIAL NOT NULL,
+    ts            TIMESTAMPTZ NOT NULL DEFAULT now(),
     model         TEXT,
     profile_name  TEXT,
     session_id    TEXT,
@@ -175,8 +175,9 @@ CREATE TABLE IF NOT EXISTS llm_records (
     request_body  TEXT,
     response_body TEXT,
     raw_request   TEXT,
-    raw_response  TEXT
-);
+    raw_response  TEXT,
+    PRIMARY KEY (id, ts)
+) PARTITION BY RANGE (ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
 `
@@ -204,6 +205,9 @@ func (d *DB) EnsureLLMRecordsTable() error {
 		return err
 	}
 	if _, err := tx.Exec(llmRecordsMigrate); err != nil {
+		return err
+	}
+	if err := ensureLLMPartitionsTx(context.Background(), tx, time.Now(), DefaultLLMPartitionDaysAhead); err != nil {
 		return err
 	}
 	return tx.Commit()

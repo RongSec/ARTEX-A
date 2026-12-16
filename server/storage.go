@@ -89,7 +89,13 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 			})
 			continue
 		}
-		_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
+		// 2026-12-16：llm_records 分区后父表本身不存数据，pg_total_relation_size
+		// 只算父表会得到 0；分区表改为汇总所有子分区的 heap/TOAST/索引大小。
+		_ = s.m.pg.QueryRow(`SELECT COALESCE(
+			(SELECT SUM(pg_total_relation_size(c.oid))::bigint
+			 FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+			 WHERE i.inhparent = $1::regclass),
+			pg_total_relation_size($1::regclass), 0)`, t.Table).Scan(&size)
 		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table).Scan(&rows)
 		// 保留天数（settings 里可配，默认 7）
 		keep := s.storageKeepDays(t.Key)
@@ -176,14 +182,7 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2026-12-15：PG 侧同样改分批小事务删（每批 5000），避免一条大 DELETE 长事务。
-	var deleted int64
-	var derr error
-	if keep == 0 {
-		deleted, derr = s.deleteWherePG(ctx, target.Table, target.TSCol, time.Time{}, true, storageDeleteBatch)
-	} else {
-		deleted, derr = s.deleteWherePG(ctx, target.Table, target.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
-	}
+	deleted, detail, derr := s.cleanupPGDataset(ctx, *target, keep)
 	if derr != nil {
 		writeErr(w, 500, derr.Error())
 		return
@@ -191,8 +190,43 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	// 2026-12-15 移除：原来这里会无条件把整张表的 raw_request/raw_response 等
 	// 大字段全部置 NULL（不只是过期行）——「清理过期」会把未过期录制也洗掉。
 	// 清理只删过期行，不动其它行的大字段。
-	s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(deleted, 10)+" 行")
-	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted})
+	msg := "清理 " + target.Name + "：" + strconv.FormatInt(deleted, 10) + " 行"
+	if detail != "" {
+		msg += "（" + detail + "）"
+	}
+	s.appendRunLog("存储", msg)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted, "detail": detail})
+}
+
+// cleanupPGDataset 清理一个 PG 数据集；LLM 录制在分区模式下走 DROP 过期日分区
+// （keep=0 走 TRUNCATE 清空），其它表及未迁移的旧版 llm_records 仍走原分批 DELETE。
+func (s *Server) cleanupPGDataset(ctx context.Context, tbl storageTable, keep int) (int64, string, error) {
+	if tbl.Key == "llm" {
+		if partitioned, err := s.m.pg.IsLLMRecordsPartitioned(ctx); err == nil && partitioned {
+			if keep == 0 {
+				n, err := s.m.pg.ClearLLMRecordsPartitioned(ctx)
+				if err != nil {
+					return 0, "", err
+				}
+				return n, "分区表 TRUNCATE 清空", nil
+			}
+			cutoffDay := time.Now().AddDate(0, 0, -keep)
+			n, dropped, err := s.m.pg.DropLLMPartitionsOlderThan(ctx, cutoffDay)
+			if err != nil {
+				return n, "", err
+			}
+			if len(dropped) == 0 {
+				return n, "", nil
+			}
+			return n, "DROP 过期分区 " + strconv.Itoa(len(dropped)) + " 个: " + strings.Join(dropped, ","), nil
+		}
+	}
+	if keep == 0 {
+		n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Time{}, true, storageDeleteBatch)
+		return n, "", err
+	}
+	n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
+	return n, "", err
 }
 
 // trafficKeepHosts 读 traffic_keep_hosts 白名单（逗号分隔）。
@@ -407,13 +441,17 @@ func (s *Server) cleanupByKeepDays(ctx context.Context, trigger string) {
 			}
 			continue
 		}
-		n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
+		n, detail, err := s.cleanupPGDataset(ctx, tbl, keep)
 		if err != nil {
 			log.Printf("[storage] 自动清理 %s 失败: %v", tbl.Key, err)
 			continue
 		}
-		if n > 0 {
-			s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（"+trigger+"）")
+		if n > 0 || detail != "" {
+			msg := "自动清理 " + tbl.Name + "：" + strconv.FormatInt(n, 10) + " 行（" + trigger + "）"
+			if detail != "" {
+				msg = "自动清理 " + tbl.Name + "：" + detail + "（" + trigger + "）"
+			}
+			s.appendRunLog("存储", msg)
 		}
 	}
 }

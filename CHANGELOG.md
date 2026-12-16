@@ -4,6 +4,28 @@
 
 ## [Unreleased]
 
+## [v0.4.33] - 2026-12-16
+
+### LLM 录制（PostgreSQL `llm_records`）按自然日范围分区
+- 仅分区 `llm_records` 一张表，其它业务表（`tasks/findings/activity/llm_usage/intercept_pending/...`）保持普通表：
+  - 父表仍名 `llm_records`，`PARTITION BY RANGE (ts)`；主键改为 `(id, ts)`（唯一约束必须包含分区键），保留 `idx_llm_records_ts`、`idx_llm_records_session` 索引名。
+  - 子分区 `llm_records_YYYYMMDD` 按本地自然日（Asia/Shanghai，`00:00:00+08` 到次日 `00:00:00+08`）；另建 `llm_records_default` 兜底。
+  - `db/llm_partitions.go`：`EnsureLLMPartitions` 在启动/后台维护 today..today+7 分区与 default；`DropLLMPartitionsOlderThan` 按 `keep_days` 自然日语义 DROP 过期日分区（`<= cutoff date`）；`ClearLLMRecordsPartitioned` 用于 `keep_days=0`，直接 `TRUNCATE TABLE llm_records`（不逐行 DELETE）。
+  - `server/llm_partitions.go`：后台每小时调用一次 `EnsureLLMPartitions`，跨天后分区持续预建，写入不会落 default。
+- 存储管理清理接入分区语义：
+  - `server/storage.go` 新增 `cleanupPGDataset`：`kind=llm` 且表已分区时，手动清理（`POST /api/storage/cleanup`）与自动清理（水位触发 / 按保留天数每日自动清理）均走 DROP 过期分区（`keep=0` 走 TRUNCATE）；未迁移旧表/其它数据集仍走原分批 `deleteWherePG`，任务/项目删 host 等原生删除不变。
+  - `storageStats` 的 LLM 占用改为汇总所有子分区 `pg_total_relation_size` 之和（分区父表本身不存数据，直接查父表为 0）。
+- 一次性迁移工具 `cmd/llm-partition-migrate`（`db.MigrateLLMRecordsToPartitions`）：
+  - 单事务 + `ACCESS EXCLUSIVE` 锁：校验列集合 → 按 `ORDER BY ts DESC NULLS LAST, id DESC` 保留最新 `ceil(total*0.30)` 行（`-keep-ratio`，可用 `-keep-rows` 精确指定）→ 建新父表与日分区/default → 灌数据 → 校验行数/max(id) → 建主键与索引 → 原子重命名并 DROP 旧表（旧行随旧表释放，不逐行 DELETE）→ `setval` 序列到保留行 max(id)。
+  - 默认 `TZ=Asia/Shanghai` 运行；失败整体回滚（实验室验证过索引名冲突失败后旧表 120 行完整保留，修复顺序后重跑成功）。
+- 验证：
+  - 本地单测：`go test ./db/...` 通过（新增 `TestLLMPartitionSpecLocalDayBounds`、`TestLLMKeepCountCeil`、`TestQuoteIdent`）；`go test ./server -run '^$'` 编译通过；交叉编译 v0.4.33 镜像成功。
+  - 隔离靶场 1（全新库 `artex_lab`）：启动即建 `llm_records_20261216..20261223` + default；默认 `now()` 写入路由 `llm_records_20261216`，明天时间戳写入路由 `llm_records_20261217`；`POST /api/storage/cleanup {"kind":"llm","keep_days":5}` 在 0.036s 内 DROP `llm_records_20261210`（50 行），保留 20261212（20 行）+今日/明日 2 行，占用 688,128→425,984B；`keep_days=0` TRUNCATE 22 行成功；统计 `size_bytes` 汇总子分区正常。
+  - 隔离靶场 2（旧普通表 `artex_lab_mig`，120 行跨 2026-12-12~16）：迁移保留最新 36 行（ceil 30%，id 85..120）丢弃 84 行，耗时 0.66s，分区 `20261215`(12 行)+`20261216`(24 行)+未来 7 天，序列 last_value=120；新写入与 `INSERT INTO llm_records SELECT * FROM json_populate_record(NULL::llm_records, ...)` 归档恢复写法均路由成功；启动 v0.4.33 后 `/api/storage/stats` 正常；API 清理 DROP 旧分区 10 行、`keep_days=0` TRUNCATE 38 行、打开 `days_auto_enabled` 自动清理按 5 天保留 DROP `llm_records_20261210` 3 行并记录 last_run。
+  - 生产迁移（2026-12-16 20:22:52–20:40:52，停 `artex-a` 执行，无运行中任务）：总行 120,153（30%=36,045.9→ceil 36,046），保留最新 36,046 行（id 204344..240389，ts 2026-12-14 11:56:13 CST ~ 2026-12-16 12:22:19 CST），丢弃旧 84,107 行；分区行数 `20261214`:21,564 / `20261215`:14,452 / `20261216`:30 / `20261217..20261223`:0 + default:0；新表汇总大小约 3.98GB，根分区可用 71G→95G；序列 last_value=240389；索引名 `llm_records_pkey`/`idx_llm_records_ts`/`idx_llm_records_session` 正常。
+  - 生产切 v0.4.33（20:41:38 listening）：health version v0.4.33，日志无 error/panic；`/api/storage/stats` LLM rows=36,046 size_bytes≈3,977,256,960、traffic rows=704,521 size_bytes=6,243,325,051、free_gb≈94.47；`GET /api/llm/records?page=1&size=5` 200 total=36,046（首条 id 240384）；id 240389（最新）与 204344（最旧保留）详情 200，id 204343（已丢弃）404；`/api/llm/records/stats` count=36,046；`POST /api/storage/cleanup {"kind":"llm","keep_days":3650}` 无操作走分区分支 200 0.02s deleted=0；tasks=420、traffic=704,521。
+  - 迁移前失败测试已回滚验证；生产旧表已 DROP（无 `llm_records_legacy_*` 残留）；当前 `llm_records` relkind=p。
+
 ## [v0.4.32] - 2026-12-16
 
 ### 流量 SQLite 按自然日分片（到期清理 = 整片删除，不走 SQL 逐行删）

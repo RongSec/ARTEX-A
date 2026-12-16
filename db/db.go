@@ -97,6 +97,10 @@ func DSN() (dsn, source string, err error) {
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
 type DB struct{ *sql.DB }
 
+// WrapSQLDB wraps an already-open *sql.DB (used by one-off migration CLIs that
+// need custom pool settings before constructing DB).
+func WrapSQLDB(sqlDB *sql.DB) *DB { return &DB{sqlDB} }
+
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
 func ensureDatabase(dsn string) error {
