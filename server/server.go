@@ -345,6 +345,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 磁盘水位守护：低于阈值时按「LLM 原始报文 → 超期审批 → 最久远流量」降级清理
 	// （2026-12-04：磁盘写满曾导致 PG checkpoint 损坏、数据库只能重建）。
 	s.startDiskGuard(s.ctx)
+	// 「按保留天数每日自动清理」：开关打开后每天按各数据集 keep_days 清一次
+	// （流量记录 = 整片删除过期的日分片）。
+	s.startStorageDaysCleanup(s.ctx)
 	s.mcpReg.byAgent = map[string]*mcpToolCacheEntry{}
 	return s
 }

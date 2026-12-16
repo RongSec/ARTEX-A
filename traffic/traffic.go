@@ -102,30 +102,6 @@ const (
 	// maxBlobRead caps one traffic_blob read so paging through a large body never
 	// floods the agent's context.
 	maxBlobRead = 8 * 1024
-	// autoVacuumIncremental is SQLite's numeric value for auto_vacuum=incremental.
-	autoVacuumIncremental = 2
-	// reclaimChunkPages bounds how much index space one locked step returns to the
-	// filesystem (pages are 4KiB, so ~32MB). Reclamation holds the write lock, and
-	// record() runs before go-mitmproxy replies to the client, so an unbounded
-	// pass would stall the very requests being recorded.
-	reclaimChunkPages = 8192
-	// reclaimMergePages bounds the full-text merge done alongside each chunk.
-	// Deleting from a contentless_delete index only writes tombstones; merging is
-	// what discards them, and left undone the index grows on every deletion.
-	reclaimMergePages = 256
-	// reclaimMergeSteps bounds how many merges one reclamation performs. fts5
-	// offers no way to ask whether an index has settled — its special INSERT
-	// registers a row change of its own, so change counting cannot tell a real
-	// merge from a no-op — so the budget is simply spent down, and whatever is
-	// left over falls to the next deletion.
-	reclaimMergeSteps = 16
-	// reclaimMaxSteps backstops the loop. Both merging and incremental_vacuum are
-	// documented to stop making progress eventually, but a reclamation that cannot
-	// converge must give up rather than spin holding the write lock.
-	reclaimMaxSteps = 512
-	// reclaimBudget caps one background reclamation. Deleting a busy host can free
-	// gigabytes, and the next deletion resumes wherever this one stopped.
-	reclaimBudget = 5 * time.Minute
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -133,34 +109,30 @@ const (
 // and the catalog migration cannot drift apart.
 const TrafficSearchDescription = "查询记录代理已抓取的目标流量（必须指定 host；支持裸主机、主机:端口或完整 URL，可再按 URL 子串或正文关键词过滤）。指定端口时只返回该服务的流量，避免同一 IP 的不同端口串包。body_contains 会在已抓取的请求/响应头与正文中做全文搜索，支持任意子串和中文（至少 3 个字符）。仅返回极轻量索引(id/method/url/status/resp_len)，不含响应内容；结果非空后必须用 traffic_get 逐条核实请求/响应，再把确实支持当前漏洞的 ID 交给 bind_finding_traffic。默认只返回 3 条、每页最多 10 条；结果多时用 page 翻页。"
 
-// Traffic runs the recording proxy and owns the file tree + index.
+// Traffic runs the recording proxy and owns the sharded traffic store.
+//
+// Storage is one self-contained directory per local day under _shards/YYYYMMDD
+// (see shard.go). mu guards the shard map and shard lifetime (readers hold
+// RLock for the whole query so a shard being dropped cannot be closed underneath
+// them); wmu serializes every mutation — record(), host deletes, shard creation
+// and whole-shard drops.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir    string
+	addr   string
+	wmu    sync.Mutex // serializes record() / deletes / shard create+drop
+	mu     sync.RWMutex
+	shards map[string]*shard
+	seq    atomic.Int64
+	proxy  *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
 	fts bool
-	// reaping tracks background reclamation of legacy trees and index space, so
-	// shutdown and tests can wait for it instead of racing it.
+	// reaping tracks background removal of legacy host trees, so shutdown and
+	// tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
-	// incrementalVacuum reports whether the index can return freed pages to the
-	// filesystem on its own. False on a database created before this was the
-	// default: PRAGMA incremental_vacuum is a silent no-op there, so deletions
-	// reclaim nothing until an explicit full compaction converts the file.
-	incrementalVacuum bool
-	// reclaiming keeps a single background reclamation in flight. Concurrent ones
-	// would only contend for wmu, never finish sooner.
-	reclaiming atomic.Bool
-	// 2026-12-15：prune 跳过 FTS 逐行删除后，后台重建全文索引只允许一个在跑。
-	ftsRebuild atomic.Bool
-	// closed is shut by Close so a reclamation abandons its remaining budget
-	// instead of holding shutdown open for minutes. Nil on the zero value, which
-	// stopping() treats as "not closing".
+	// closed is shut by Close so background work can stop early. Nil on the zero
+	// value, which stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
@@ -174,32 +146,27 @@ type Traffic struct {
 	upstream atomic.Pointer[url.URL]
 }
 
-// Open initializes the traffic tree, blob store and SQLite index under dir.
+// Open initializes the traffic tree and opens every existing day shard under
+// dir/_shards. A legacy single-database layout (dir/_index/index.sqlite) is
+// refused with an explicit message: it must be split into day shards first with
+// the traffic-migrate tool, so a half-migrated store can never be silently
+// mistaken for an empty one.
 func Open(dir, addr string) (*Traffic, error) {
-	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
+	for _, d := range []string{dir, filepath.Join(dir, shardsDirName), filepath.Join(dir, "_ca")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
 	}
-	// busy_timeout is a per-connection setting, so it belongs in the DSN rather
-	// than in a one-off Exec: the pool opens connections on demand, and an Exec
-	// only configures whichever one happened to serve it — leaving every other
-	// connection to fail instantly the moment a writer holds the database.
-	// The driver splits the DSN at the first '?', so a data directory containing
-	// one would silently name a different file; that path falls back to a bare
-	// DSN, where initIndex still applies the pragmas to its own connection.
-	index := filepath.Join(dir, "_index", "index.sqlite")
-	dsn := index
-	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	legacy := filepath.Join(dir, "_index", "index.sqlite")
+	if _, err := os.Stat(legacy); err == nil {
+		return nil, fmt.Errorf("检测到旧版单库索引 %s：请先运行 traffic-migrate 拆分为按天分片（%s/YYYYMMDD），迁移完成后改名或移走 _index 目录再启动", legacy, shardsDirName)
 	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
+	t := &Traffic{dir: dir, addr: addr, shards: map[string]*shard{}, closed: make(chan struct{})}
+	t.fts = probeFTS()
+	if !t.fts {
+		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）")
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
-	if err := t.initIndex(); err != nil {
-		db.Close()
+	if err := t.loadShards(); err != nil {
 		return nil, err
 	}
 
@@ -213,7 +180,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
-		db.Close()
+		t.closeShardDBs()
 		return nil, err
 	}
 	// Upstream selection. By default (no global egress proxy set) targets are
@@ -235,66 +202,6 @@ func Open(dir, addr string) (*Traffic, error) {
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	return t, nil
-}
-
-// initIndex applies the schema on a single pinned connection. Pinning is what
-// makes auto_vacuum reliable: it can only be set while the database still holds
-// no tables, and only the VACUUM that follows writes it into the file header —
-// two steps a pooled *sql.DB is free to route to different connections, which
-// would silently drop the setting.
-//
-// auto_vacuum=incremental is what lets a deletion hand freed pages back to the
-// filesystem. Without it SQLite merely chains them onto its freelist, so the
-// index file never shrinks no matter how much traffic is deleted — and since
-// every body below maxInlineBody lives in that file, plus a trigram index
-// roughly twice the size of the text it covers, a capture-heavy install ends up
-// holding gigabytes for traffic it no longer has. On a database that already has
-// tables the pragma is a documented no-op, so installs created before this keep
-// auto_vacuum=0 until a full compaction converts the file; incrementalVacuum
-// records that so reclaim can say so instead of pretending to reclaim.
-func (t *Traffic) initIndex() error {
-	ctx := context.Background()
-	conn, err := t.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
-	// still correct: journal_mode persists in the file header, which is what every
-	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
-		if _, err := conn.ExecContext(ctx, p); err != nil {
-			return err
-		}
-	}
-	var tables int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&tables); err != nil {
-		return err
-	}
-	if tables == 0 {
-		for _, p := range []string{`PRAGMA auto_vacuum=incremental`, `VACUUM`} {
-			if _, err := conn.ExecContext(ctx, p); err != nil {
-				return err
-			}
-		}
-	}
-	var mode int
-	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		return err
-	}
-	t.incrementalVacuum = mode == autoVacuumIncremental
-	if !t.incrementalVacuum {
-		log.Printf("[traffic] 索引库未启用增量回收（auto_vacuum=%d）：删除流量不会缩小 index.sqlite，需要执行一次存储压缩来转换", mode)
-	}
-	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
-		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）：%v", err)
-		return nil
-	}
-	t.fts = true
-	return nil
 }
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
@@ -364,17 +271,17 @@ func (t *Traffic) CACertPath() string {
 // Start runs the proxy (blocking); run in a goroutine.
 func (t *Traffic) Start() error { return t.proxy.Start() }
 
-// Close waits for background tree reclamation to finish before closing the
-// index, so shutdown never leaves a goroutine unlinking files out from under a
-// removed data directory. Index-space reclamation is signalled to stop first:
-// it holds a whole minutes-long budget, and finishing it is never worth delaying
-// shutdown for — the next deletion resumes it.
+// Close waits for background tree removal to finish before closing every shard
+// handle, so shutdown never leaves a goroutine unlinking files out from under a
+// removed data directory.
 func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
 	t.reaping.Wait()
-	return t.db.Close()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closeShardDBs()
 }
 
 // stopping reports whether Close has been called. A nil channel (the zero value)
@@ -387,7 +294,21 @@ func (t *Traffic) stopping() bool {
 		return false
 	}
 }
-func (t *Traffic) DB() *sql.DB { return t.db }
+
+// DB returns today's shard database, creating the day's shard on demand. It is
+// kept for tests and diagnostics that seed or inspect rows directly; all
+// production read/write paths go through Traffic's methods so they see every
+// shard, not just today's.
+func (t *Traffic) DB() *sql.DB {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	sh, err := t.shardForDay(shardKeyForTime(time.Now()))
+	if err != nil {
+		log.Printf("[traffic] 打开当日分片失败：%v", err)
+		return nil
+	}
+	return sh.db
+}
 
 // sink is the go-mitmproxy addon that records completed exchanges.
 type sink struct {
@@ -455,12 +376,21 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	// The row lives in today's shard (local date); the shard is created on the
+	// first exchange of the day. A shard creation failure loses this exchange
+	// only — never the older shards.
+	sh, err := t.shardForDay(shardKeyForTime(now))
+	if err != nil {
+		log.Printf("[traffic] 记录 %s 失败（打开当日分片）：%v", url, err)
+		return
+	}
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	// work and must not sit inside the SQLite write lock. Large bodies go into the
+	// same shard's _blobs, so dropping the shard directory drops them together.
+	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"), sh.blobRoot())
+	respB := t.spill(f.Response.Body, ct, sh.blobRoot())
 
-	tx, err := t.db.Begin()
+	tx, err := sh.db.Begin()
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
 		return
@@ -528,8 +458,9 @@ type storedBody struct {
 // written to the content-addressed store and keep a readable preview inline so a
 // reader can identify them without fetching the blob. Either way, text bodies
 // are handed to the full-text index in full (up to maxIndexBody) — indexing is
-// independent of where the bytes end up.
-func (t *Traffic) spill(body []byte, contentType string) storedBody {
+// independent of where the bytes end up. blobRoot is the owning shard's _blobs
+// directory, so each day's blobs live inside that day's shard directory.
+func (t *Traffic) spill(body []byte, contentType, blobRoot string) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
 	}
@@ -547,8 +478,9 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	sum := sha256.Sum256(body)
 	h := hex.EncodeToString(sum[:])
 	// One bucket level (256 buckets) is enough to keep any single directory small;
-	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
-	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
+	// the store only ever holds bodies above maxInlineBody, deduplicated by hash
+	// within the shard.
+	blobDir := filepath.Join(blobRoot, "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
@@ -687,19 +619,27 @@ func sanitize(s string) string {
 
 var blobHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// blobPath locates a stored blob. Current writes use one bucket level; blobs
-// written before that change used two, so both layouts are probed rather than
-// migrated.
-func (t *Traffic) blobPath(hash string) (string, error) {
+// blobPathLocked locates a stored blob across shards (each segment → that day's
+// _blobs/sha256/xx/). Callers must hold t.mu (read or write), or wmu — which
+// excludes shard drops. Validated as pure hex before touching the filesystem, so
+// a crafted hash can never traverse out of the blob directory.
+func (t *Traffic) blobPathLocked(hash string) (string, error) {
 	hash = strings.ToLower(strings.TrimSpace(hash))
-	// Validated as pure hex before touching the filesystem, so a crafted hash can
-	// never traverse out of the blob directory.
 	if !blobHashRe.MatchString(hash) {
 		return "", fmt.Errorf("非法的 blob hash")
 	}
+	for _, sh := range t.snapshotShards() {
+		p := filepath.Join(sh.blobRoot(), "sha256", hash[:2], hash+".bin")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, nil
+		}
+	}
+	// Legacy top-level store (pre-sharding data/traffic/_blobs, two-level buckets):
+	// consulted last so pre-SQLite rows whose .http files point at "@blob sha256:…"
+	// stay readable without migrating that frozen tree.
 	for _, p := range []string{
-		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
+		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 	} {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p, nil
@@ -708,15 +648,30 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 	return "", fmt.Errorf("blob %s 不存在", hash)
 }
 
+// blobPath is blobPathLocked with the shard-lifetime read lock held.
+func (t *Traffic) blobPath(hash string) (string, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.blobPathLocked(hash)
+}
+
 // Blob opens a spilled body for streaming; the caller must close the file.
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
-	p, err := t.blobPath(hash)
+	t.mu.RLock()
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	if !blobHashRe.MatchString(hash) {
+		t.mu.RUnlock()
+		return nil, 0, fmt.Errorf("非法的 blob hash")
+	}
+	p, err := t.blobPathLocked(hash)
 	if err != nil {
+		t.mu.RUnlock()
 		return nil, 0, err
 	}
 	f, err := os.Open(p)
+	t.mu.RUnlock()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -768,24 +723,10 @@ type ExchangeMeta struct {
 	Path        string `json:"path"`
 }
 
-// Search returns paged exchange metadata (never bodies).
-func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
-	if size <= 0 || size > 500 {
-		size = 100
-	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges`
-	args := []any{}
-	if host != "" {
-		q += ` WHERE host=?`
-		args = append(args, host)
-	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
-	args = append(args, size, page*size)
-	rows, err := t.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+// exchangeMetaCols is the metadata column list every ExchangeMeta query selects.
+const exchangeMetaCols = `id,ts,host,method,url_template,url,status,content_type,resp_len,path`
+
+func scanExchangeMetas(rows *sql.Rows) ([]ExchangeMeta, error) {
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
@@ -797,16 +738,76 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	return out, rows.Err()
 }
 
+// Search returns paged exchange metadata (never bodies), merged across shards.
+func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
+	if size <= 0 || size > 500 {
+		size = 100
+	}
+	if page < 0 {
+		page = 0
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	shards := t.snapshotShards()
+	if len(shards) == 0 {
+		return nil, nil
+	}
+	where := ""
+	args := []any{}
+	if host != "" {
+		where = ` WHERE host=?`
+		args = append(args, host)
+	}
+	need := page*size + size
+	var all []ExchangeMeta
+	for _, chunk := range chunkShards(shards, maxAttachPerUnion) {
+		union, uargs := unionSQL(chunk, "exchanges", exchangeMetaCols, where, args)
+		udb, err := t.openUnion(chunk)
+		if err != nil {
+			return nil, err
+		}
+		q := `SELECT ` + exchangeMetaCols + ` FROM ` + union + ` ORDER BY ts DESC, id DESC LIMIT ?`
+		rows, err := udb.Query(q, append(uargs, need)...)
+		if err != nil {
+			udb.Close()
+			return nil, err
+		}
+		part, err := scanExchangeMetas(rows)
+		rows.Close()
+		udb.Close()
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, part...)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].TS != all[j].TS {
+			return all[i].TS > all[j].TS
+		}
+		return all[i].ID > all[j].ID
+	})
+	if page*size >= len(all) {
+		return nil, nil
+	}
+	end := page*size + size
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[page*size : end], nil
+}
+
 // ftsFilter builds the SQL condition restricting rows to those whose indexed
 // text matches term. ok is false when full-text search cannot serve the term —
 // no FTS index on this build, or fewer than three characters, which the trigram
 // tokenizer cannot match — leaving callers to fall back to metadata matching.
+// {fts} is a placeholder filled per branch by unionSQL with that branch's own
+// attached shard alias (see unionSQL for why it cannot be left unqualified).
 func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	term = strings.TrimSpace(term)
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
 	}
-	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
+	return `rowid IN (SELECT rowid FROM {fts}.ex_fts WHERE content MATCH ?)`, ftsQuote(term), true
 }
 
 // ftsQuote wraps a term as an FTS5 string literal so that punctuation and query
@@ -918,66 +919,148 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 			add(cond, arg)
 		}
 	}
-	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	shards := t.snapshotShards()
+	if len(shards) == 0 {
+		return nil, 0, nil
 	}
+	// Every chunk of shards evaluates the same filter as one branch of a UNION ALL.
+	// Chunks are needed because SQLite caps one connection at 10 attached databases;
+	// COUNT is summed and the top (page+1)*size rows of each chunk are merged in Go
+	// with the same ORDER BY + id DESC tie-break so pagination stays global.
 	col := sortColumns[strings.ToLower(strings.TrimSpace(f.Sort))]
 	if col == "" {
 		col = "ts"
 	}
 	dir := "DESC"
+	asc := false
 	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
 		dir = "ASC"
+		asc = true
 	}
-	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
-	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
-		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
-	qargs := append(append([]any{}, args...), size, page*size)
-	rs, err := t.db.Query(sel, qargs...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rs.Close()
-	for rs.Next() {
-		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+	need := page*size + size
+	var all []ExchangeMeta
+	for _, chunk := range chunkShards(shards, maxAttachPerUnion) {
+		union, uargs := unionSQL(chunk, "exchanges", exchangeMetaCols, where, args)
+		udb, err := t.openUnion(chunk)
+		if err != nil {
 			return nil, 0, err
 		}
-		rows = append(rows, m)
+		var n int
+		if err = udb.QueryRow(`SELECT COUNT(*) FROM `+union, uargs...).Scan(&n); err != nil {
+			udb.Close()
+			return nil, 0, err
+		}
+		total += n
+		// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
+		// total and pagination stable even when the sort column has many ties.
+		sel := `SELECT ` + exchangeMetaCols + ` FROM ` + union +
+			` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ?`
+		rs, err := udb.Query(sel, append(append([]any{}, uargs...), need)...)
+		if err != nil {
+			udb.Close()
+			return nil, 0, err
+		}
+		part, err := scanExchangeMetas(rs)
+		rs.Close()
+		udb.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		all = append(all, part...)
 	}
-	return rows, total, rs.Err()
+	sort.Slice(all, func(i, j int) bool {
+		var less, greater bool
+		switch col {
+		case "status":
+			less, greater = all[i].Status < all[j].Status, all[i].Status > all[j].Status
+		case "resp_len":
+			less, greater = all[i].RespLen < all[j].RespLen, all[i].RespLen > all[j].RespLen
+		default:
+			less, greater = all[i].TS < all[j].TS, all[i].TS > all[j].TS
+		}
+		if less {
+			return asc
+		}
+		if greater {
+			return !asc
+		}
+		return all[i].ID > all[j].ID
+	})
+	if page*size >= len(all) {
+		return nil, total, nil
+	}
+	end := page*size + size
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[page*size : end], total, nil
 }
 
 // Get returns the full request/response text of one exchange. Bodies come from
-// the database; rows recorded before bodies moved into SQLite carry a non-empty
+// whichever shard holds the row (the id's timestamp prefix picks the likely
+// shard first); rows recorded before bodies moved into SQLite carry a non-empty
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
-	var reqHead, respHead string
-	var reqBody, respBody []byte
-	var reqBlob, respBlob sql.NullString
-	var reqLen, respLen int
-	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	shards := orderShardsForID(t.snapshotShards(), id)
+	for _, sh := range shards {
+		var reqHead, respHead string
+		var reqBody, respBody []byte
+		var reqBlob, respBlob sql.NullString
+		var reqLen, respLen int
+		err = sh.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
-		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
-	if err == nil {
-		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+			Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
+		if err == nil {
+			return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", "", err
+		}
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", err
+	for _, sh := range shards {
+		var rel string
+		if err = sh.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return "", "", err
+		}
+		if strings.TrimSpace(rel) == "" {
+			return "", "", fmt.Errorf("exchange %s 无正文记录", id)
+		}
+		rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
+		pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+		return string(rb), string(pb), nil
 	}
+	return "", "", sql.ErrNoRows
+}
 
-	var rel string
-	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
-		return "", "", err
+// orderShardsForID puts the shard implied by the id's unix-second prefix first
+// (ids are "%d-%04d"), then the rest — one indexed lookup in the common case.
+func orderShardsForID(shards []*shard, id string) []*shard {
+	if i := strings.IndexByte(id, '-'); i > 0 {
+		if sec, err := strconv.ParseInt(id[:i], 10, 64); err == nil && sec > 0 {
+			key := shardKeyForTS(sec)
+			out := make([]*shard, 0, len(shards))
+			for _, sh := range shards {
+				if sh.key == key {
+					out = append(out, sh)
+				}
+			}
+			for _, sh := range shards {
+				if sh.key != key {
+					out = append(out, sh)
+				}
+			}
+			return out
+		}
 	}
-	if strings.TrimSpace(rel) == "" {
-		return "", "", fmt.Errorf("exchange %s 无正文记录", id)
-	}
-	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	return string(rb), string(pb), nil
+	return shards
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
@@ -1001,38 +1084,98 @@ type HostCount struct {
 }
 
 // Hosts returns distinct recorded hosts with exchange counts, most recent
-// activity first — powers the page's target picker.
+// activity first — powers the page's target picker. Counts merge all shards.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
-	if err != nil {
-		return nil, err
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	shards := t.snapshotShards()
+	if len(shards) == 0 {
+		return nil, nil
 	}
-	defer rows.Close()
-	var out []HostCount
-	for rows.Next() {
-		var h HostCount
-		var last int64
-		if err := rows.Scan(&h.Host, &h.Count, &last); err != nil {
+	type hostAgg struct {
+		count int
+		last  int64
+	}
+	merged := map[string]*hostAgg{}
+	for _, chunk := range chunkShards(shards, maxAttachPerUnion) {
+		union, _ := unionSQL(chunk, "exchanges", "host, ts", "", nil)
+		udb, err := t.openUnion(chunk)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, h)
+		rows, err := udb.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM ` + union + ` GROUP BY host`)
+		if err != nil {
+			udb.Close()
+			return nil, err
+		}
+		for rows.Next() {
+			var host string
+			var count int
+			var last int64
+			if err := rows.Scan(&host, &count, &last); err != nil {
+				rows.Close()
+				udb.Close()
+				return nil, err
+			}
+			a := merged[host]
+			if a == nil {
+				a = &hostAgg{}
+				merged[host] = a
+			}
+			a.count += count
+			if last > a.last {
+				a.last = last
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		udb.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	type hostRow struct {
+		h    HostCount
+		last int64
+	}
+	rowsOut := make([]hostRow, 0, len(merged))
+	for host, a := range merged {
+		rowsOut = append(rowsOut, hostRow{h: HostCount{Host: host, Count: a.count}, last: a.last})
+	}
+	sort.Slice(rowsOut, func(i, j int) bool {
+		if rowsOut[i].last != rowsOut[j].last {
+			return rowsOut[i].last > rowsOut[j].last
+		}
+		return rowsOut[i].h.Host < rowsOut[j].h.Host
+	})
+	out := make([]HostCount, len(rowsOut))
+	for i := range rowsOut {
+		out[i] = rowsOut[i].h
+	}
+	return out, nil
 }
 
-// Count returns total recorded exchanges.
+// Count returns total recorded exchanges across all shards.
 func (t *Traffic) Count() (int, error) {
-	var n int
-	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
-	return n, err
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	total := 0
+	for _, sh := range t.snapshotShards() {
+		var n int
+		if err := sh.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n); err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // DeleteHost removes every recorded exchange whose host contains the given
 // substring — mirroring the UI's host filter, so what you filtered is what gets
-// deleted. Everything lives in SQLite, so the deletion is one transaction across
-// the index, bodies, full-text index and blob references. Content-addressed
-// blobs are shared across hosts and so are garbage-collected afterwards rather
-// than deleted by host. Returns rows deleted.
+// deleted. This is the native row-level delete, run per shard (one transaction
+// per shard, all taken before the trees are staged); content-addressed blobs
+// live per shard and are garbage-collected afterwards in every shard.
+// Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	like := "%" + host + "%"
 	t.wmu.Lock()
@@ -1043,49 +1186,66 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	tx, err := t.db.Begin()
-	if err != nil {
-		return 0, err
+	shards := t.shardList()
+	txs := make([]*sql.Tx, 0, len(shards))
+	counts := make([]int64, 0, len(shards))
+	rollback := func(from int) {
+		for _, tx := range txs[from:] {
+			_ = tx.Rollback()
+		}
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `host LIKE ?`, like)
-	if err != nil {
-		return 0, err
+	for _, sh := range shards {
+		tx, err := sh.db.Begin()
+		if err != nil {
+			rollback(0)
+			return 0, err
+		}
+		txs = append(txs, tx)
+		n, err := t.deleteWhere(tx, `host LIKE ?`, like)
+		if err != nil {
+			rollback(0)
+			return 0, err
+		}
+		counts = append(counts, n)
 	}
-	// Staged before the commit so a filesystem failure can still abort the whole
+	// Staged before the commits so a filesystem failure can still abort the whole
 	// deletion, and before gcBlobs so reference collection sees the correct live
 	// set — a staged tree is invisible to it.
 	stageDir, moves, err := t.stageTrees(legacy)
 	if err != nil {
+		rollback(0)
 		return 0, errors.Join(err, restoreTrees(stageDir, moves))
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
+	var committed int64
+	for i, tx := range txs {
+		if err := tx.Commit(); err != nil {
+			rollback(i + 1)
+			return committed, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
+		}
+		committed += counts[i]
 	}
 	t.reapStage(stageDir)
-	if n > 0 {
-		t.reclaim()
+	if committed > 0 {
 		if err := t.gcBlobs(); err != nil {
-			return n, err
+			return committed, err
 		}
 	}
-	return n, nil
+	return committed, nil
 }
 
 // DeleteAll removes every recorded exchange — the page's clear-everything
-// action. It differs from the host-scoped deletions in two ways. It sweeps host
-// directories without consulting the index, because "clear everything" should
-// leave nothing behind and a directory whose rows are already gone would
-// otherwise survive. And it ends with a full compaction: VACUUM costs what it
-// keeps, so an emptied index is the one moment it is free, and it is also the
-// only way to switch on auto_vacuum for a database created without it.
+// action. With per-day shards this is simply "drop every shard directory": the
+// index, its WAL, the full-text table and the shard's blobs go with it in one
+// unlink, no VACUUM and no row-by-row delete. Legacy host trees left by the
+// pre-SQLite layout are staged and removed as well, so "clear everything" leaves
+// nothing behind.
 //
 // Evidence already bound to a finding is untouched. Those bodies were copied
 // into the evidence store when they were bound, precisely so that disposable
 // traffic could be cleared without taking proof with it.
 //
-// Returns the number of exchanges deleted and how many bytes of index the
-// compaction handed back.
+// Returns the number of exchanges deleted and how many bytes of index files the
+// drop handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -1094,40 +1254,31 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	tx, err := t.db.Begin()
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
-		return 0, 0, err
-	}
-	// Staged before the commit so a filesystem failure can still abort the whole
-	// deletion, exactly as in DeleteHost.
 	stageDir, moves, err := t.stageTrees(trees)
 	if err != nil {
 		return 0, 0, errors.Join(err, restoreTrees(stageDir, moves))
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
+	var errs []error
+	for _, sh := range t.shardList() {
+		n, _, derr := t.dropShardLocked(sh)
+		if derr != nil {
+			errs = append(errs, derr)
+			continue
+		}
+		deleted += n
 	}
 	t.reapStage(stageDir)
-	if err := t.gcBlobs(); err != nil {
-		return deleted, 0, err
+	reclaimed = before - t.indexBytes()
+	if reclaimed < 0 {
+		reclaimed = 0
 	}
-	if err := t.compactIndex(); err != nil {
-		// The deletion is already durable; compaction is disk space, not
-		// correctness, so it must not turn a completed purge into a failed one.
-		log.Printf("[traffic] 压实索引失败：%v", err)
-		return deleted, 0, nil
-	}
-	return deleted, before - t.indexBytes(), nil
+	return deleted, reclaimed, errors.Join(errs...)
 }
 
 // allHostTrees lists every host directory left by the pre-SQLite layout. Unlike
 // hostTrees it does not go through the index, so it also finds directories whose
 // rows are already gone. Underscore-prefixed entries are the store's own
-// (_index, _blobs, _ca, _delete_staging) and are never hosts.
+// (_shards, _ca, _delete_staging) and are never hosts.
 func (t *Traffic) allHostTrees() ([]string, error) {
 	entries, err := os.ReadDir(t.dir)
 	if err != nil {
@@ -1140,46 +1291,6 @@ func (t *Traffic) allHostTrees() ([]string, error) {
 		}
 	}
 	return dirs, nil
-}
-
-// compactIndex rewrites the index into a fresh file, which is what actually
-// returns its pages to the filesystem. VACUUM's runtime and temporary space
-// scale with the content it keeps, so this is only reached right after DeleteAll
-// has emptied the index — never as a routine step. It doubles as the conversion
-// path for a database created before auto_vacuum=incremental: that pragma only
-// takes effect through the VACUUM that follows it, and both must run on the same
-// connection. Callers must hold wmu.
-func (t *Traffic) compactIndex() error {
-	ctx := context.Background()
-	conn, err := t.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if t.fts {
-		// A full merge, not the bounded one reclaim uses: with the index emptied
-		// there is nothing left to merge, so this only discards the tombstones.
-		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('optimize')`); err != nil {
-			return fmt.Errorf("合并全文索引: %w", err)
-		}
-	}
-	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum=incremental`); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
-		return fmt.Errorf("压实索引: %w", err)
-	}
-	var mode int
-	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		return err
-	}
-	// A legacy database has just been converted, so later deletions can reclaim
-	// space on their own instead of waiting for another purge.
-	t.incrementalVacuum = mode == autoVacuumIncremental
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return fmt.Errorf("截断 WAL: %w", err)
-	}
-	return nil
 }
 
 // deleteWhere removes every trace of the exchanges matching the condition:
@@ -1206,27 +1317,39 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	return n, nil
 }
 
-// hostTrees returns the on-disk directory of every host matching the condition.
-// Exchanges recorded since bodies moved into SQLite have no directory at all, so
-// most of these paths simply will not exist — staging skips those. The lookup is
-// deliberately not restricted to rows with a path: a host whose index rows are
-// already gone can still have an orphaned directory, and deleting the host should
-// take that with it.
+// hostTrees returns the on-disk directory of every host matching the condition,
+// looked up across all shards. Exchanges recorded since bodies moved into SQLite
+// have no directory at all, so most of these paths simply will not exist —
+// staging skips those. The lookup is deliberately not restricted to rows with a
+// path: a host whose index rows are already gone can still have an orphaned
+// directory, and deleting the host should take that with it.
 func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
-	rows, err := t.db.Query(`SELECT DISTINCT host FROM exchanges WHERE `+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var dirs []string
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
+	seen := map[string]struct{}{}
+	for _, sh := range t.shardList() {
+		rows, err := sh.db.Query(`SELECT DISTINCT host FROM exchanges WHERE `+where, args...)
+		if err != nil {
 			return nil, err
 		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			seen[h] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	dirs := make([]string, 0, len(seen))
+	for h := range seen {
 		dirs = append(dirs, filepath.Join(t.dir, sanitize(h)))
 	}
-	return dirs, rows.Err()
+	sort.Strings(dirs)
+	return dirs, nil
 }
 
 type stagedTrafficPath struct {
@@ -1388,15 +1511,15 @@ func (t *Traffic) DeleteHostsExact(hosts []string) (int64, error) {
 	return deleted, nil
 }
 
-// HostDeleteStage keeps the SQLite delete transaction open so a task deletion
-// can be coordinated with PostgreSQL: the traffic side is staged here and only
-// committed once the caller's own transaction has succeeded. The Traffic write
-// lock is held until Commit or Rollback, so no recorder can add rows or a blob
-// reference for a host that is mid-deletion. Rolling back is just a transaction
-// rollback now that nothing is moved on disk.
+// HostDeleteStage keeps one SQLite delete transaction per shard open so a task
+// deletion can be coordinated with PostgreSQL: the traffic side is staged here
+// and only committed once the caller's own transaction has succeeded. The
+// Traffic write lock is held until Commit or Rollback, so no recorder can add
+// rows or a blob reference for a host that is mid-deletion. Rolling back is just
+// a transaction rollback per shard plus restoring any staged legacy trees.
 type HostDeleteStage struct {
 	traffic  *Traffic
-	tx       *sql.Tx
+	txs      []*sql.Tx
 	stageDir string
 	moves    []stagedTrafficPath
 	deleted  int64
@@ -1460,17 +1583,20 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		legacy = append(legacy, filepath.Join(t.dir, sanitize(h)))
 	}
 
-	tx, err := t.db.Begin()
-	if err != nil {
-		return abort(err)
-	}
-	stage.tx = tx
-	for _, h := range unique {
-		n, err := t.deleteWhere(tx, `host=?`, h)
-		if err != nil {
-			return fail(err)
+	var err error
+	for _, sh := range t.shardList() {
+		tx, txErr := sh.db.Begin()
+		if txErr != nil {
+			return abort(txErr)
 		}
-		stage.deleted += n
+		stage.txs = append(stage.txs, tx)
+		for _, h := range unique {
+			n, err := t.deleteWhere(tx, `host=?`, h)
+			if err != nil {
+				return fail(err)
+			}
+			stage.deleted += n
+		}
 	}
 
 	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
@@ -1576,7 +1702,6 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		needsGC = true
 	}
 	if needsGC {
-		t.reclaim()
 		if err := t.gcBlobs(); err != nil {
 			errs = append(errs, err)
 		}
@@ -1586,29 +1711,43 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 
 func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {
 	for _, host := range hosts {
-		var count int
-		if err := t.db.QueryRow(`SELECT count(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil {
-			return false, err
-		}
-		if count > 0 {
-			return false, nil
+		for _, sh := range t.shardList() {
+			var count int
+			if err := sh.db.QueryRow(`SELECT count(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil {
+				return false, err
+			}
+			if count > 0 {
+				return false, nil
+			}
 		}
 	}
 	return true, nil
 }
 
 func (t *Traffic) deleteArchivedHosts(hosts []string) error {
-	tx, err := t.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck
-	for _, host := range hosts {
-		if _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
+	var errs []error
+	for _, sh := range t.shardList() {
+		tx, err := sh.db.Begin()
+		if err != nil {
 			return err
 		}
+		berr := error(nil)
+		for _, host := range hosts {
+			if _, derr := t.deleteWhere(tx, `host=?`, host); derr != nil {
+				berr = derr
+				break
+			}
+		}
+		if berr != nil {
+			_ = tx.Rollback()
+			errs = append(errs, berr)
+			continue
+		}
+		if err := tx.Commit(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return tx.Commit()
+	return errors.Join(errs...)
 }
 
 func pathWithin(root, candidate string) bool {
@@ -1637,8 +1776,8 @@ func (s *HostDeleteStage) rollbackLocked() error {
 		return nil
 	}
 	var errs []error
-	if s.tx != nil {
-		if err := s.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+	for _, tx := range s.txs {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 			errs = append(errs, fmt.Errorf("回滚流量索引: %w", err))
 		}
 	}
@@ -1651,24 +1790,28 @@ func (s *HostDeleteStage) rollbackLocked() error {
 }
 
 // Commit makes the staged deletion permanent. SQLite is committed only after
-// the caller has committed its PostgreSQL task deletion.
+// the caller has committed its PostgreSQL task deletion. Each shard's
+// transaction is committed in turn; if one fails the rest are rolled back and
+// the staged trees restored.
 func (s *HostDeleteStage) Commit() error {
 	if s == nil || s.done {
 		return nil
 	}
-	if err := s.tx.Commit(); err != nil {
-		// A failed SQLite commit normally rolls the transaction back. Restore the
-		// trees so the traffic store remains internally consistent and recoverable.
-		restoreErr := restoreTrees(s.stageDir, s.moves)
-		s.done = true
-		s.traffic.wmu.Unlock()
-		return errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreErr)
+	for i, tx := range s.txs {
+		if err := tx.Commit(); err != nil {
+			for _, rest := range s.txs[i+1:] {
+				_ = rest.Rollback()
+			}
+			restoreErr := restoreTrees(s.stageDir, s.moves)
+			s.done = true
+			s.traffic.wmu.Unlock()
+			return errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreErr)
+		}
 	}
 	// Unlinking the staged trees is what used to hold the write lock for hours;
 	// it now runs in the background, while collection below only needs them to be
 	// out of the live tree — which the staging rename already guaranteed.
 	s.traffic.reapStage(s.stageDir)
-	s.traffic.reclaim()
 	var errs []error
 	if err := s.traffic.gcBlobs(); err != nil {
 		errs = append(errs, fmt.Errorf("回收流量 blob: %w", err))
@@ -1678,137 +1821,45 @@ func (s *HostDeleteStage) Commit() error {
 	return errors.Join(errs...)
 }
 
-// indexBytes is the index's real footprint on disk: the database plus its
+// indexBytes is the store's footprint on disk: every shard's database plus its
 // write-ahead log and shared-memory file, since those are what an operator sees
 // the data directory holding.
 func (t *Traffic) indexBytes() int64 {
-	base := filepath.Join(t.dir, "_index", "index.sqlite")
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	var total int64
-	for _, p := range []string{base, base + "-wal", base + "-shm"} {
-		if st, err := os.Stat(p); err == nil {
-			total += st.Size()
+	for _, sh := range t.snapshotShards() {
+		base := sh.dbPath()
+		for _, p := range []string{base, base + "-wal", base + "-shm"} {
+			if st, err := os.Stat(p); err == nil {
+				total += st.Size()
+			}
 		}
 	}
 	return total
 }
 
-// reclaim hands space freed by a deletion back to the filesystem. Deleting rows
-// only makes them invisible: SQLite chains their pages onto a freelist, and
-// deleting from the contentless_delete full-text index writes tombstones rather
-// than removing the postings they hide. Neither shrinks a single byte on disk,
-// and since bodies below maxInlineBody live in that same file, an install that
-// captures heavily ends up holding far more than the traffic it still has.
-//
-// The work is done in the background, in bounded steps that drop the write lock
-// between them, because it is proportional to what was deleted — freeing several
-// gigabytes under one lock would stall record(), which go-mitmproxy calls before
-// it replies to the client, and so would stall the requests being recorded.
-// Safe to call with wmu held: the background pass simply waits for it.
-//
-// Best-effort throughout. Failing to reclaim costs disk space, never
-// correctness, so errors are logged and the next deletion resumes the work.
-func (t *Traffic) reclaim() {
-	if !t.reclaiming.CompareAndSwap(false, true) {
-		return // one pass at a time; a second would only contend for the lock
-	}
-	t.reaping.Go(func() {
-		defer t.reclaiming.Store(false)
-		// One pinned connection for the whole pass: a long reclamation issues
-		// hundreds of statements, and letting the pool hand each one a different
-		// connection would both churn connections and split the freelist readings
-		// that decide when to stop away from the vacuum they measure.
-		ctx := context.Background()
-		conn, err := t.db.Conn(ctx)
-		if err != nil {
-			log.Printf("[traffic] 回收索引空间失败（获取连接）：%v", err)
-			return
-		}
-		defer conn.Close()
-		deadline := time.Now().Add(reclaimBudget)
-		merges := reclaimMergeSteps
-		for step := 0; ; step++ {
-			t.wmu.Lock()
-			progressed, err := t.reclaimChunk(ctx, conn, &merges)
-			t.wmu.Unlock()
-			if err != nil {
-				log.Printf("[traffic] 回收索引空间失败：%v", err)
-				return
-			}
-			if !progressed {
-				break
-			}
-			if t.stopping() {
-				return // shutdown must not wait out the remaining budget
-			}
-			if step+1 >= reclaimMaxSteps {
-				log.Printf("[traffic] 索引空间回收未做完（已用满 %d 步上限），下次删除时继续", reclaimMaxSteps)
-				return
-			}
-			if time.Now().After(deadline) {
-				log.Printf("[traffic] 索引空间回收未做完（已用满 %s 预算），下次删除时继续", reclaimBudget)
-				return
-			}
-		}
-		// Truncating the log is what makes the reclamation visible on disk: in WAL
-		// mode the freed pages are recorded there first, and a PASSIVE checkpoint
-		// would leave the log itself sitting at its high-water mark.
-		t.wmu.Lock()
-		defer t.wmu.Unlock()
-		if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			log.Printf("[traffic] 截断 WAL 失败：%v", err)
-		}
-	})
-}
-
-// reclaimChunk does one bounded step and reports whether it made progress, which
-// is what the caller loops on. merges carries the remaining full-text merge
-// budget and is spent down here. Callers must hold wmu.
-func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int) (bool, error) {
-	progressed := false
-	if t.fts && *merges > 0 {
-		// A negative rank is fts5's page budget for one incremental merge.
-		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)`, -reclaimMergePages); err != nil {
-			return false, fmt.Errorf("合并全文索引: %w", err)
-		}
-		*merges--
-		progressed = true
-	}
-	if !t.incrementalVacuum {
-		// incremental_vacuum is a silent no-op on a database created with
-		// auto_vacuum=0; only a full compaction can convert one. Merging the
-		// full-text index above still pays off, so stop here rather than earlier.
-		return progressed, nil
-	}
-	var before, after int
-	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&before); err != nil {
-		return false, err
-	}
-	if before == 0 {
-		return progressed, nil
-	}
-	// The budget is a constant and PRAGMA arguments cannot be bound as parameters.
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages)); err != nil {
-		return false, fmt.Errorf("回收索引空闲页: %w", err)
-	}
-	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&after); err != nil {
-		return false, err
-	}
-	// Progress, not an empty freelist, is the right stopping condition:
-	// incremental_vacuum can only release pages it manages to move to the end of
-	// the file, so a residual freelist it cannot shrink is a normal outcome.
-	return progressed || after < before, nil
-}
-
-// gcBlobs removes blobs that no remaining exchange references. Live references
-// come from blob_refs, so collection is one query plus a sweep of the blob
-// directory — no exchange body is ever read. Emptied bucket directories are
-// removed as well; the previous file-scanning collector deleted only files and
-// left the buckets behind permanently. Best-effort: walk errors only skip the
-// affected entries. Callers must hold wmu so this never races a concurrent
-// record() writing a fresh blob + reference.
+// gcBlobs removes unreferenced blobs inside every shard's own blob store.
+// Callers must hold wmu so collection never races a concurrent record().
 func (t *Traffic) gcBlobs() error {
+	var errs []error
+	for _, sh := range t.shardList() {
+		if err := t.gcBlobsOf(sh); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// gcBlobsOf removes blobs in one shard that no exchange in that same shard
+// references. Live references come from the shard's blob_refs, so collection is
+// one query plus a sweep of its blob directory — no exchange body is ever read.
+// Emptied bucket directories are removed as well. Best-effort: walk errors only
+// skip the affected entries. Callers must hold wmu so this never races a
+// concurrent record() writing a fresh blob + reference.
+func (t *Traffic) gcBlobsOf(sh *shard) error {
 	refs := make(map[string]struct{})
-	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
+	rows, err := sh.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
 	if err != nil {
 		return err
 	}
@@ -1828,7 +1879,7 @@ func (t *Traffic) gcBlobs() error {
 		return err
 	}
 
-	root := filepath.Join(t.dir, "_blobs", "sha256")
+	root := filepath.Join(sh.blobRoot(), "sha256")
 	var buckets []string
 	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
@@ -1848,9 +1899,8 @@ func (t *Traffic) gcBlobs() error {
 	}); err != nil {
 		return err
 	}
-	// Deepest first, so a two-level bucket left by the old layout collapses fully.
-	// Remove fails harmlessly on a non-empty directory — exactly the guard needed
-	// to avoid deleting a bucket that still holds live blobs.
+	// Deepest first. Remove fails harmlessly on a non-empty directory — exactly the
+	// guard needed to avoid deleting a bucket that still holds live blobs.
 	sort.Slice(buckets, func(i, j int) bool { return len(buckets[i]) > len(buckets[j]) })
 	for _, b := range buckets {
 		os.Remove(b)
@@ -1865,8 +1915,12 @@ func (t *Traffic) gcBlobs() error {
 // the tree walk is transitional rather than a permanent cost.
 func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 	var n int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&n); err != nil {
-		return err
+	for _, sh := range t.shardList() {
+		var c int
+		if err := sh.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&c); err != nil {
+			return err
+		}
+		n += c
 	}
 	if n == 0 {
 		return nil
@@ -1910,21 +1964,21 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
+	where := ` WHERE 1=1`
 	args := []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
 			return nil, err
 		}
-		q += ` AND host=?`
+		where += ` AND host=?`
 		args = append(args, hostName)
 		if port != "" {
 			// Recorded rows historically store URL.Hostname() (without the port),
 			// so constrain the original URL authority as a compatibility fallback.
 			// New and old captures therefore share the same search contract.
 			authority := net.JoinHostPort(hostName, port)
-			q += ` AND (url LIKE ? OR url LIKE ? OR url LIKE ?)`
+			where += ` AND (url LIKE ? OR url LIKE ? OR url LIKE ?)`
 			args = append(args,
 				"%://"+authority+"/%",
 				"%://"+authority+"?%",
@@ -1933,7 +1987,7 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		}
 	}
 	if contains != "" {
-		q += ` AND (url LIKE ? OR url_template LIKE ?)`
+		where += ` AND (url LIKE ? OR url_template LIKE ?)`
 		args = append(args, "%"+contains+"%", "%"+contains+"%")
 	}
 	if b := strings.TrimSpace(bodyContains); b != "" {
@@ -1944,25 +1998,51 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 			}
 			return nil, fmt.Errorf("正文搜索关键词至少需要 %d 个字符（当前 %d 个）", minTrigram, utf8.RuneCountInString(b))
 		}
-		q += ` AND ` + cond
+		where += ` AND ` + cond
 		args = append(args, arg)
 	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, page*limit)
-	rows, err := t.db.Query(q, args...)
-	if err != nil {
-		return nil, err
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	shards := t.snapshotShards()
+	if len(shards) == 0 {
+		return nil, nil
 	}
-	defer rows.Close()
-	var out []ExchangeMeta
-	for rows.Next() {
-		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+	need := page*limit + limit
+	var all []ExchangeMeta
+	for _, chunk := range chunkShards(shards, maxAttachPerUnion) {
+		union, uargs := unionSQL(chunk, "exchanges", exchangeMetaCols, where, args)
+		udb, err := t.openUnion(chunk)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, m)
+		q := `SELECT ` + exchangeMetaCols + ` FROM ` + union + ` ORDER BY ts DESC, id DESC LIMIT ?`
+		rows, err := udb.Query(q, append(uargs, need)...)
+		if err != nil {
+			udb.Close()
+			return nil, err
+		}
+		part, err := scanExchangeMetas(rows)
+		rows.Close()
+		udb.Close()
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, part...)
 	}
-	return out, rows.Err()
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].TS != all[j].TS {
+			return all[i].TS > all[j].TS
+		}
+		return all[i].ID > all[j].ID
+	})
+	if page*limit >= len(all) {
+		return nil, nil
+	}
+	end := page*limit + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[page*limit : end], nil
 }
 
 // normalizeSearchHost accepts the forms agents commonly have at hand while

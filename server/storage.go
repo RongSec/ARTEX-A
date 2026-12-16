@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,13 +41,15 @@ var storageTables = []storageTable{
 	// 24h 增量 SQL 一直失败、界面恒显示 —）。
 	{Key: "activity", Name: "任务活动", Table: "activity", TSCol: "created_at"},
 	{Key: "intercept", Name: "审批记录", Table: "intercept_pending", TSCol: "created_at"},
-	// 流量不是 PG 表：落盘在 data/traffic（index.sqlite + _blobs）。
+	// 流量不是 PG 表：落盘在 data/traffic。2026-12-16 起按天分片：
+	// data/traffic/_shards/YYYYMMDD/index.sqlite + _blobs（每片自带索引与正文）。
 	// 2026-12-10 修：以前写 Table:"traffic" 指向一张不存在的表，界面永远 0。
 	{Key: "traffic", Name: "流量记录", Dir: "traffic"},
 }
 
 // dirStats 统计 data/<dir> 的磁盘占用与索引行数。
-// 流量目录结构：index.sqlite（SQLite 索引）+ _blobs（报文分片）+ _ca（证书）。
+// 流量目录结构（按天分片后）：_shards/YYYYMMDD/index.sqlite + _shards/YYYYMMDD/_blobs + _ca。
+// 大小走文件系统遍历；行数走 Traffic.Stats() 跨片合计（不再直接打开某个 sqlite 文件）。
 func (s *Server) dirStats(dir string) (size, rows, last24 int64) {
 	base := filepath.Join(s.m.dir, dir)
 	_ = filepath.Walk(base, func(_ string, info os.FileInfo, err error) error {
@@ -55,17 +58,13 @@ func (s *Server) dirStats(dir string) (size, rows, last24 int64) {
 		}
 		return nil
 	})
-	// 行数从 SQLite 索引里读；失败不影响大小展示。
-	db, err := sql.Open("sqlite", filepath.Join(base, "_index", "index.sqlite")+"?mode=ro")
-	if err != nil {
-		return size, 0, 0
+	if dir == "traffic" {
+		if tr := s.m.Traffic(); tr != nil {
+			if st, err := tr.Stats(); err == nil {
+				rows, last24 = st.Rows, st.Last24Rows
+			}
+		}
 	}
-	defer db.Close()
-	// 一条 exchanges 记录 = 一次请求/响应（页面「共 N 条」就是这个数）；
-	// blob_refs 只是报文分片引用，不能当条数用。
-	_ = db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&rows)
-	// 2026-12-15：近 24h 新增（此前 Dir 型写死 0，页面恒显示 —）。exchanges.ts 是 unix 秒，有 idx_ex_ts。
-	_ = db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE ts > ?`, time.Now().Add(-24*time.Hour).Unix()).Scan(&last24)
 	return size, rows, last24
 }
 
@@ -151,9 +150,9 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
-	// 2026-12-15：Dir 型（流量）此前走 `DELETE FROM ` 空表名直接 SQL 报错——
-	// 这里改走 traffic.PruneOlderThan。保留天数与存储管理「流量记录」同一份
-	// （storage_keep_days_traffic）。
+	// 2026-12-16：流量按天分片后，到期清理 = 整片删除过期的日分片目录（磁盘级
+	// 删除，不走 SQL 逐行删）。保留天数与存储管理「流量记录」同一份
+	// （storage_keep_days_traffic）；0=全清（删除全部分片目录）。
 	if target.Dir != "" {
 		tr := s.m.Traffic()
 		if tr == nil {
@@ -161,15 +160,18 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		days := keep
+		var n int64
+		var err error
 		if days == 0 {
-			days = 36500 // 0=全清：PruneOlderThan 只吃正数天数，100 年等效全删
+			n, err = tr.DeleteAllShardsCtx(ctx)
+		} else {
+			n, err = tr.PruneOlderThanCtx(ctx, days, s.trafficKeepHosts())
 		}
-		n, err := tr.PruneOlderThanCtx(ctx, days, s.trafficKeepHosts())
 		if err != nil {
 			writeErr(w, 500, "清理流量失败: "+err.Error())
 			return
 		}
-		s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 条")
+		s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 条（整片删除过期日分片）")
 		writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
 		return
 	}
@@ -282,6 +284,11 @@ var _ = json.Marshal
 
 const (
 	settingStorageAutoCleanup = "storage_auto_cleanup_enabled"
+	// 2026-12-16 用户要求：新增「按保留天数每日自动清理」开关（与水位/阈值开关独立）。
+	// 默认关（false）；打开后每天按各数据集 keep_days 清一次（流量记录=整片删过期分片）。
+	settingStorageAutoCleanupDays = "storage_auto_cleanup_days_enabled"
+	// 上次按天自动清理的日期（YYYY-MM-DD），保证一天只跑一次。
+	settingStorageDaysLastRun = "storage_days_cleanup_last_run"
 	// 2026-12-16 用户口径：原来的「阈值 %」不是触发条件（diskguard 只有可用空间 < minFree
 	// 才进入清理分支），前端改为直接暴露 disk_guard_min_free_gb（Alarm 阈值，默认 12G）。
 	settingDiskGuardMinFreeGB = "disk_guard_min_free_gb"
@@ -290,24 +297,30 @@ const (
 )
 
 // storageConfigGet / set —— 前端读写自动清理策略。
+// 两个独立开关：enabled=可用空间低于阈值时自动清理；days_auto_enabled=按保留天数每日自动清理。
 func (s *Server) storageConfigGet(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
 		enabled = v == "1" || v == "true"
 	}
+	daysAuto := s.settingBool(settingStorageAutoCleanupDays, false)
 	minFree := s.settingFloat(settingDiskGuardMinFreeGB, defaultDiskGuardMinFreeGB)
 	keep := map[string]int{}
 	for _, t := range storageTables {
 		keep[t.Key] = s.storageKeepDays(t.Key)
 	}
-	writeJSON(w, 200, map[string]any{"enabled": enabled, "min_free_gb": minFree, "keep_days": keep})
+	writeJSON(w, 200, map[string]any{
+		"enabled": enabled, "days_auto_enabled": daysAuto,
+		"min_free_gb": minFree, "keep_days": keep,
+	})
 }
 
 func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled   *bool          `json:"enabled"`
-		MinFreeGB *float64       `json:"min_free_gb"`
-		KeepDays  map[string]int `json:"keep_days"`
+		Enabled         *bool          `json:"enabled"`
+		DaysAutoEnabled *bool          `json:"days_auto_enabled"`
+		MinFreeGB       *float64       `json:"min_free_gb"`
+		KeepDays        map[string]int `json:"keep_days"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "请求格式错误: "+err.Error())
@@ -319,6 +332,15 @@ func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 			v = "1"
 		}
 		_ = s.m.pg.SetSetting(settingStorageAutoCleanup, v)
+	}
+	turnOnDays := false
+	if body.DaysAutoEnabled != nil {
+		v := "0"
+		if *body.DaysAutoEnabled {
+			v = "1"
+			turnOnDays = true
+		}
+		_ = s.m.pg.SetSetting(settingStorageAutoCleanupDays, v)
 	}
 	if body.MinFreeGB != nil {
 		v := *body.MinFreeGB
@@ -337,11 +359,15 @@ func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 		_ = s.m.pg.SetSetting("storage_keep_days_"+k, strconv.Itoa(d))
 	}
 	s.appendRunLog("存储", "自动清理策略已更新")
+	// 打开「按天自动清理」时立即跑一次（当天没跑过的话），之后由每日定时器接管。
+	if turnOnDays {
+		go s.storageDaysCleanupOnce(context.Background())
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // autoCleanupIfNeeded 由 diskguard 的检查循环调用：磁盘水位达到阈值就按保留天数
-// 自动清理最占空间的数据集（LLM 录制优先），把水位压回去。
+// 自动清理最占空间的数据集（LLM 录制优先），把水位压回去。受 enabled 开关控制。
 func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
 		if v != "1" && !strings.EqualFold(v, "true") {
@@ -354,37 +380,16 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 	if !st.Alarm {
 		return
 	}
-	// 按占用从大到小清理，每类按自己的保留天数。
-	type row struct {
-		key  string
-		size int64
-	}
-	var rows []row
-	for _, t := range storageTables {
-		var size int64
-		if t.Dir != "" {
-			size, _, _ = s.dirStats(t.Dir)
-		} else {
-			_ = s.m.pg.QueryRow(`SELECT COALESCE(pg_total_relation_size($1::regclass),0)`, t.Table).Scan(&size)
-		}
-		rows = append(rows, row{t.Key, size})
-	}
-	for i := 0; i < len(rows); i++ {
-		for j := i + 1; j < len(rows); j++ {
-			if rows[j].size > rows[i].size {
-				rows[i], rows[j] = rows[j], rows[i]
-			}
-		}
-	}
-	for _, rw := range rows {
-		keep := s.storageKeepDays(rw.key)
-		var tbl *storageTable
-		for i := range storageTables {
-			if storageTables[i].Key == rw.key {
-				tbl = &storageTables[i]
-			}
-		}
-		if tbl == nil || keep <= 0 {
+	s.cleanupByKeepDays(ctx, "水位触发")
+}
+
+// cleanupByKeepDays 按各数据集自己的保留天数（keep_days）清一遍全部数据集。
+// 触发方式只影响运行日志措辞：trigger =「水位触发」/「按天定时」。
+// 流量记录走 PruneOlderThanCtx → 整片删除过期的日分片目录（磁盘级删除）。
+func (s *Server) cleanupByKeepDays(ctx context.Context, trigger string) {
+	for _, tbl := range storageTables {
+		keep := s.storageKeepDays(tbl.Key)
+		if keep <= 0 {
 			continue
 		}
 		if tbl.Dir != "" {
@@ -392,13 +397,77 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 			if tr == nil {
 				continue
 			}
-			if n, err := tr.PruneOlderThanCtx(ctx, keep, s.trafficKeepHosts()); err == nil && n > 0 {
-				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 条（水位触发）")
+			n, err := tr.PruneOlderThanCtx(ctx, keep, s.trafficKeepHosts())
+			if err != nil {
+				log.Printf("[storage] 自动清理 %s 失败: %v", tbl.Key, err)
+				continue
+			}
+			if n > 0 {
+				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 条（"+trigger+"，整片删除过期分片）")
 			}
 			continue
 		}
-		if n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch); err == nil && n > 0 {
-			s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（水位触发）")
+		n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
+		if err != nil {
+			log.Printf("[storage] 自动清理 %s 失败: %v", tbl.Key, err)
+			continue
+		}
+		if n > 0 {
+			s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（"+trigger+"）")
 		}
 	}
+}
+
+const (
+	storageDaysCleanupInterval = 30 * time.Minute
+	storageDaysCleanupBootWait = 2 * time.Minute
+)
+
+// startStorageDaysCleanup 拉起「按保留天数每日自动清理」的定时器：服务启动 2 分钟
+// 后先检查一次，之后每 30 分钟检查一次；开关打开且今天还没跑过就跑一遍
+// cleanupByKeepDays（日期记在 settings.storage_days_cleanup_last_run）。
+func (s *Server) startStorageDaysCleanup(ctx context.Context) {
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(storageDaysCleanupBootWait):
+		}
+		s.storageDaysCleanupOnce(ctx)
+		t := time.NewTicker(storageDaysCleanupInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.storageDaysCleanupOnce(ctx)
+			}
+		}
+	}()
+}
+
+// storageDaysCleanupMu serializes storageDaysCleanupOnce between the background
+// ticker and the immediate run kicked off when the switch is turned on, so the
+// same day's cleanup can never start twice.
+var storageDaysCleanupMu sync.Mutex
+
+// storageDaysCleanupOnce 是「按天自动清理」的一次检查：开关关闭直接返回；当天
+// 已经跑过也返回；否则记下今天日期并执行 cleanupByKeepDays。
+func (s *Server) storageDaysCleanupOnce(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	storageDaysCleanupMu.Lock()
+	defer storageDaysCleanupMu.Unlock()
+	if !s.settingBool(settingStorageAutoCleanupDays, false) {
+		return
+	}
+	today := time.Now().Format("2006-01-02")
+	if v, ok, err := s.m.pg.GetSetting(settingStorageDaysLastRun); err == nil && ok && v == today {
+		return
+	}
+	_ = s.m.pg.SetSetting(settingStorageDaysLastRun, today)
+	log.Printf("[storage] 按天自动清理开始（各数据集按 storage_keep_days_* 保留天数）")
+	s.cleanupByKeepDays(ctx, "按天定时")
 }

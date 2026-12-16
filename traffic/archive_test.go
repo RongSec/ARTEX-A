@@ -1,10 +1,12 @@
 package traffic
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
@@ -14,14 +16,15 @@ func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	const (
-		id   = "archive-exchange-1"
-		host = "archive.example"
-	)
+	const host = "archive.example"
+	// ids are "<unix-seconds>-<seq>" and rows live in the shard of their local
+	// day, so the fixture uses a real current timestamp (today's shard).
+	ts := time.Now().Unix()
+	id := fmt.Sprintf("%d-9001", ts)
 	requestHead := "POST /v1/test HTTP/1.1\nHost: archive.example"
 	responseHead := "HTTP/1.1 200 OK\nContent-Type: application/json"
 	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "POST", "/v1/test", "https://archive.example/v1/test", 200,
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ts, host, "POST", "/v1/test", "https://archive.example/v1/test", 200,
 		"application/json", 7, 11, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +153,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "https://"+host+"/", 20
 
 func simulateTrafficStageProcessExit(t *testing.T, stage *HostDeleteStage) {
 	t.Helper()
-	if err := stage.tx.Rollback(); err != nil {
-		t.Fatal(err)
+	for _, tx := range stage.txs {
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stage.done = true
 	stage.traffic.wmu.Unlock()

@@ -17,8 +17,10 @@ package traffic
 //     不带 host 谓词）；裸报文 request-line 为绝对 URI 时也从 URI 取 host。
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -71,24 +73,65 @@ func (t *Traffic) WindowCandidates(sinceUnix, untilUnix int64, limit int) ([]Can
 	if limit <= 0 || limit > maxWindow {
 		limit = maxWindow
 	}
-	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url,e.status,
-  COALESCE(b.req_head,''), COALESCE(CAST(substr(b.req_body,1,?) AS TEXT),''),
-  COALESCE(b.resp_head,''), COALESCE(CAST(substr(b.resp_body,1,?) AS TEXT),'')
-FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id
-WHERE e.ts BETWEEN ? AND ? ORDER BY e.ts ASC, e.id ASC LIMIT ?`, candSnip, candSnip, sinceUnix, untilUnix, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Cand
-	for rows.Next() {
-		var c Cand
-		if err := rows.Scan(&c.ID, &c.TS, &c.Host, &c.Method, &c.URL, &c.Status,
-			&c.ReqHead, &c.ReqSnip, &c.RespHead, &c.RespSnip); err == nil {
-			out = append(out, c)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	// Only shards whose day overlaps the closed window can contain candidates.
+	lo, hi := shardKeyForTS(sinceUnix), shardKeyForTS(untilUnix)
+	var shards []*shard
+	for _, sh := range t.snapshotShards() {
+		if sh.key >= lo && sh.key <= hi {
+			shards = append(shards, sh)
 		}
 	}
-	return out, rows.Err()
+	if len(shards) == 0 {
+		return nil, nil
+	}
+	const cols = `e.id AS id, e.ts AS ts, e.host AS host, e.method AS method, e.url AS url, e.status AS status,
+  COALESCE(b.req_head,'') AS req_head, COALESCE(CAST(substr(b.req_body,1,?) AS TEXT),'') AS req_snip,
+  COALESCE(b.resp_head,'') AS resp_head, COALESCE(CAST(substr(b.resp_body,1,?) AS TEXT),'') AS resp_snip`
+	var out []Cand
+	for _, chunk := range chunkShards(shards, maxAttachPerUnion) {
+		parts := make([]string, 0, len(chunk))
+		args := make([]any, 0, len(chunk)*4+1)
+		for i := range chunk {
+			parts = append(parts, fmt.Sprintf(`SELECT %s FROM s%d.exchanges e LEFT JOIN s%d.exchange_bodies b ON b.id=e.id WHERE e.ts BETWEEN ? AND ?`, cols, i, i))
+			args = append(args, candSnip, candSnip, sinceUnix, untilUnix)
+		}
+		union := "(" + strings.Join(parts, " UNION ALL ") + ")"
+		udb, err := t.openUnion(chunk)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := udb.Query(`SELECT id,ts,host,method,url,status,req_head,req_snip,resp_head,resp_snip FROM `+union+
+			` ORDER BY ts ASC, id ASC LIMIT ?`, append(args, limit)...)
+		if err != nil {
+			udb.Close()
+			return nil, err
+		}
+		for rows.Next() {
+			var c Cand
+			if err := rows.Scan(&c.ID, &c.TS, &c.Host, &c.Method, &c.URL, &c.Status,
+				&c.ReqHead, &c.ReqSnip, &c.RespHead, &c.RespSnip); err == nil {
+				out = append(out, c)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		udb.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TS != out[j].TS {
+			return out[i].TS < out[j].TS
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // ResolveReproSteps is the PURE narrowing core: no I/O, fully unit-testable.

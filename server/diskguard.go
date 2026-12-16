@@ -10,7 +10,7 @@ package server
 // 每级之后重新检查，够了就停：
 //   ① LLM 录制的原始请求/响应字段置空（保留行、token、耗时——统计与页面仍在）
 //   ② 删除超期审批记录（人工审批追溯价值随时间下降）
-//   ③ 删除最久远的流量录制目录（traffic 是最大头，最后动它，因为它是漏洞证据来源）
+//   ③ 删除最久远的流量录制分片（traffic 是最大头，最后动它，因为它是漏洞证据来源）
 // 三级都清完仍不足 MIN 时只告警，不再删除业务数据（避免把用户数据删光）。
 //
 // 配置（settings 表，均可在前端改）：
@@ -23,9 +23,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -117,10 +114,11 @@ func (s *Server) diskGuardOnce(ctx context.Context) {
 		}
 	}
 
-	// ③ 最久远的流量录制（最后手段：它是漏洞证据的来源）
+	// ③ 最久远的流量录制（最后手段：它是漏洞证据的来源）。2026-12-16 起流量按天
+	// 分片，清理单位是整片日分片目录（index + _blobs 一起删）。
 	if freed, removed := s.purgeOldestTraffic(20); removed > 0 {
 		st = s.recheck(st)
-		st.LastAction = fmt.Sprintf("清理最久远流量录制 %d 个 host（约 %.1fG）", removed, float64(freed)/1073741824)
+		st.LastAction = fmt.Sprintf("清理最久远流量分片 %d 个（约 %.1fG）", removed, float64(freed)/1073741824)
 		log.Printf("[diskguard] %s", st.LastAction)
 	}
 
@@ -186,56 +184,14 @@ func diskUsage(path string, minFree float64) diskStatus {
 	return st
 }
 
-// purgeOldestTraffic 删除 data/traffic 下最久未更新的 host 目录，返回释放字节
-// 与删除目录数。只删 host 子目录（index.sqlite 与 _index 目录保留），
-// 这样索引仍可启动，只是历史报文缺失。
+// purgeOldestTraffic 删除最久远的流量日分片（按天分片后清理单位是整片目录），
+// 返回释放字节与删除分片数。这是磁盘告急时的最后一级手段。
 func (s *Server) purgeOldestTraffic(limit int) (int64, int) {
-	root := filepath.Join(s.m.dir, "traffic")
-	entries, err := os.ReadDir(root)
-	if err != nil {
+	tr := s.m.Traffic()
+	if tr == nil {
 		return 0, 0
 	}
-	type cand struct {
-		path string
-		mod  time.Time
-	}
-	var cands []cand
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue // index.sqlite 等文件不动
-		}
-		name := e.Name()
-		if strings.HasPrefix(name, "_") {
-			continue // _index 等内部目录
-		}
-		info, ierr := e.Info()
-		if ierr != nil {
-			continue
-		}
-		cands = append(cands, cand{path: filepath.Join(root, name), mod: info.ModTime()})
-	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].mod.Before(cands[j].mod) })
-	var freed int64
-	removed := 0
-	for _, c := range cands {
-		if removed >= limit {
-			break
-		}
-		var sz int64
-		_ = filepath.Walk(c.path, func(_ string, fi os.FileInfo, err error) error {
-			if err == nil && fi != nil && !fi.IsDir() {
-				sz += fi.Size()
-			}
-			return nil
-		})
-		if err := os.RemoveAll(c.path); err != nil {
-			log.Printf("[diskguard] 删除流量目录失败 %s: %v", c.path, err)
-			continue
-		}
-		freed += sz
-		removed++
-	}
-	return freed, removed
+	return tr.DeleteOldestShards(limit)
 }
 
 // diskGuardStatus 给前端用：当前水位 + 阈值 + 最近动作。

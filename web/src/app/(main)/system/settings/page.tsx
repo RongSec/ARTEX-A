@@ -99,14 +99,18 @@ export default function SystemSettingsPage() {
     void loadStorage();
   }, [loadStorage]);
   const [storageBusy, setStorageBusy] = React.useState(false);
-  const [storagePolicy, setStoragePolicy] = React.useState<{ enabled: boolean; min_free_gb: number } | null>(null);
+  const [storagePolicy, setStoragePolicy] = React.useState<{
+    enabled: boolean;
+    min_free_gb: number;
+    days_auto_enabled: boolean;
+  } | null>(null);
   // 2026-12-09：和并发输入框同一个毛病——以前存 number，用户删末位时被 Number('')||0
   // 归一成 0，光标跟着跳，表现就是「最后一位改不了」。改成存原始字符串，失焦再归一。
   const [keepDraft, setKeepDraft] = React.useState<Record<string, string>>({});
   const loadStoragePolicy = React.useCallback(async () => {
     try {
       const c = await api.storageConfig();
-      setStoragePolicy({ enabled: c.enabled, min_free_gb: c.min_free_gb });
+      setStoragePolicy({ enabled: c.enabled, min_free_gb: c.min_free_gb, days_auto_enabled: !!c.days_auto_enabled });
       const kd: Record<string, string> = {};
       for (const [k, v] of Object.entries(c.keep_days ?? {})) kd[k] = String(v);
       setKeepDraft(kd);
@@ -117,7 +121,12 @@ export default function SystemSettingsPage() {
   React.useEffect(() => {
     void loadStoragePolicy();
   }, [loadStoragePolicy]);
-  async function saveStoragePolicy(patch: { enabled?: boolean; min_free_gb?: number; keep_days?: Record<string, number> }) {
+  async function saveStoragePolicy(patch: {
+    enabled?: boolean;
+    min_free_gb?: number;
+    days_auto_enabled?: boolean;
+    keep_days?: Record<string, number>;
+  }) {
     setStorageBusy(true);
     try {
       await api.storageConfigSet(patch);
@@ -431,7 +440,7 @@ export default function SystemSettingsPage() {
               存储管理
             </CardTitle>
             <CardDescription>
-              审批、活动、LLM 录制、流量都写库；磁盘写满会影响数据库。这里看占用并按保留天数清理。
+              审批、活动、LLM 录制、流量都写库；磁盘写满会影响数据库。这里看占用并按保留天数清理。流量记录按自然日分片存储，到期清理直接删除整天分片目录（不逐行删库，空间立即释放）。
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -460,6 +469,17 @@ export default function SystemSettingsPage() {
                   onBlur={(e) => void saveStoragePolicy({ min_free_gb: Number(e.target.value) || 12 })}
                 />
                 GB
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="storage-auto-days"
+                  checked={!!storagePolicy?.days_auto_enabled}
+                  disabled={storageBusy || !storagePolicy}
+                  onCheckedChange={(v) => void saveStoragePolicy({ days_auto_enabled: v })}
+                />
+                <label htmlFor="storage-auto-days" className="cursor-pointer text-xs">
+                  按保留天数每日自动清理
+                </label>
               </div>
             </div>
             <div className="flex items-center justify-between">

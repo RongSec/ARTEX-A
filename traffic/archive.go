@@ -43,7 +43,9 @@ type ArchiveExchange struct {
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
 // lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// one consistent point in time. Rows are gathered from every shard and merged
+// sorted by (ts, id) — the order the single-database version used to get from
+// ORDER BY on the table.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
@@ -60,50 +62,64 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
-FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
+	hostIn := `host IN (` + strings.Join(placeholders, ",") + `)`
 	snapshot := ArchiveSnapshot{Version: 1}
 	blobs := map[string]struct{}{}
-	for rows.Next() {
-		var item ArchiveExchange
-		var legacyPath string
-		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+	for _, sh := range t.shardList() {
+		rows, err := sh.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
+FROM exchanges WHERE `+hostIn, args...)
+		if err != nil {
 			return 0, err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
+		for rows.Next() {
+			var item ArchiveExchange
+			var legacyPath string
+			if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
+				&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			var reqBlob, respBlob sql.NullString
+			err := sh.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
-		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
+			if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+				req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
+				if readErr != nil && !os.IsNotExist(readErr) {
+					rows.Close()
+					return 0, readErr
+				}
+				resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
+				if readErr != nil && !os.IsNotExist(readErr) {
+					rows.Close()
+					return 0, readErr
+				}
+				item.ReqHead, item.RespHead = string(req), string(resp)
+			} else if err != nil {
+				rows.Close()
+				return 0, err
 			}
-			resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
+			item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
+			for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+				if hash != "" {
+					blobs[hash] = struct{}{}
+				}
 			}
-			item.ReqHead, item.RespHead = string(req), string(resp)
-		} else if err != nil {
+			snapshot.Exchanges = append(snapshot.Exchanges, item)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return 0, err
 		}
-		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
-		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
-			if hash != "" {
-				blobs[hash] = struct{}{}
-			}
+		rows.Close()
+	}
+	sort.SliceStable(snapshot.Exchanges, func(i, j int) bool {
+		if snapshot.Exchanges[i].TS != snapshot.Exchanges[j].TS {
+			return snapshot.Exchanges[i].TS < snapshot.Exchanges[j].TS
 		}
-		snapshot.Exchanges = append(snapshot.Exchanges, item)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
+		return snapshot.Exchanges[i].ID < snapshot.Exchanges[j].ID
+	})
 	for hash := range blobs {
-		source, err := t.blobPath(hash)
+		source, err := t.blobPathLocked(hash)
 		if err != nil {
 			return 0, err
 		}
@@ -128,7 +144,9 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 }
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,
-// and repeated restore attempts are safe after a partial external failure.
+// and repeated restore attempts are safe after a partial external failure. Each
+// archived exchange goes back into the shard of its own day (ts), blobs included,
+// with one transaction per touched shard.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -147,8 +165,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if snapshot.Version != 1 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	// Validate every archived blob up front (name + checksum) before touching the store.
 	for _, hash := range snapshot.Blobs {
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
@@ -161,23 +178,50 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		if hex.EncodeToString(sum[:]) != hash {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
-		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-				return 0, err
-			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
-				return 0, err
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	type shardTx struct {
+		sh *shard
+		tx *sql.Tx
+	}
+	txs := map[string]*shardTx{}
+	var order []string
+	defer func() {
+		for _, k := range order {
+			if stx, ok := txs[k]; ok {
+				_ = stx.tx.Rollback()
 			}
 		}
-	}
-	tx, err := t.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck
+	}()
 	var imported int64
 	for _, item := range snapshot.Exchanges {
+		sh, err := t.shardForDay(shardKeyForTS(item.TS))
+		if err != nil {
+			return imported, err
+		}
+		stx := txs[sh.key]
+		if stx == nil {
+			tx, err := sh.db.Begin()
+			if err != nil {
+				return imported, err
+			}
+			stx = &shardTx{sh: sh, tx: tx}
+			txs[sh.key] = stx
+			order = append(order, sh.key)
+		}
+		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+			if hash == "" {
+				continue
+			}
+			if !blobHashRe.MatchString(hash) {
+				return imported, fmt.Errorf("invalid archived traffic blob %q", hash)
+			}
+			if err := copyArchiveBlob(dir, hash, sh); err != nil {
+				return imported, err
+			}
+		}
+		tx := stx.tx
 		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
 			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
@@ -212,10 +256,30 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		}
 		imported++
 	}
-	if err := tx.Commit(); err != nil {
-		return imported, err
+	for _, k := range order {
+		if err := txs[k].tx.Commit(); err != nil {
+			return imported, err
+		}
+		delete(txs, k)
 	}
 	return imported, nil
+}
+
+// copyArchiveBlob copies one validated archive blob into the shard's own blob
+// store unless that shard already holds it.
+func copyArchiveBlob(archiveDir, hash string, sh *shard) error {
+	dst := filepath.Join(sh.blobRoot(), "sha256", hash[:2], hash+".bin")
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(archiveDir, "blobs", hash+".bin"))
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
 }
 
 func uniqueArchiveHosts(hosts []string) []string {

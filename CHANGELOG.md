@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+## [v0.4.32] - 2026-12-16
+
+### 流量 SQLite 按自然日分片（到期清理 = 整片删除，不走 SQL 逐行删）
+- 存储布局改为 `data/traffic/_shards/YYYYMMDD/{index.sqlite,_blobs,.ready}`：每片自带 exchanges / exchange_bodies / blob_refs / ex_fts 与 `_blobs`，创建新片时先写临时目录并落 `.ready` 标记再发布；`traffic.Open` 检测到旧版 `_index/index.sqlite` 会拒绝启动并提示先跑 `traffic-migrate`，避免半迁移库被误用。
+- 写入路径：`record()` 按当前自然日选择/创建分片，`wmu` 串行化录制、创建分片、删 host 与整片删除；查询走分片快照 + 读锁，删除某片不会关掉正在查询的连接。
+- 存储管理清理（仅流量记录，任务/项目/删 host 的原生删除保持不变）：
+  - 阈值水位清理 `diskGuard` → `DeleteOldestShards(limit)` 删除最旧分片目录；
+  - 到期清理 `PruneOlderThanCtx` → 整片删除早于保留天数的分片目录（带 keep_hosts 保护；日志 `[traffic] 到期清理：删除分片 YYYYMMDD`）；
+  - `keep_days=0` 全清修复：新增 `DeleteAllShardsCtx(ctx)`，逐个删除全部分片目录（旧版 0→36500 天实际清不掉）；
+  - 删 host 仍走原生精确 host 删除，删除后按分片 `blob_refs` 做 per-shard blob GC（跨片同 hash 各自保留/清理）。
+- 每片自带 `_blobs`：删片目录即连正文一起删干净，不做跨片 blob 去重；本次生产迁移 1,536 个 blob 拷贝（旧全局去重 1,220 个 distinct）。
+- 新增「按保留天数每日自动清理」开关（独立于水位/阈值开关）：setting `storage_auto_cleanup_days_enabled`（默认 false）、`storage_days_cleanup_last_run`（YYYY-MM-DD）；`GET/PUT /api/storage/config` 增加 `days_auto_enabled`；后台启动 2 分钟后检查、之后每 30 分钟检查，开关打开且当天未跑过时按各数据集 `keep_days` 清一遍，打开开关时立即异步跑一次；设置页增加对应开关。
+- 长保留周期修复：`openUnion` 一次 ATTACH 全部分片会撞 `SQLITE_MAX_ATTACHED=10`（>10 片报 `too many attached databases`）。`traffic/shard.go` 增加 `maxAttachPerUnion=8` 与 `chunkShards`；`Search/Page/Hosts/query` 按 ≤8 片 chunk 查询并在 Go 侧按全局排序/分页/去重合并（Page 为 COUNT 累加、每 chunk 取 `(page+1)*size`；Hosts 聚合 count/max(ts) 后按 last DESC, host ASC；Search/query 按 ts DESC, id DESC 后分页切片）；`Get` 按 id 前缀路由/遍历；`WindowCandidates` 每 chunk 内 LIMIT 后在 Go 侧合并；新增回归 `shard_many_test.go`（17 分片 / 3 chunk 覆盖分页/搜索/Hosts/WindowCandidates 与 0=全清）。
+- 既有 bug 修复：`db/commands.go` 中 `TrimLLMRecordsRaw`、`DeleteInterceptPendingOlderThan` 的 `($1 || ' days')::interval` 传 int 导致 pgx 报 `unable to encode 3 into text format for text`，改为 `now() - make_interval(days => $1)`；diskguard 阈值清理恢复可用。
+- 迁移工具 `cmd/traffic-migrate`（`traffic.MigrateLegacyIndex`）：全量按旧库在线快照拆分天分片（保留 rowid 以对齐 FTS，拷贝 blob，`.ready` 后校验行数/MAX rowid），停服后可用 `-after-rowid <快照MAX(rowid)>` 增量补最后几行。
+- 验证（隔离实验靶场 `/root/artex-lab`，独立 PG `artex_lab`，镜像 v0.4.32）：
+  - 单测：`gofmt`、`go vet ./db/ ./traffic/ ./server/`、`go test -count=1 ./traffic/ ./evidence/` 通过（`./server/` 7 个失败为 v0.4.31 基线既有失败）；17 分片长保留回归通过。
+  - Day1 任务 #1 `lab-day1-web-renamed` 7m19s：63 exchanges/bodies/FTS/4.47MB；monitor 42 次 API 全 200、无 error/panic；PG 各表写入与 PATCH/PUT/DELETE 正常；原生 `DELETE /api/tasks/2` 成功。
+  - 跨天：day16 任务 #3 写 67 条后，容器时区切到 Pacific/Kiritimati（本地 2026-12-17），旧分片 20261216 仍可读，00:01 通过 `POST /api/tasks/3/goals` 追加目标后新建 `20261217` 分片 2 条，PG 各表正常增长；跨片读断言全过（count 70、hosts 聚合、ts 分页无重叠、搜索/body FTS、旧/新详情与 blob、各片 integrity_check ok）；跨片 `DELETE /api/traffic/hosts` 删 localhost 后 day16/day17 的 blob 均清、blob_refs=0、ex=fts=bodies 同步。
+  - 存储清理全链路：手动到期删 20261210 分片（1 条、1,081,344B，日志 `到期清理：删除分片`）；按天开关开 + traffic keep=1 后次日自动删 20261216 分片（66 条、1,155,536B）并更新 last_run；`keep_days=0` 全清删 20261217 分片；diskguard 阈值（min_free_gb=60）正常删最旧分片且无 PG 编码报错。
+- 生产迁移与切流（2026-12-16）：
+  - 全量迁移 18:09:50–18:48:02（2293s，workers=2，源 `/root/artex-backup-20261216/index.sqlite`）：8 个分片 `20261209..20261216` 全部 `.ready`，合计 1,649,262 行 = 源库；blob 拷贝 1,536；`_shards` 13G。
+  - 停旧服务后增量追平：`-after-rowid 1929318` 补入 0 行（源库未再写入）；移走 `_index`/`_blobs`/`_delete_staging`，`.env` 切 `rongsec/artex-a:v0.4.32`，compose 重建 `artex-host`，18:52 health ok，容器日志无 legacy/error/panic。
+  - 生产验收：登录 200；`GET /api/traffic?size=5` count/total=1,649,262、首条 `1797394925-0005`；hosts 688；`q=yangnong` total 439,257；最旧 exchange `1796791079-0001` 详情 200；抽样 blob 200（380,439B）；tasks total 420；8 片 `.ready`，行数合计 1,649,262、ex_fts 1,581,129、blob_refs 5,190；各片目录合计 13,119,534,038B。
+  - 切流后首轮 API 耗时（采样口径为切流启动后首轮、未预热，对比旧版是在迁移 CPU 争用下采样）：health 0.001s、traffic latest 0.123s、hosts 2.288s、tasks 4.649s、`q=yangnong` 14.603s、storage/stats 28.032s；跨片 UNION 相比单库查询有额外开销（旧版同口径 q 12.702s / hosts 1.613s / storage 25.0s），需在报告中如实标注口径差异。
+  - 清理：已删除服务器 `/root/artex-backup-20261216`、移出的旧 `_index/_blobs/_delete_staging`、`/root/artex-lab`（容器/目录/`artex_lab` 库）、旧二进制（保留 v0430–v0432）、旧镜像 v0.4.19–v0.4.29（保留 v0.4.30–v0.4.32 + latest）、docker builder cache，及本地旧构建二进制与备份 bundle；服务器根分区 37G → 66G 可用。
+
 ## [v0.4.31] - 2026-12-16
 
 ### 存储管理：阈值 90% → 暴露 Alarm 阈值（disk_guard_min_free_gb，默认 12G）

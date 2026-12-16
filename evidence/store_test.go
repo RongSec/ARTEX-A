@@ -53,7 +53,7 @@ func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
 		sum := sha256.Sum256(body)
 		hash := hex.EncodeToString(sum[:])
 		blob = hash
-		path := filepath.Join(filepath.Dir(s.Dir), "traffic", "_blobs", "sha256", hash[:2], hash+".bin")
+		path := filepath.Join(filepath.Dir(s.Dir), "traffic", "_shards", time.Now().Format("20060102"), "_blobs", "sha256", hash[:2], hash+".bin")
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}

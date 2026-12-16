@@ -1557,9 +1557,15 @@ export const api = {
       data_dir_bytes?: number;
     }>("/storage/stats"),
   storageConfig: () =>
-    get<{ enabled: boolean; min_free_gb: number; keep_days: Record<string, number> }>("/storage/config"),
-  storageConfigSet: (body: { enabled?: boolean; min_free_gb?: number; keep_days?: Record<string, number> }) =>
-    http<{ ok: boolean }>("/storage/config", { method: "PUT", body: JSON.stringify(body) }),
+    get<{ enabled: boolean; min_free_gb: number; days_auto_enabled: boolean; keep_days: Record<string, number> }>(
+      "/storage/config",
+    ),
+  storageConfigSet: (body: {
+    enabled?: boolean;
+    min_free_gb?: number;
+    days_auto_enabled?: boolean;
+    keep_days?: Record<string, number>;
+  }) => http<{ ok: boolean }>("/storage/config", { method: "PUT", body: JSON.stringify(body) }),
   storageCleanup: (kind: string, keepDays: number) =>
     http<{ ok: boolean; deleted: number }>("/storage/cleanup", {
       method: "POST",

@@ -175,10 +175,10 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	if len(hash) != 64 {
 		t.Fatalf("resp_blob=%q，应为 64 位 sha256", hash)
 	}
-	blob := filepath.Join(dir, "_blobs", "sha256", hash[:2], hash+".bin")
+	blob := filepath.Join(dir, "_shards", shardKeyDaysAgo(0), "_blobs", "sha256", hash[:2], hash+".bin")
 	st, err := os.Stat(blob)
 	if err != nil {
-		t.Fatalf("blob 未落盘到单层桶 %s：%v", blob, err)
+		t.Fatalf("blob 未落盘到当日分片的单层桶 %s：%v", blob, err)
 	}
 	if st.Size() != int64(len(big)) {
 		t.Fatalf("blob 大小 %d，应为 %d", st.Size(), len(big))
@@ -312,7 +312,7 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	if err := tr.DB().QueryRow(`SELECT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
 		t.Fatal(err)
 	}
-	bucket := filepath.Join(dir, "_blobs", "sha256", hash[:2])
+	bucket := filepath.Join(dir, "_shards", shardKeyDaysAgo(0), "_blobs", "sha256", hash[:2])
 	if _, err := os.Stat(filepath.Join(bucket, hash+".bin")); err != nil {
 		t.Fatal(err)
 	}

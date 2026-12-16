@@ -491,9 +491,9 @@ func (d *DB) TrimLLMRecordsRaw(days int) (int64, int64, error) {
 	}
 	var before int64
 	_ = d.QueryRow(`SELECT COALESCE(sum(pg_column_size(raw_request)+pg_column_size(raw_response)),0)
-		FROM llm_records WHERE ts < now() - ($1 || ' days')::interval`, days).Scan(&before)
+		FROM llm_records WHERE ts < now() - make_interval(days => $1)`, days).Scan(&before)
 	res, err := d.Exec(`UPDATE llm_records SET raw_request=NULL, raw_response=NULL
-		WHERE ts < now() - ($1 || ' days')::interval
+		WHERE ts < now() - make_interval(days => $1)
 		  AND (raw_request IS NOT NULL OR raw_response IS NOT NULL)`, days)
 	if err != nil {
 		return 0, 0, err
@@ -507,7 +507,7 @@ func (d *DB) DeleteInterceptPendingOlderThan(days int) (int64, error) {
 	if days < 1 {
 		days = 1
 	}
-	res, err := d.Exec(`DELETE FROM intercept_pending WHERE created_at < now() - ($1 || ' days')::interval`, days)
+	res, err := d.Exec(`DELETE FROM intercept_pending WHERE created_at < now() - make_interval(days => $1)`, days)
 	if err != nil {
 		return 0, err
 	}

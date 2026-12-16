@@ -337,10 +337,15 @@ func TestDeleteHostGCBlobs(t *testing.T) {
 	}
 	defer tr.Close()
 
-	// Two distinct blobs + one shared blob (referenced by two hosts).
-	blobA := filepath.Join(dir, "_blobs", "sha256", "aa", "aa", strings.Repeat("a", 64)+".bin")
-	blobB := filepath.Join(dir, "_blobs", "sha256", "bb", "bb", strings.Repeat("b", 64)+".bin")
-	blobC := filepath.Join(dir, "_blobs", "sha256", "cc", "cc", strings.Repeat("c", 64)+".bin")
+	// Two distinct blobs + one shared blob (referenced by two hosts), stored in
+	// today's shard's own single-level bucket store.
+	shardBlobs := filepath.Join(dir, "_shards", shardKeyDaysAgo(0), "_blobs", "sha256")
+	ha := strings.Repeat("a", 64)
+	hb := strings.Repeat("b", 64)
+	hc := strings.Repeat("c", 64)
+	blobA := filepath.Join(shardBlobs, "aa", ha+".bin")
+	blobB := filepath.Join(shardBlobs, "bb", hb+".bin")
+	blobC := filepath.Join(shardBlobs, "cc", hc+".bin")
 	for _, b := range []string{blobA, blobB, blobC} {
 		if err := os.MkdirAll(filepath.Dir(b), 0o755); err != nil {
 			t.Fatal(err)
@@ -350,29 +355,18 @@ func TestDeleteHostGCBlobs(t *testing.T) {
 		}
 	}
 	seed := func(id, h, ref string) {
-		exDir := filepath.Join(dir, h, "GET", id)
-		if err := os.MkdirAll(exDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		body := "no blob"
-		if ref != "" {
-			body = "@blob sha256:" + ref + " (len=1)"
-		}
-		if err := os.WriteFile(filepath.Join(exDir, "request.http"), []byte("GET / HTTP/1.1\n\n"+body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(exDir, "response.http"), []byte("HTTP 200 OK\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, 1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); err != nil {
+			id, 1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_blob) VALUES(?, 'GET / HTTP/1.1', 'HTTP 200 OK', ?)`, id, ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO blob_refs(hash,exchange_id) VALUES(?,?)`, ref, id); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ha := strings.Repeat("a", 64)
-	hb := strings.Repeat("b", 64)
-	hc := strings.Repeat("c", 64)
 	seed("1-0001", "a.example.com", ha) // sole reference to blobA
 	seed("1-0002", "b.example.com", hb) // sole reference to blobB
 	seed("1-0003", "c.example.com", hc) // shares blobC with d
