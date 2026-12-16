@@ -3371,7 +3371,7 @@ export function CreateTaskSheet({
                 hideLabel
               />
               <FieldDescription>
-                一行一个资产，行内填账号密码；同一资产多套口令点「＋」。凭据写入目标资产 auth，执行者用 list_assets 读取。
+                同一资产的多条凭据只在第一条显示左侧资产与连接线；同一资产多套口令点行尾「＋」。凭据写入目标资产 auth，执行者用 list_assets 读取。
               </FieldDescription>
             </Field>
             <Field>

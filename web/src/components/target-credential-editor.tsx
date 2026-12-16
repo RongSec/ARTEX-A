@@ -6,7 +6,8 @@
 //   1) 上方大文本框粘贴所有资产（可混 URL/IP/IP:port/CIDR/域名，一行或逗号分隔）；
 //   2) 点「解析」按与后端同语义的 parseTargets 清洗 → 下方一行一个有效资产；
 //   3) 每行默认跟「用户名 + 密码」两个输入位；同一资产有多套口令时点行尾「＋」
-//      再复制一行该资产（target 相同、凭据不同）；
+//      再复制一行该资产（target 相同、凭据不同），从第二行起左侧不再重复显示
+//      资产输入，呈横置树状（资产 → 多条凭据）；
 //   4) 行尾垃圾桶删除这一条凭据行。
 //
 // 提交时：资产列表 = 行内 target 去重；凭据 = 每行一条 {target,type:password,...}。
@@ -165,6 +166,19 @@ export function TargetCredentialEditor({
     onChange(rows.map((row, idx) => (idx === i ? { ...row, ...next } : row)));
   }
 
+  // 同一资产的多条凭据共用左侧资产：改其中一条的目标，同目标的行一起改，
+  // 避免把同一资产拆成「旧目标的新凭据 + 新目标的旧凭据」。
+  function patchTarget(i: number, nextTarget: string) {
+    const oldTarget = rows[i]?.target.trim() ?? "";
+    onChange(
+      rows.map((row, idx) => {
+        if (idx === i) return { ...row, target: nextTarget };
+        if (oldTarget && row.target.trim() === oldTarget) return { ...row, target: nextTarget };
+        return row;
+      }),
+    );
+  }
+
   // 行分页：一页 20 条，避免上千行资产把表单撑爆。提交仍用完整 rows。
   // 搜索框按 资产/用户名/密码 过滤（不区分大小写），分页基于过滤结果；
   // 编辑仍按全局行号 patch 回完整 rows。
@@ -181,6 +195,15 @@ export function TargetCredentialEditor({
   const safePage = Math.min(page, pageCount - 1);
   const pageRows = filtered.slice(safePage * pageSize, safePage * pageSize + pageSize);
   const gotoPage = (p: number) => setPage(Math.max(0, Math.min(p, pageCount - 1)));
+
+  // 当前页内同一资产只在第一条凭据显示左侧资产输入；后续行留树状连接线。
+  const pageTargetSeen = new Set<string>();
+  const visibleRows = pageRows.map(({ row, gi }) => {
+    const target = row.target.trim();
+    const showTarget = !target || !pageTargetSeen.has(target);
+    if (target) pageTargetSeen.add(target);
+    return { row, gi, showTarget };
+  });
 
   // 同一资产多账号：复制当前行的 target，凭据留空。
   function addSameTarget(i: number) {
@@ -241,7 +264,7 @@ export function TargetCredentialEditor({
 
       {rows.length === 0 ? (
         <div className="text-muted-foreground rounded-md border border-dashed px-3 py-4 text-center text-xs">
-          解析后这里一行一个资产，每行填账号密码；同一资产多套口令点行尾「＋」。
+          解析后这里一行一个资产，每行填账号密码；同一资产多套口令点行尾「＋」，同一资产的多条凭据只在第一条显示资产。
         </div>
       ) : (
         <div className="flex flex-col gap-1.5">
@@ -270,21 +293,27 @@ export function TargetCredentialEditor({
             <span />
             <span />
           </div>
-          {pageRows.map(({ row, gi }, pi) => {
+          {visibleRows.map(({ row, gi, showTarget }) => {
             const i = gi;
             return (
             <div
-              key={`${row.target}-${i}`}
+              key={i}
               className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] items-center gap-1.5"
             >
-              <Input
-                aria-label="资产"
-                className="h-8 font-mono text-xs"
-                placeholder="10.0.0.5 / https://a.example.com"
-                value={row.target}
-                onChange={(e) => patch(i, { target: e.target.value })}
-                disabled={disabled}
-              />
+              {showTarget ? (
+                <Input
+                  aria-label="资产"
+                  className="h-8 font-mono text-xs"
+                  placeholder="10.0.0.5 / https://a.example.com"
+                  value={row.target}
+                  onChange={(e) => patchTarget(i, e.target.value)}
+                  disabled={disabled}
+                />
+              ) : (
+                <div className="relative h-8" aria-hidden="true">
+                  <span className="border-border absolute -top-1.5 left-2 h-[calc(50%+0.375rem)] w-3 rounded-bl border-b border-l" />
+                </div>
+              )}
               <Input
                 aria-label="用户名"
                 className="h-8 font-mono text-xs"

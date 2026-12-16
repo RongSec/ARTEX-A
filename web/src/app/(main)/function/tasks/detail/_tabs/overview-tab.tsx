@@ -1073,9 +1073,17 @@ const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntr
 // ---- 测试资产（总览内直接编辑，不必切 tab） ----
 
 let taskAssetRowSeq = 0;
+let taskAssetGroupSeq = 0;
+
+function newTaskAssetGroupId(): string {
+  taskAssetGroupSeq += 1;
+  return `task-asset-group-${taskAssetGroupSeq}`;
+}
 
 type TaskAssetRow = {
   key: string;
+  /** 同一资产的多条凭据共享 groupId：左侧资产只在第一条显示，改目标同步整组。 */
+  groupId: string;
   assetId?: number;
   /** 载入时的资产名；用来发现「目标被改成了另一个资产」。 */
   original?: string;
@@ -1088,7 +1096,14 @@ type TaskAssetRow = {
 
 function blankTaskAssetRow(patch: Partial<TaskAssetRow> = {}): TaskAssetRow {
   taskAssetRowSeq += 1;
-  return { key: `task-asset-${taskAssetRowSeq}`, target: "", username: "", password: "", ...patch };
+  return {
+    key: `task-asset-${taskAssetRowSeq}`,
+    groupId: patch.groupId ?? newTaskAssetGroupId(),
+    target: "",
+    username: "",
+    password: "",
+    ...patch,
+  };
 }
 
 // authItemsFromRows 把同一资产的多条凭据行合成 assets.auth：
@@ -1156,15 +1171,17 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
         const target = assetTarget(a);
         if (!target) continue;
         ids.push(a.id);
+        const groupId = `asset-group-${a.id}`;
         const auths = a.auth ?? [];
         if (auths.length === 0) {
-          next.push(blankTaskAssetRow({ assetId: a.id, original: target, target }));
+          next.push(blankTaskAssetRow({ groupId, assetId: a.id, original: target, target }));
           continue;
         }
         // 同一资产的 auth 是凭据池：每条凭据一行，不能只取第一条。
         for (const auth of auths) {
           next.push(
             blankTaskAssetRow({
+              groupId,
               assetId: a.id,
               original: target,
               target,
@@ -1193,28 +1210,28 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
     setRows((current) => current.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   }
 
-  function updateTarget(key: string, target: string) {
-    setRows((current) => {
-      const row = current.find((r) => r.key === key);
-      const assetId = row?.assetId;
-      return current.map((r) => {
-        if (r.key === key) return { ...r, target };
-        // 同一资产的多条凭据共用目标：改目标同步到该资产所有凭据行。
-        if (assetId && r.assetId === assetId) return { ...r, target };
-        return r;
-      });
-    });
+  function updateTarget(groupId: string, target: string) {
+    // 同一资产的多条凭据共用目标：改目标同步到该资产所有凭据行。
+    setRows((current) => current.map((r) => (r.groupId === groupId ? { ...r, target } : r)));
   }
 
-  function addCredentialRow(index: number) {
+  function addCredential(groupId: string) {
     setRows((current) => {
-      const source = current[index];
+      const source = current.find((r) => r.groupId === groupId);
       if (!source) return current;
+      let insertAt = current.length;
+      for (let i = current.length - 1; i >= 0; i--) {
+        if (current[i].groupId === groupId) {
+          insertAt = i + 1;
+          break;
+        }
+      }
       const next = [...current];
       next.splice(
-        index + 1,
+        insertAt,
         0,
         blankTaskAssetRow({
+          groupId,
           assetId: source.assetId,
           original: source.original,
           target: source.target,
@@ -1241,6 +1258,18 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
   );
   const removedAssetCount = initialAssetIds.filter((id) => !activeAssetIds.has(id)).length;
   const dirty = removedAssetCount > 0 || activeRows.length > 0;
+
+  const assetGroups: { groupId: string; rows: TaskAssetRow[] }[] = [];
+  const groupIndex = new Map<string, number>();
+  for (const row of rows) {
+    let index = groupIndex.get(row.groupId);
+    if (index === undefined) {
+      index = assetGroups.length;
+      groupIndex.set(row.groupId, index);
+      assetGroups.push({ groupId: row.groupId, rows: [] });
+    }
+    assetGroups[index].rows.push(row);
+  }
 
   async function save() {
     setSaving(true);
@@ -1322,97 +1351,102 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
           <p className="text-muted-foreground text-sm">加载中…</p>
         ) : (
           <>
-            <div className="grid grid-cols-[1fr_1fr_1fr_2rem_2rem] gap-2 text-xs text-muted-foreground">
+            <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] gap-2 text-xs">
               <span>资产</span>
               <span>用户名</span>
               <span>密码</span>
               <span />
-              <span />
             </div>
-            {rows.map((row, index) => (
-              <div
-                key={row.key}
-                className="grid grid-cols-[1fr_1fr_1fr_2rem_2rem] items-center gap-2"
-              >
-                <Input
-                  value={row.target}
-                  onChange={(e) => updateTarget(row.key, e.target.value)}
-                  placeholder="10.0.0.5 / https://host:8443"
-                  disabled={saving}
-                />
-                <Input
-                  value={row.username}
-                  onChange={(e) => updateRow(row.key, { username: e.target.value })}
-                  placeholder="用户名"
-                  disabled={saving}
-                  autoComplete="off"
-                />
-                <div className="relative">
-                  <Input
-                    value={row.password}
-                    onChange={(e) => updateRow(row.key, { password: e.target.value })}
-                    placeholder="密码"
-                    type={revealed[row.key] ? "text" : "password"}
-                    disabled={saving}
-                    autoComplete="new-password"
-                    className="pr-8"
-                  />
-                  <Button
-                    type="button"
-                    size="icon-xs"
-                    variant="ghost"
-                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-1 -translate-y-1/2"
-                    onClick={() => toggleReveal(row.key)}
-                    disabled={saving}
-                    aria-label={revealed[row.key] ? "隐藏密码" : "显示密码"}
-                    title={revealed[row.key] ? "隐藏密码" : "显示密码"}
-                  >
-                    {revealed[row.key] ? <EyeOffIcon /> : <EyeIcon />}
-                  </Button>
-                </div>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={() => addCredentialRow(index)}
-                  disabled={saving || !row.target.trim()}
-                  aria-label="同一资产新增一条凭据"
-                  title="同一资产再加一套账号密码"
-                >
-                  <PlusIcon />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={() => removeRow(row.key)}
-                  disabled={saving}
-                  aria-label="删除这一行"
-                  title="删除这一行"
-                >
-                  <Trash2Icon />
-                </Button>
-              </div>
-            ))}
-            <div className="flex items-center justify-between gap-3">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setRows((current) => [...current, blankTaskAssetRow()])}
-                disabled={saving}
-              >
-                <PlusIcon data-icon="inline-start" /> 添加一行
+            {assetGroups.map((group) => {
+              const first = group.rows[0];
+              return (
+                <React.Fragment key={group.groupId}>
+                  {group.rows.map((row, rowIndex) => (
+                    <div
+                      key={row.key}
+                      className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-2"
+                    >
+                      {rowIndex === 0 ? (
+                        <Input
+                          value={row.target}
+                          onChange={(e) => updateTarget(group.groupId, e.target.value)}
+                          placeholder="10.0.0.5 / https://host:8443"
+                          disabled={saving}
+                        />
+                      ) : (
+                        <div className="relative h-8" aria-hidden="true">
+                          <span className="border-border absolute -top-2 left-2 h-[calc(50%+0.5rem)] w-3 rounded-bl border-b border-l" />
+                        </div>
+                      )}
+                      <Input
+                        value={row.username}
+                        onChange={(e) => updateRow(row.key, { username: e.target.value })}
+                        placeholder="用户名"
+                        disabled={saving}
+                        autoComplete="off"
+                      />
+                      <div className="relative">
+                        <Input
+                          value={row.password}
+                          onChange={(e) => updateRow(row.key, { password: e.target.value })}
+                          placeholder="密码"
+                          type={revealed[row.key] ? "text" : "password"}
+                          disabled={saving}
+                          autoComplete="new-password"
+                          className="pr-8"
+                        />
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground absolute top-1/2 right-1 -translate-y-1/2"
+                          onClick={() => toggleReveal(row.key)}
+                          disabled={saving}
+                          aria-label={revealed[row.key] ? "隐藏密码" : "显示密码"}
+                          title={revealed[row.key] ? "隐藏密码" : "显示密码"}
+                        >
+                          {revealed[row.key] ? <EyeOffIcon /> : <EyeIcon />}
+                        </Button>
+                      </div>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        onClick={() => removeRow(row.key)}
+                        disabled={saving}
+                        aria-label="删除这条凭据"
+                        title="删除这条凭据"
+                      >
+                        <Trash2Icon />
+                      </Button>
+                    </div>
+                  ))}
+                  <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-2">
+                    <span />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground col-span-2 h-7 justify-self-start px-2 text-xs"
+                      onClick={() => addCredential(group.groupId)}
+                      disabled={saving || !first?.target.trim()}
+                      aria-label="为当前资产添加凭据"
+                    >
+                      <PlusIcon data-icon="inline-start" /> 添加凭据
+                    </Button>
+                    <span />
+                  </div>
+                </React.Fragment>
+              );
+            })}
+            <div className="flex items-center justify-end gap-2">
+              {err && <span className="text-destructive text-xs">{err}</span>}
+              <Button type="button" size="sm" variant="outline" onClick={() => void save()} disabled={saving || !dirty}>
+                {saving ? "保存中…" : "保存资产"}
               </Button>
-              <div className="flex items-center gap-2">
-                {err && <span className="text-destructive text-xs">{err}</span>}
-                <Button type="button" size="sm" variant="outline" onClick={() => void save()} disabled={saving || !dirty}>
-                  {saving ? "保存中…" : "保存资产"}
-                </Button>
-              </div>
             </div>
             <p className="text-muted-foreground text-xs">
-              一行一条凭据；同一资产多套账号密码点行尾「＋」。凭据写入目标资产 auth，执行者用 list_assets 读取。
+              左侧资产只在第一条凭据显示；同一资产多套账号密码点「添加凭据」。凭据写入目标资产 auth，执行者用 list_assets 读取。
             </p>
           </>
         )}
