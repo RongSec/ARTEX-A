@@ -79,6 +79,14 @@ context_tasks AS (
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
+  WHERE a.id IN (
+      SELECT l.asset_id
+      FROM task_asset_links l
+      JOIN context_tasks ctx ON ctx.task_id = l.task_id
+  )
+  UNION
+  SELECT DISTINCT a.id
+  FROM assets a
   JOIN task_scope ts ON (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND a.root_domain = ts.domain)

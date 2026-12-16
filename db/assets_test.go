@@ -1099,6 +1099,23 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		}
 	}
 
+	// Explicit test assets (创建任务时登记 / 人工添加) are linked via task_asset_links
+	// even when the task has no root_domain/ip scope row; list_assets must see them.
+	var linkedID int64
+	if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,url,task_ids,last_seen)
+		VALUES ('service','198.51.100.9','198.51.100.9',$1,ARRAY[$2]::bigint[],now())
+		RETURNING id`, "http://198.51.100.9:9090/"+marker, task.ID).Scan(&linkedID); err != nil {
+		t.Fatalf("insert linked asset: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_asset_links WHERE asset_id=$1`, linkedID)
+		_, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, linkedID)
+	})
+	if _, err := d.Exec(`INSERT INTO task_asset_links(task_id,asset_id,source,source_summary) VALUES ($1,$2,'task','test')`, task.ID, linkedID); err != nil {
+		t.Fatalf("link asset: %v", err)
+	}
+	inScopeIDs = append(inScopeIDs, linkedID)
+
 	// GetByIDsInScope: in-scope id returns, out-of-scope id is dropped.
 	mixed := append(append([]int64{}, inScopeIDs[0]), outIDs[0])
 	byID, err := assets.GetByIDsInScope(task.ID, mixed)

@@ -485,7 +485,9 @@ type UpsertSubdomainReq struct {
 	RecordType  string
 	RecordValue []string
 	ICP         string
-	TaskID      int64
+	// Auth 同 UpsertIPReq.Auth：用户建任务时录入的凭据池。
+	Auth   []map[string]any
+	TaskID int64
 }
 
 // UpsertSubdomain idempotently inserts or merges a subdomain asset and triggers
@@ -564,10 +566,14 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	}
 	recordType := req.RecordType
 	recordValueArr := marshalStringArray(req.RecordValue)
+	authJSON, err := marshalJSONBArray(req.Auth)
+	if err != nil {
+		return 0, err
+	}
 
 	err = s.tx.QueryRow(`
-INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids)
-VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
+INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, auth, company_id, company_source, task_ids)
+VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8::jsonb[], $9, 'scope', $10::bigint[])
 ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
@@ -581,11 +587,17 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
         WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
         ELSE assets.company_source
     END,
+    auth         = (
+        SELECT ARRAY(
+            SELECT DISTINCT ON (elem::text) elem
+            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
+        )
+    ),
     task_ids     = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
     last_seen    = now()
-RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, taskIDs).Scan(&id)
+RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, authJSON, companyID, taskIDs).Scan(&id)
 	return id, err
 }
 

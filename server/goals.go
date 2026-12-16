@@ -41,10 +41,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 // targets 是建任务表单里「资产」那一列，原样透传：有它就按字面登记（URL 仍是
 // URL），不再从描述/目标里正则提取——提取会把 https://x/path 解析成 host，
 // 落库成 ip，授权边界和用户填的东西就对不上了。
-func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIntent bool, creds []TaskCredentialInput, targets []string) {
-	if !s.engine.beginTaskOperation(t.ID) {
-		return
-	}
+func (s *Server) seedTaskAssets(t *Task, creds []TaskCredentialInput, targets []string, seedText string) {
 	explicit := cleanTargets(targets)
 	if len(explicit) > 0 {
 		for _, raw := range explicit {
@@ -57,6 +54,13 @@ func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIn
 	for _, target := range credentialTargets(creds) {
 		s.seedWithAuth(t, target, authItemsFor(creds, target))
 	}
+}
+
+func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIntent bool, creds []TaskCredentialInput, targets []string) {
+	if !s.engine.beginTaskOperation(t.ID) {
+		return
+	}
+	s.seedTaskAssets(t, creds, targets, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
 	}
@@ -132,7 +136,7 @@ func (s *Server) seedTargetAsset(t *Task, raw string, auth []map[string]any) {
 	case "ip":
 		id, _ = as.UpsertIP(db.UpsertIPReq{IP: value, Auth: auth, TaskID: taskID})
 	case "subdomain":
-		id, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: value, TaskID: taskID})
+		id, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: value, Auth: auth, TaskID: taskID})
 	default:
 		id, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: value, Auth: auth, TaskID: taskID})
 	}

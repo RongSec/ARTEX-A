@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [v0.4.38] - 2026-12-16
+
+### 测试资产布局纠正（新增加号分置）
+- 任务总览「测试资产」恢复「添加资产」按钮，并按要求放在资产组下一行的最左侧（资产列），「添加凭据」保留在同一行中间（用户名/密码列区域）；同一资产的多条凭据仍只在第一条显示左侧资产输入并带树状连接线，密码眼睛与分组保存语义不变。
+- 验证：Playwright 生产任务 #1043 总览中 `添加资产` 与资产输入同 x（312）、`添加凭据` 与用户名输入同 x（762），两者 y 均位于最后一条凭据下方；点击「添加资产」资产输入 1→2、凭据行 2→3 且不保存；删除恢复。截图 `_tmp/task-overview-v0436.png`。
+
+### 多凭据接收与采纳修复（实验验证）
+- 修复单任务创建 `no_launch` 前端漏传：`web/src/lib/api.ts` 的 `createTask` 现在把 `no_launch` 传给后端，待发车创建不会再被误启动。
+- 修复待发车创建的凭据丢失：`server/server.go` 的 `NoLaunch` 分支新增 `seedTaskAssets`（落测试资产 + 多套 `auth`）并支持 `seed_first_intent`；`server/goals.go` 抽出共享种子逻辑。
+- 修复待发车首次启动直接判完成：`server/task_control.go` 的 `force_start` 改走 `resumeAdmissionMode`（从未跑过且无目标则 bootstrap 第 0 轮规划）。
+- 修复 `list_assets` 看不到显式测试资产：`db/task_assets_context.go` 的 `scopeTargetCTE` 纳入 `task_asset_links`，agent 通过 `list_assets(dsl/ids)` 能读到任务登记资产及其 `auth` 凭据池。
+- 修复子域资产凭据落库：`db/assets.go` `UpsertSubdomainReq` 增加 `Auth`，`server/goals.go` / `server/assets.go` 子域分支传入凭据并合并去重。
+- `list_assets` 工具说明 + worker/planner/pentest 提示词刷新：明确要求先读任务资产 `auth` 并优先用人工录入的多套凭据登录/认证目标。
+- 实验（隔离靶场，部署在服务器 18999，Basic Auth 两套账号）：通过 UI 新建待发车任务 #1044 验证 2 条凭据完整落库（`assets.auth` 长度 2、状态 `queued_departure`）；创建项目 #6 并经项目批量下发任务 #1047 验证 2 条凭据同样落库。修复后任务 #1046 实测：planner/worker 的 `list_assets` 返回两套凭据，worker 用两套凭据分别请求 `/` 与 `/admin`（靶场日志 4 次认证成功 + 2 次无凭据 401 对照），任务 2 个目标均 `met`、终态 `done`。任务总览追加第 3 条凭据保存后 `assets.auth` 2→3、删除后回到 2。实验任务/项目/资产均已用原生删除清理，另删实验流量 568 条与 LLM 记录 84 条；生产 #1043 未改动。
+
+### 漏洞发现名称精简
+- 确认漏洞名称由模型调用 `report_finding` 时填入 `name` 字段，此前仅写「漏洞名称」无任何约束。
+- `agent/tools.go` 的 `report_finding` schema 将 `name` 说明改为「8-24 字、接口名/组件名 + 漏洞类型」，禁止完整 URL/路径/参数、payload、数据影响与括号说明；worker/pentest/mainagent 默认提示词同步加入该纪律，已通过 `server/orchestration.go` 一次性重刷生产提示词与工具 schema。
+- 新增服务端兜底 `agent/finding_name.go` `normalizeFindingName`：折叠「漏洞类型 - /path/endpoint?query（长解释）」为「endpoint 接口 漏洞类型」，剥离末尾解释性括号（短 CVE 括号保留）；例：`匿名 SQL 注入 - /qpi/rest/userInfo/repairUserList?userName（拼接进原生 SQL LIKE 谓词，单引号+注释可读出全量员工姓名/手机号）` → `repairUserList 接口 SQL 注入`。单测 `TestNormalizeFindingName` 通过。
+- 注：生产历史 903 条 finding 中 769 条旧标题保持原样（不篡改历史报告证据），新上报漏洞起生效。
+
+### 部署
+- 生产最终版本 v0.4.38（中间验证部署 v0.4.36/v0.4.37），`/api/health` 返回 `v0.4.38`；镜像 `rongsec/artex-a:v0.4.38`（=latest），保留 v0.4.31～v0.4.38。
+
 ## [v0.4.35] - 2026-12-16
 
 ### 测试资产/凭据改为横置树状（一资产多凭据）

@@ -116,12 +116,14 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			return out, fmt.Errorf("任务正在删除，无法启动")
 		}
 		defer s.engine.decInflight(t.ID)
+		mode := s.resumeAdmissionMode(t)
 		// 解暂停 + 出队 + 置 running，然后不走 reconcile 的 slots 检查直接启动。
+		// 待发车（FirstRunAt==0 且无目标）必须走 bootstrap，否则引擎没有目标会立刻判完成。
 		s.engine.Resume(t)
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, "running", false, "resume", false); err != nil {
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, "running", false, mode, false); err != nil {
 			return out, err
 		}
-		s.startAdmittedTask(t, "resume")
+		s.startAdmittedTask(t, mode)
 		out.Status = "running"
 		log.Printf("[control] task %s 强制启动（忽略并发上限）", t.ID)
 	case "pause":

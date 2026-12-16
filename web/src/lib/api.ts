@@ -441,6 +441,7 @@ export const api = {
       credentials: input.credentials ?? [], // 建任务时录入的凭据（落目标资产 auth）
       constraints: input.constraints ?? [], // 建任务时录入的操作约束（落 task_constraints）
       targets: input.targets ?? [], // 表单里的资产原样透传（后端不做文本解析）
+      no_launch: input.no_launch ?? false,
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean; reader_visible?: boolean }) => patch<Task>(`/tasks/${id}`, input),

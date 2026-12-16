@@ -1482,8 +1482,10 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞（**登记前先用 list_findings 看本任务已有漏洞，同名同资产的不会重复入库**），用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
-		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
+	return writeTool("report_finding", "记录确认的漏洞（**登记前先用 list_findings 看本任务已有漏洞，同名同资产的不会重复入库**），用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。name 用简短标题（接口/组件 + 漏洞类型），细节放 summary/reproduction。", obj(map[string]any{
+		"vulnclass": str("漏洞类别"),
+		"name":      str("漏洞名称：简洁精炼（建议 8-24 字），格式「接口名/组件名 + 漏洞类型」，如「repairUserList 接口 SQL 注入」「pdf.jsp 反射型 XSS」；不要写完整 URL/路径/参数、payload/利用方式、数据影响或括号说明（这些写进 summary/evidence/reproduction）"),
+		"severity":  str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence": str("证据/PoC 文本"),
 		"reproduction": map[string]any{"type": "object", "description": "**结构化复现过程（确认漏洞务必填，决定报告能否被人工从零复现）**：" +
@@ -1540,6 +1542,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// ReproEnricher 契约（旁路、非阻塞、失败只 log，绝不影响登记）。
 		// 查重兜底：模型不一定每次都先 list_findings。同任务 + 同名（忽略大小写）+ 同类别 +
 		// 同资产集合 = 同一条漏洞，直接返回已有 id，不再插一条重复记录。
+		a.Name = normalizeFindingName(a.Name)
 		if dup, derr := t.ts.FindDuplicateFinding(t.taskID, a.VulnClass, a.Name, a.Summary, pidList(a.AssetIDs)); derr == nil && dup > 0 {
 			return actool.Text(fmt.Sprintf("duplicate: 本任务已登记过这条漏洞（finding_id=%d，同名/同类别/同资产），本次未重复登记。补充证据请用 bind_finding_traffic 或 update_finding_report，不要重复 report_finding。", dup)), nil
 		}

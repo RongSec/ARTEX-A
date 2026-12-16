@@ -1215,6 +1215,10 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
     setRows((current) => current.map((r) => (r.groupId === groupId ? { ...r, target } : r)));
   }
 
+  function addAsset() {
+    setRows((current) => [...current, blankTaskAssetRow()]);
+  }
+
   function addCredential(groupId: string) {
     setRows((current) => {
       const source = current.find((r) => r.groupId === groupId);
@@ -1357,8 +1361,9 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
               <span>密码</span>
               <span />
             </div>
-            {assetGroups.map((group) => {
+            {assetGroups.map((group, groupIdx) => {
               const first = group.rows[0];
+              const isLastGroup = groupIdx === assetGroups.length - 1;
               return (
                 <React.Fragment key={group.groupId}>
                   {group.rows.map((row, rowIndex) => (
@@ -1422,7 +1427,21 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
                     </div>
                   ))}
                   <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-2">
-                    <span />
+                    {isLastGroup ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="text-muted-foreground hover:text-foreground h-7 justify-self-start px-2 text-xs"
+                        onClick={addAsset}
+                        disabled={saving}
+                        aria-label="添加资产"
+                      >
+                        <PlusIcon data-icon="inline-start" /> 添加资产
+                      </Button>
+                    ) : (
+                      <span />
+                    )}
                     <Button
                       type="button"
                       size="sm"
@@ -1446,7 +1465,7 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
               </Button>
             </div>
             <p className="text-muted-foreground text-xs">
-              左侧资产只在第一条凭据显示；同一资产多套账号密码点「添加凭据」。凭据写入目标资产 auth，执行者用 list_assets 读取。
+              左侧资产只在第一条凭据显示；同一资产多套账号密码点「添加凭据」，新增其他测试资产点下一行最左侧「添加资产」。凭据写入目标资产 auth，执行者用 list_assets 读取。
             </p>
           </>
         )}

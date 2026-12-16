@@ -1930,8 +1930,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		seedGoalSpecs(t, req.Goals, req.Goal, "preseed")
 	}
 	if req.NoLaunch {
-		// 待发车：只落库 + 置暂停，绝不触发 engine；FirstRunAt 保持 0，
-		// resolvedTaskStatus 据此区分「待发车」与「跑过又被暂停」。
+		// 待发车：仍要按建任务表单把资产与凭据落库，只是不触发 engine；
+		// 否则「待发车创建」带的多套凭据在启动前一直是空的。
+		s.seedTaskAssets(t, creds, req.Targets, req.Description+" "+req.Goal)
+		if req.SeedFirstIntent != nil && *req.SeedFirstIntent {
+			s.seedFirstIntent(t)
+		}
+		// FirstRunAt 保持 0，resolvedTaskStatus 据此区分「待发车」与「跑过又被暂停」。
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			log.Printf("[task] 待发车落暂停失败 task=#%s: %v", t.ID, err)
 		}
