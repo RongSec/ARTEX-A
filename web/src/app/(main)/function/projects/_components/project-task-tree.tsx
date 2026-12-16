@@ -61,6 +61,7 @@ import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-opti
 import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
 import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dialog";
 import { api } from "@/lib/api";
+import { departProjectTasks } from "@/lib/project-depart";
 import type { DeleteTaskOptions, ProjectWithStats, Task, TaskStatus } from "@/lib/types";
 
 // 每组任务一页显示多少行——可由用户在页面顶部切换，默认 20（记住选择）。
@@ -102,12 +103,18 @@ function isTerminal(t: Task): boolean {
 /**
  * 项目状态以任务为口径：projects.status='active' 只表示「没被暂停/归档」，
  * 不代表还有活在跑。任务删光或全部终态时继续显示「进行中」会误导。
+ * 仅创建不执行出来的任务（从未启动、待发车）全部属于这一类时显示「待发车」。
  */
 function projectState(p: ProjectWithStats, list: Task[]): { label: string; cls: string } {
   if (p.status === "archived") return { label: "已归档", cls: "text-muted-foreground" };
   if (p.status === "paused") return { label: "已暂停", cls: "text-amber-600" };
-  const live = list.filter((t) => !isTerminal(t)).length;
-  if (live > 0) return { label: "进行中", cls: "text-emerald-600" };
+  const liveList = list.filter((t) => !isTerminal(t));
+  if (liveList.length > 0) {
+    if (liveList.every((t) => t.status === "queued_departure")) {
+      return { label: "待发车", cls: "text-sky-600 dark:text-sky-400" };
+    }
+    return { label: "进行中", cls: "text-emerald-600" };
+  }
   if (list.length === 0) return { label: "空闲", cls: "text-muted-foreground" };
   return { label: "已收官", cls: "text-slate-600 dark:text-slate-300" };
 }
@@ -354,6 +361,32 @@ export function ProjectTaskTree({
     }
   }
 
+  async function departProject(p: ProjectWithStats, list: Task[]) {
+    const ids = list.filter((t) => t.status === "queued_departure").map((t) => String(t.id));
+    if (ids.length === 0) {
+      toast.info("项目内没有待发车任务");
+      return;
+    }
+    setArchiving(p.id);
+    try {
+      const r = await departProjectTasks(ids);
+      if (r.ok > 0) {
+        toast.success(
+          `「${p.name}」已发车 ${r.ok} 个任务${r.queued > 0 ? `，其中 ${r.queued} 个进入全局并发队列` : ""}`,
+        );
+      }
+      if (r.failed.length > 0) {
+        const more = r.failed.length > 3 ? ` 等 ${r.failed.length} 个` : "";
+        toast.warning(`发车失败：${r.failed.slice(0, 3).join("、")}${more}`);
+      }
+      onRefresh();
+    } catch (e) {
+      toast.error("发车失败：" + (e as Error).message);
+    } finally {
+      setArchiving(null);
+    }
+  }
+
   async function controlTask(t: Task, action: "pause" | "resume" | "force_start") {
     setBusyTask(t.id);
     try {
@@ -498,6 +531,7 @@ export function ProjectTaskTree({
             )}
             {rows.map(({ project, tasks: list, key }) => {
               const isCollapsed = collapsed.has(key);
+              const waitingCount = project ? list.filter((t) => t.status === "queued_departure").length : 0;
               return (
                 <React.Fragment key={key}>
                   <TableRow className={project ? "bg-muted/30" : ""}>
@@ -577,6 +611,11 @@ export function ProjectTaskTree({
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
                               <DropdownMenuSeparator />
+                              {project.status === "active" && waitingCount > 0 && (
+                                <DropdownMenuItem onSelect={() => void departProject(project, list)}>
+                                  <PlayIcon /> 发车
+                                </DropdownMenuItem>
+                              )}
                               {project.status !== "archived" && (
                                 <DropdownMenuItem onSelect={() => void toggleProjectPause(project)}>
                                   {project.status === "paused" ? (

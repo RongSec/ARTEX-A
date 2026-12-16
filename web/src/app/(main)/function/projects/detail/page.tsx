@@ -61,6 +61,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { departProjectTasks } from "@/lib/project-depart";
 import type { Project, ProjectDetail, ReportTemplate, Task } from "@/lib/types";
 
 // 项目内任务排序：正在进行的置顶，其次排队/暂停，最后终态；同档按 id 倒序
@@ -157,17 +158,23 @@ function ProjectDetailInner() {
   const tasks = detail.tasks;
 
   // 状态以任务为口径：status='active' 只说明没被暂停/归档，没有活干就不该写「进行中」。
-  const liveTasks = tasks.filter((t) => t.status !== "done" && t.status !== "failed" && t.status !== "timeout").length;
+  // 仅有待发车任务（从未启动）时显示「待发车」，避免被当成已经开跑。
+  const liveTaskList = tasks.filter((t) => t.status !== "done" && t.status !== "failed" && t.status !== "timeout");
+  const liveTasks = liveTaskList.length;
+  const waitingTasks = tasks.filter((t) => t.status === "queued_departure");
+  const allWaiting = liveTasks > 0 && liveTaskList.every((t) => t.status === "queued_departure");
   const projState =
     p.status === "archived"
       ? ({ label: "已归档", variant: "secondary" } as const)
       : p.status === "paused"
         ? ({ label: "已暂停", variant: "secondary" } as const)
-        : liveTasks > 0
-          ? ({ label: "进行中", variant: "default" } as const)
-          : tasks.length === 0
-            ? ({ label: "空闲", variant: "outline" } as const)
-            : ({ label: "已收官", variant: "outline" } as const);
+        : allWaiting
+          ? ({ label: "待发车", variant: "outline" } as const)
+          : liveTasks > 0
+            ? ({ label: "进行中", variant: "default" } as const)
+            : tasks.length === 0
+              ? ({ label: "空闲", variant: "outline" } as const)
+              : ({ label: "已收官", variant: "outline" } as const);
 
   async function archiveToggle() {
     try {
@@ -200,6 +207,30 @@ function ProjectDetailInner() {
     }
   }
 
+  // 项目发车：把项目内全部待发车任务按全局并发规则启动（并发槽不足则排队）。
+  async function departProject() {
+    const ids = waitingTasks.map((t) => String(t.id));
+    if (ids.length === 0) return;
+    setProjectBusy(true);
+    try {
+      const r = await departProjectTasks(ids);
+      if (r.ok > 0) {
+        toast.success(
+          `已发车 ${r.ok} 个任务${r.queued > 0 ? `，其中 ${r.queued} 个进入全局并发队列` : ""}`,
+        );
+      }
+      if (r.failed.length > 0) {
+        const more = r.failed.length > 3 ? ` 等 ${r.failed.length} 个` : "";
+        toast.warning(`发车失败：${r.failed.slice(0, 3).join("、")}${more}`);
+      }
+      load();
+    } catch (e) {
+      toast.error("发车失败：" + (e as Error).message);
+    } finally {
+      setProjectBusy(false);
+    }
+  }
+
   async function doDelete() {
     try {
       await api.deleteProject(p.id);
@@ -221,7 +252,12 @@ function ProjectDetailInner() {
               </Link>
             </Button>
             <h1 className="truncate font-semibold text-xl">{p.name}</h1>
-            <Badge variant={projState.variant}>{projState.label}</Badge>
+            <Badge
+              variant={projState.variant}
+              className={projState.label === "待发车" ? "text-sky-600 dark:text-sky-400" : undefined}
+            >
+              {projState.label}
+            </Badge>
             {p.observer_enabled && (
               <Badge variant="outline" className="text-emerald-600 dark:text-emerald-400">
                 跨任务阅读者开
@@ -253,6 +289,18 @@ function ProjectDetailInner() {
           <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
             <PencilIcon data-icon="inline-start" /> 编辑项目
           </Button>
+          {p.status === "active" && waitingTasks.length > 0 && (
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => void departProject()}
+              disabled={projectBusy || loading}
+              aria-label="项目发车"
+              title="发车：按全局并发启动项目内全部待发车任务"
+            >
+              <PlayIcon data-icon="inline-start" /> 发车{waitingTasks.length > 1 ? `（${waitingTasks.length}）` : ""}
+            </Button>
+          )}
           <Button variant="outline" size="icon" onClick={load} aria-label="刷新" disabled={loading}>
             <RefreshCwIcon className={loading ? "animate-spin" : ""} />
           </Button>
