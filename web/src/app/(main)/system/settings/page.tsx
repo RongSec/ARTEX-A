@@ -99,14 +99,14 @@ export default function SystemSettingsPage() {
     void loadStorage();
   }, [loadStorage]);
   const [storageBusy, setStorageBusy] = React.useState(false);
-  const [storagePolicy, setStoragePolicy] = React.useState<{ enabled: boolean; threshold_pct: number } | null>(null);
+  const [storagePolicy, setStoragePolicy] = React.useState<{ enabled: boolean; min_free_gb: number } | null>(null);
   // 2026-12-09：和并发输入框同一个毛病——以前存 number，用户删末位时被 Number('')||0
   // 归一成 0，光标跟着跳，表现就是「最后一位改不了」。改成存原始字符串，失焦再归一。
   const [keepDraft, setKeepDraft] = React.useState<Record<string, string>>({});
   const loadStoragePolicy = React.useCallback(async () => {
     try {
       const c = await api.storageConfig();
-      setStoragePolicy({ enabled: c.enabled, threshold_pct: c.threshold_pct });
+      setStoragePolicy({ enabled: c.enabled, min_free_gb: c.min_free_gb });
       const kd: Record<string, string> = {};
       for (const [k, v] of Object.entries(c.keep_days ?? {})) kd[k] = String(v);
       setKeepDraft(kd);
@@ -117,7 +117,7 @@ export default function SystemSettingsPage() {
   React.useEffect(() => {
     void loadStoragePolicy();
   }, [loadStoragePolicy]);
-  async function saveStoragePolicy(patch: { enabled?: boolean; threshold_pct?: number; keep_days?: Record<string, number> }) {
+  async function saveStoragePolicy(patch: { enabled?: boolean; min_free_gb?: number; keep_days?: Record<string, number> }) {
     setStorageBusy(true);
     try {
       await api.storageConfigSet(patch);
@@ -444,22 +444,22 @@ export default function SystemSettingsPage() {
                   onCheckedChange={(v) => void saveStoragePolicy({ enabled: v })}
                 />
                 <label htmlFor="storage-auto" className="cursor-pointer text-xs">
-                  磁盘水位超过阈值时自动清理
+                  可用空间低于阈值时自动清理
                 </label>
               </div>
               <div className="flex items-center gap-1 text-xs">
-                阈值
+                可用 &lt;
                 <Input
                   type="number"
-                  min={50}
-                  max={99}
+                  min={1}
+                  max={500}
                   className="h-7 w-16"
-                  value={storagePolicy?.threshold_pct ?? 85}
+                  value={storagePolicy?.min_free_gb ?? 12}
                   disabled={storageBusy || !storagePolicy || !storagePolicy.enabled}
-                  onChange={(e) => setStoragePolicy((c) => (c ? { ...c, threshold_pct: Number(e.target.value) || 85 } : c))}
-                  onBlur={(e) => void saveStoragePolicy({ threshold_pct: Number(e.target.value) || 85 })}
+                  onChange={(e) => setStoragePolicy((c) => (c ? { ...c, min_free_gb: Number(e.target.value) || 12 } : c))}
+                  onBlur={(e) => void saveStoragePolicy({ min_free_gb: Number(e.target.value) || 12 })}
                 />
-                %
+                GB
               </div>
             </div>
             <div className="flex items-center justify-between">

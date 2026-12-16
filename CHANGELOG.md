@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+## [v0.4.31] - 2026-12-16
+
+### 存储管理：阈值 90% → 暴露 Alarm 阈值（disk_guard_min_free_gb，默认 12G）
+- 用户口径：90% 不是触发条件（diskguard 在 !Alarm 时直接 return），去掉该设置，前端直接改 Alarm 值。
+- `GET/PUT /api/storage/config`：去掉 `threshold_pct`，改为 `min_free_gb`（读写 `disk_guard_min_free_gb`，
+  范围 1..500）。`autoCleanupIfNeeded` 条件改为只认 `st.Alarm`（`if !st.Alarm { return }`）；删掉
+  `storageCleanupPct` 与 `settingStorageCleanupPct`；DB 里旧 setting `storage_cleanup_threshold_pct` 已删。
+- 设置页存储管理：`可用空间低于阈值时自动清理` + `可用 < [input] GB`（默认 12）。
+- 验证：GET config {enabled:true,min_free_gb:12}；PUT 15→GET 15→PUT 12；UI 无「阈值 %」，文案已换；
+  settings 表 disk_guard_min_free_gb=12。
+
+### 删除/切库后功能巡检（2026-12-16，VACUUM INTO 换库 + 删 25 万行后）
+- API 冒烟全部 200：tasks 419、task#24（done）、findings 903、finding#894（pending）、reports 38、
+  report 预览（id 53，63KB）、task-archives、retest-queue。
+- 复测真跑：894→retest_pending→7s 队列 running=1→47s 后完成（batch_done=1）→状态回退 pending ✓。
+- 页面：设置页/发现页无 JS 报错；quick_check 全量扫描 12 分钟未完成（11GB+FTS），已中止，改功能级验收。
+
+### FTS 重建速率（v0.4.29 那次实测）
+- 1,581,124 条 / 8,703s（2.4h）→ 平均约 **182 条/s**；分段速率 101–529 条/s（区间波动大）。
+- v0.4.30 分段 2000 行 → 约 11s/段（按均值）；全量仍约 2.4h。仅当累计陈旧 ≥ max(1000, 剩余×5%) 才触发。
+
 ## [v0.4.30] - 2026-12-16
 
 ### 2026-12-16 10:52 流量 DB 紧凑化（占用 21.1GB → 12.6GB，-9GB）

@@ -282,9 +282,11 @@ var _ = json.Marshal
 
 const (
 	settingStorageAutoCleanup = "storage_auto_cleanup_enabled"
-	settingStorageCleanupPct  = "storage_cleanup_threshold_pct"
+	// 2026-12-16 用户口径：原来的「阈值 %」不是触发条件（diskguard 只有可用空间 < minFree
+	// 才进入清理分支），前端改为直接暴露 disk_guard_min_free_gb（Alarm 阈值，默认 12G）。
+	settingDiskGuardMinFreeGB = "disk_guard_min_free_gb"
 	defaultStorageKeepDays    = 30
-	defaultStorageCleanupPct  = 85
+	defaultDiskGuardMinFreeGB = diskGuardMinFreeDef
 )
 
 // storageConfigGet / set —— 前端读写自动清理策略。
@@ -293,24 +295,19 @@ func (s *Server) storageConfigGet(w http.ResponseWriter, r *http.Request) {
 	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
 		enabled = v == "1" || v == "true"
 	}
-	pct := defaultStorageCleanupPct
-	if v, ok, err := s.m.pg.GetSetting(settingStorageCleanupPct); err == nil && ok {
-		if n, e := strconv.Atoi(v); e == nil && n >= 50 && n <= 99 {
-			pct = n
-		}
-	}
+	minFree := s.settingFloat(settingDiskGuardMinFreeGB, defaultDiskGuardMinFreeGB)
 	keep := map[string]int{}
 	for _, t := range storageTables {
 		keep[t.Key] = s.storageKeepDays(t.Key)
 	}
-	writeJSON(w, 200, map[string]any{"enabled": enabled, "threshold_pct": pct, "keep_days": keep})
+	writeJSON(w, 200, map[string]any{"enabled": enabled, "min_free_gb": minFree, "keep_days": keep})
 }
 
 func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled      *bool          `json:"enabled"`
-		ThresholdPct *int           `json:"threshold_pct"`
-		KeepDays     map[string]int `json:"keep_days"`
+		Enabled   *bool          `json:"enabled"`
+		MinFreeGB *float64       `json:"min_free_gb"`
+		KeepDays  map[string]int `json:"keep_days"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "请求格式错误: "+err.Error())
@@ -323,15 +320,15 @@ func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.m.pg.SetSetting(settingStorageAutoCleanup, v)
 	}
-	if body.ThresholdPct != nil {
-		n := *body.ThresholdPct
-		if n < 50 {
-			n = 50
+	if body.MinFreeGB != nil {
+		v := *body.MinFreeGB
+		if v < 1 {
+			v = 1
 		}
-		if n > 99 {
-			n = 99
+		if v > 500 {
+			v = 500
 		}
-		_ = s.m.pg.SetSetting(settingStorageCleanupPct, strconv.Itoa(n))
+		_ = s.m.pg.SetSetting(settingDiskGuardMinFreeGB, strconv.FormatFloat(v, 'f', -1, 64))
 	}
 	for k, d := range body.KeepDays {
 		if d < 0 {
@@ -352,7 +349,9 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 		}
 	}
 	st := s.diskGuardStatus()
-	if !st.Alarm && st.UsedPct < float64(s.storageCleanupPct()) {
+	// 2026-12-16：唯一的触发条件是 diskguard 的 Alarm（可用空间 < disk_guard_min_free_gb）。
+	// 原来还有「或 used_pct ≥ storage_cleanup_threshold_pct」——已随阈值设置一起去掉。
+	if !st.Alarm {
 		return
 	}
 	// 按占用从大到小清理，每类按自己的保留天数。
@@ -402,14 +401,4 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
 			s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 行（水位触发）")
 		}
 	}
-}
-
-// storageCleanupPct 读水位阈值（默认 85）。
-func (s *Server) storageCleanupPct() int {
-	if v, ok, err := s.m.pg.GetSetting(settingStorageCleanupPct); err == nil && ok {
-		if n, e := strconv.Atoi(v); e == nil && n >= 50 && n <= 99 {
-			return n
-		}
-	}
-	return defaultStorageCleanupPct
 }
