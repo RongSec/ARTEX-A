@@ -6,6 +6,16 @@
 
 ## [v0.4.30] - 2026-12-16
 
+### 2026-12-16 10:52 流量 DB 紧凑化（占用 21.1GB → 12.6GB，-9GB）
+- incremental_vacuum 每次只收 1 页（尾部页搬不动）→ 改用 `VACUUM INTO` 在线生成紧凑副本：
+  耗时 2029s（34 分钟），11.04GB（原 20.53GB，freelist 0，auto_vacuum=2 保留）。
+- 校验：exchanges 1,649,257 / bodies 1,650,257 / ex_fts max rowid 1,929,313 / MATCH 抽样
+  yangnong 431,606 / 搜索 1.27s（紧凑前 5.67s）。切换：docker stop → 替换 index.sqlite
+  → 删旧 -wal/-shm → start（停机约 20-30s）；旧文件已删，磁盘 64G free。
+- 代价：VACUUM INTO 快照（10:15:50）之后到停服（~10:52）之间的流量写入丢失（~几 MB，
+  当时项目 4 paused 无任务）。storage API 现在：traffic 12.64GB / rows 1,649,257。
+
+
 ### FTS 重建改为「累计陈旧量达阈值才做」（用户要求：快速、不影响业务）
 - 上一版 prune 完必全量重建（实测 8703s ≈ 2.4h）→ 改为累计计数：
   `traffic_meta.fts_stale_rows` 累加每次 prune 删除数；阈值 = max(1000, 剩余行数×5%)；
