@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -67,18 +68,14 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 		if err := ctx.Err(); err != nil {
 			log.Printf("[traffic-retention] 清理被取消（已删除 %d 条）: %v", total, err)
 			t.finishPrune(conn, total > 0)
-			if total > 0 {
-				t.RebuildFTSAsync()
-			}
+			t.maybeRebuildFTS(total)
 			return total, err
 		}
 		n, more, err := t.pruneBatchOn(ctx, conn, cutoff, keepHosts, batch)
 		if err != nil {
 			log.Printf("[traffic-retention] 清理出错（已删除 %d 条）: %v", total, err)
 			t.finishPrune(conn, total > 0)
-			if total > 0 {
-				t.RebuildFTSAsync()
-			}
+			t.maybeRebuildFTS(total)
 			return total, err
 		}
 		total += n
@@ -90,9 +87,7 @@ func (t *Traffic) PruneOlderThanCtx(ctx context.Context, days int, keepHosts map
 		log.Printf("[traffic-retention] 清理 %d 天前流量 %d 条（白名单 host %d 个跳过）", days, total, len(keepHosts))
 	}
 	t.finishPrune(conn, total > 0)
-	if total > 0 {
-		t.RebuildFTSAsync()
-	}
+	t.maybeRebuildFTS(total)
 	return total, nil
 }
 
@@ -291,7 +286,8 @@ func (t *Traffic) rebuildFTS() error {
 	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0) FROM exchanges`).Scan(&maxRow); err != nil {
 		return err
 	}
-	const step = 20000
+	// 2026-12-16：分段 2 万 → 2 千，缩短每段持 wmu 的时间（重建期间不影响流量录制太久）
+	const step = 2000
 	var last, total int64
 	for last < maxRow {
 		hi := last + step
@@ -317,6 +313,52 @@ func (t *Traffic) rebuildFTS() error {
 		}
 	}
 	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	t.setStaleRows(0)
 	log.Printf("[traffic-fts] 重建完成：索引 %d 条，耗时 %.0fs", total, time.Since(start).Seconds())
 	return nil
+}
+
+// ---- 2026-12-16：FTS 重建改为「累计陈旧量达阈值才做」 ----
+//
+// 上一版 prune 完必重建，实测一次全量重建 8703s（2.4 小时）——日常清理太重，
+// 违背「快速、不影响业务」。改为：
+//   - 每次 prune 把删掉的行数累加到 traffic_meta.fts_stale_rows；
+//   - 累计值 < max(1000, 剩余行数*5%) 时**不重建**（陈旧索引项无害：搜索按
+//     rowid IN (SELECT rowid FROM ex_fts ...) 过滤，被删行不在 exchanges 里，不会误命中）；
+//   - 累计 ≥ 阈值才 RebuildFTSAsync()，成功后 stale 归零。
+func (t *Traffic) ensureMetaTable() {
+	_, _ = t.db.Exec(`CREATE TABLE IF NOT EXISTS traffic_meta(k TEXT PRIMARY KEY, v TEXT)`)
+}
+
+func (t *Traffic) staleRows() int64 {
+	t.ensureMetaTable()
+	var v string
+	_ = t.db.QueryRow(`SELECT v FROM traffic_meta WHERE k='fts_stale_rows'`).Scan(&v)
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
+func (t *Traffic) setStaleRows(n int64) {
+	t.ensureMetaTable()
+	_, _ = t.db.Exec(`INSERT INTO traffic_meta(k,v) VALUES('fts_stale_rows',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.FormatInt(n, 10))
+}
+
+func (t *Traffic) maybeRebuildFTS(deleted int64) {
+	if deleted <= 0 || !t.fts {
+		return
+	}
+	stale := t.staleRows() + deleted
+	t.setStaleRows(stale)
+	var remaining int64
+	_ = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&remaining)
+	threshold := remaining / 20 // 5%
+	if threshold < 1000 {
+		threshold = 1000
+	}
+	if stale < threshold {
+		log.Printf("[traffic-fts] 暂不重建：累计陈旧 %d 条 < 阈值 %d（剩余 %d 条 的 5%%）", stale, threshold, remaining)
+		return
+	}
+	log.Printf("[traffic-fts] 累计陈旧 %d 条 ≥ 阈值 %d → 启动后台重建", stale, threshold)
+	t.RebuildFTSAsync()
 }

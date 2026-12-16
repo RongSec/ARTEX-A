@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.4.30] - 2026-12-16
+
+### FTS 重建改为「累计陈旧量达阈值才做」（用户要求：快速、不影响业务）
+- 上一版 prune 完必全量重建（实测 8703s ≈ 2.4h）→ 改为累计计数：
+  `traffic_meta.fts_stale_rows` 累加每次 prune 删除数；阈值 = max(1000, 剩余行数×5%)；
+  未达阈值只记日志（`[traffic-fts] 暂不重建：累计陈旧 N < 阈值 M`），陈旧项无害
+  （搜索走 rowid IN (SELECT rowid FROM ex_fts ...) 过滤，被删行不在 exchanges 中）；
+  达阈值才 RebuildFTSAsync，成功后 stale 归零。
+- 重建分段 20000 → 2000 行/事务，缩短每段持 wmu 时间（避免阻塞流量录制太久）。
+- 9GB freelist 回收结论：`PRAGMA incremental_vacuum(N)` 实测每次只能回收 1 页
+  （尾部页搬不动），唯一途径是全量 `VACUUM`（排他锁 + ~20GB 临时空间，影响业务）→
+  **不做**；freelist 页会被后续写入复用，文件不再增长，留待维护窗口处理。
+
 ## [v0.4.28] - 2026-12-16
 
 ### 发现页：复测并发设置 + 复测队列 + 进度条（用户 2026-12-15 要求）
