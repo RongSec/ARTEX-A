@@ -5,10 +5,10 @@
 // 交互（按用户口径）：
 //   1) 上方大文本框粘贴所有资产（可混 URL/IP/IP:port/CIDR/域名，一行或逗号分隔）；
 //   2) 点「解析」按与后端同语义的 parseTargets 清洗 → 下方一行一个有效资产；
-//   3) 每行默认跟「用户名 + 密码」两个输入位；同一资产有多套口令时点行尾「＋」
-//      再复制一行该资产（target 相同、凭据不同），从第二行起左侧不再重复显示
-//      资产输入，呈横置树状（资产 → 多条凭据）；
-//   4) 行尾垃圾桶删除这一条凭据行。
+//   3) 每行默认跟「用户名 + 密码」两个输入位；同一资产有多套口令时点列表
+//      下方中间的「添加凭据」再追加一行该资产（target 相同、凭据不同），
+//      从第二行起左侧不再重复显示资产输入，呈横置树状（资产 → 多条凭据）；
+//   4) 列表下方最左侧的「添加资产」追加一条全新资产行；行尾垃圾桶删除这一条凭据行。
 //
 // 提交时：资产列表 = 行内 target 去重；凭据 = 每行一条 {target,type:password,...}。
 // 项目创建与任务创建共用，保证两边口径一致。
@@ -205,13 +205,30 @@ export function TargetCredentialEditor({
     return { row, gi, showTarget };
   });
 
-  // 同一资产多账号：复制当前行的 target，凭据留空。
-  function addSameTarget(i: number) {
-    setPage(Math.floor(i / pageSize)); // 新行可能落在下一页，跟过去
-    const t = rows[i]?.target.trim() ?? "";
-    const next = [...rows];
-    next.splice(i + 1, 0, { ...EMPTY_TARGET_ROW, target: t });
+  // 列表下方最左侧「添加资产」：追加一条全新资产行（清空搜索，保证新行可见）。
+  function addAsset() {
+    setFilter("");
+    const next = [...rows, { ...EMPTY_TARGET_ROW }];
     onChange(next);
+    setPage(Math.floor(rows.length / pageSize));
+  }
+
+  // 列表下方中间「添加凭据」：给最后一个已填写的资产追加一套账号密码。
+  function addCredential() {
+    let lastIdx = -1;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i]?.target.trim()) {
+        lastIdx = i;
+        break;
+      }
+    }
+    if (lastIdx < 0) return;
+    setFilter("");
+    const t = rows[lastIdx].target.trim();
+    const next = [...rows];
+    next.splice(lastIdx + 1, 0, { ...EMPTY_TARGET_ROW, target: t });
+    onChange(next);
+    setPage(Math.floor((lastIdx + 1) / pageSize));
   }
 
   function remove(i: number) {
@@ -264,7 +281,7 @@ export function TargetCredentialEditor({
 
       {rows.length === 0 ? (
         <div className="text-muted-foreground rounded-md border border-dashed px-3 py-4 text-center text-xs">
-          解析后这里一行一个资产，每行填账号密码；同一资产多套口令点行尾「＋」，同一资产的多条凭据只在第一条显示资产。
+          解析后这里一行一个资产，每行填账号密码；同一资产多套口令点下方「添加凭据」，新增其他资产点下一行最左侧「添加资产」。
         </div>
       ) : (
         <div className="flex flex-col gap-1.5">
@@ -286,11 +303,10 @@ export function TargetCredentialEditor({
               {f ? `匹配 ${filtered.length} / ${rows.length}` : ""}
             </span>
           </div>
-          <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] gap-1.5 px-0.5 text-[11px]">
+          <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] gap-1.5 px-0.5 text-[11px]">
             <span>资产</span>
             <span>用户名</span>
             <span>密码</span>
-            <span />
             <span />
           </div>
           {visibleRows.map(({ row, gi, showTarget }) => {
@@ -298,7 +314,7 @@ export function TargetCredentialEditor({
             return (
             <div
               key={i}
-              className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] items-center gap-1.5"
+              className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-1.5"
             >
               {showTarget ? (
                 <Input
@@ -334,18 +350,6 @@ export function TargetCredentialEditor({
                 type="button"
                 size="sm"
                 variant="ghost"
-                aria-label="同一资产新增一条凭据"
-                title="同一资产再加一套账号密码"
-                className="h-8 w-8 p-0"
-                onClick={() => addSameTarget(i)}
-                disabled={disabled}
-              >
-                <PlusIcon className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
                 aria-label="删除这条凭据"
                 className="text-muted-foreground hover:text-destructive h-8 w-8 p-0"
                 onClick={() => remove(i)}
@@ -356,6 +360,31 @@ export function TargetCredentialEditor({
             </div>
             );
           })}
+          <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground h-7 justify-self-start px-2 text-xs"
+              onClick={addAsset}
+              disabled={disabled}
+              aria-label="添加资产"
+            >
+              <PlusIcon data-icon="inline-start" /> 添加资产
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground col-span-2 h-7 justify-self-start px-2 text-xs"
+              onClick={addCredential}
+              disabled={disabled || !rows.some((r) => r.target.trim())}
+              aria-label="添加凭据"
+            >
+              <PlusIcon data-icon="inline-start" /> 添加凭据
+            </Button>
+            <span />
+          </div>
           {pageCount > 1 && (
             <PagerBar page={safePage + 1} pageCount={pageCount} total={filtered.length} onPage={gotoPage} disabled={disabled} />
           )}

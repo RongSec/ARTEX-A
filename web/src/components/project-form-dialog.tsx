@@ -176,7 +176,7 @@ export function ProjectFormDialog({
           auto_report_tasks: autoReportTasks,
           report_template_id: templateId ? Number(templateId) : null,
           task_template_id: taskTemplateID,
-          targets: targetRaw,
+          targets: targetList.join("\n"),
           credentials: rowsToCredentials(targetRows),
           constraints: constraintItems,
           planner_goal: plannerGoal.trim(),
@@ -212,7 +212,7 @@ export function ProjectFormDialog({
         reader_visible: visible,
         task_template_id: taskTemplateID,
         // 项目默认测试资产：随项目保存，批量下发时作为默认值带出。
-        targets: targetRaw,
+        targets: targetList.join("\n"),
         credentials: rowsToCredentials(targetRows),
       });
       // 约束先落项目：之后每次批量下发都会复制一份到新任务，作为项目默认边界。

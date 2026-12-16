@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.4.39] - 2026-12-16
+
+### 任务创建 / 项目创建表单底部添加按钮（复用总览方案）
+- `web/src/components/target-credential-editor.tsx` 去掉每行行尾「＋」；在凭据列表下方新增一行操作区：最左列（资产列）「＋ 添加资产」，中间（用户名/密码列合并）「＋ 添加凭据」，删除按钮仍留在行尾。同一资产多套凭据继续从第二条起隐藏左侧资产并画树状连接线。
+- 「添加资产」追加全新资产行并清空搜索定位到新行；「添加凭据」为最后一个已填写资产追加一套空凭据；任务创建、项目创建/编辑、项目批量下发共用该组件。
+- `web/src/components/project-form-dialog.tsx` 同步/创建项目时 `targets` 改由 `targetList.join("\n")` 提交，确保手工「添加资产」的行也随项目落库。
+- 验证（Playwright 生产 v0.4.39）：任务创建表单「添加资产」x=817 与资产输入对齐、「添加凭据」x=1058 与用户名输入对齐，两者 y=699 位于最后凭据行 y=661 下方；点击添加凭据 凭据行 1→2 且资产输入仍 1，点击添加资产 资产输入 1→2/凭据行 2→3。项目创建表单同布局：「添加资产」x=365、「添加凭据」x=654，y=872 位于最后凭据行 y=834 下方，行为一致。截图 `_tmp/task-create-layout-v0439.png`、`_tmp/project-create-layout-v0439.png`，无页面错误。
+
+### 历史漏洞发现名称精简回填
+- 扩充 `agent/finding_name.go`：识别 SQL/HQL/NoSQL 注入、SSRF、XSS、任意文件上传/读取、命令注入、RCE、JWT 伪造、硬编码密钥/凭据、验证码复用/绕过/缺陷、短信/语音验证码滥用、IDOR、CORS、开放重定向、主机头注入、CSRF、DoS、弱口令、账号枚举、未授权访问、信息泄露等类型；从标题提取接口/组件（路径末段、`.jsp` 等文件、斜杠路径尾段、camelCase/PascalCase 接口名、开头组件名），CVE 标题输出「组件 CVE 类型」。新增 `CompactFindingName` 导出与完整单测（含通配符路径、括号路径、误识别框架名等用例）。
+- 生产历史 903 条 findings 中 779 条名称完成回填（如 `匿名 SQL 注入 - /qpi/rest/userInfo/repairUserList...` → `repairUserList 接口 SQL 注入`；`Spring 后端 CORS 配置缺陷...` → `Spring 接口 CORS 配置缺陷`；`Tomcat 默认错误页未授权...` → `Tomcat 接口 未授权访问`；`PDF.js ... CVE-2024-4367 ...` → `PDF.js CVE-2024-4367 RCE`；`visitor APP /app/**...` → `visitor 接口 硬编码密钥`）。原 903 条名称已导出备份 `_tmp/findings_names_v0439.tsv`；回填 SQL 事务执行、按 id 精确更新，剩余差异 0；旧报告快照文件不改。
+- 验证：`go test ./agent -run TestNormalizeFindingName` 通过；重启后 `/api/exploration/findings` total=903 且返回新名称；`/api/health` v0.4.39，容器 `rongsec/artex-a:v0.4.39`。
+
 ## [v0.4.38] - 2026-12-16
 
 ### 测试资产布局纠正（新增加号分置）
