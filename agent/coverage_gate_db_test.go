@@ -14,7 +14,7 @@ import (
 
 // TestCoverageGateProveGoalLive verifies prove_goal rejects an attribution-only
 // aggregate fact while endpoint evidence anchors are missing, then accepts once
-// every endpoint has a fact/finding anchor. Skipped unless ARTEX_PG_DSN is set.
+// every endpoint has a fact anchor. Skipped unless ARTEX_PG_DSN is set.
 func TestCoverageGateProveGoalLive(t *testing.T) {
 	dsn := os.Getenv("ARTEX_PG_DSN")
 	if dsn == "" {

@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [v0.4.46] - 2026-12-17
+
+### prove_goal 覆盖硬校验复用覆盖度唯一口径
+- 删除重复的 `contextEvidenceCoverageCTE` / `EndpointEvidenceCoverage`，硬校验直接调用 `TaskCoverageWithSources`（取 endpoint 分母/分子）与 `ListUntestedAssetsWithSources(taskID, "endpoint", 5, 0)`（取缺口示例）。
+- 门禁与页面覆盖度共用同一份 `contextCoverageCTE`，分子同为 fact 锚点，不再维护两套口径。
+- 证据文本自述检查保留（「仅早期探测 / 未危害验证 / 未完成测试 / 抽样抽测」仍拒绝）。
+
 ## [v0.4.45] - 2026-12-17
 
 ### 覆盖度口径回退 + prove_goal 端点覆盖硬校验

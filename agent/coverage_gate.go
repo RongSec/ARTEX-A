@@ -14,7 +14,8 @@ import (
 // 很容易拿一条汇总 fact 盖章：fact 里写的是「171 个端点归入四类归因」，其中
 // 包含「仅早期探测、未危害验证」「写接口未测」等并未实测的项。归因不是实测，
 // 意图资产列表也不是证据。这里的硬校验直接查库：
-//  1. 任务覆盖范围内每个 endpoint 资产是否至少绑定了一条 fact/finding 锚点；
+//  1. 任务覆盖范围内每个 endpoint 资产是否在覆盖度口径里算作已测（fact 锚点，
+//     与页面显示的 coverage 完全同一份 SQL/分母）；
 //  2. 拿来 prove_goal 的证据文本是否自述存在「未危害验证 / 仅早期探测 / 抽测」
 //     等未完成项。
 //
@@ -46,7 +47,7 @@ func coverageGoalVerdict(goalText, evidenceText string, total, tested int, missi
 		if len(examples) > 0 {
 			ex = "，如 " + strings.Join(examples, "、")
 		}
-		problems = append(problems, fmt.Sprintf("范围内 %d 个 endpoint 资产中仅 %d 个绑定了 fact/finding 证据锚点，还有 %d 个未绑定%s", total, tested, total-tested, ex))
+		problems = append(problems, fmt.Sprintf("范围内 %d 个 endpoint 资产中仅 %d 个有 fact 证据锚点，还有 %d 个未绑定%s", total, tested, total-tested, ex))
 	}
 	if evidenceText != "" {
 		if hits := coverageEvidenceGapRE.FindAllString(evidenceText, -1); len(hits) > 0 {
@@ -65,10 +66,12 @@ func coverageGoalVerdict(goalText, evidenceText string, total, tested int, missi
 		return ""
 	}
 	return "【覆盖度硬校验】" + strings.Join(problems, "；") +
-		"。仅由意图登记或归因描述不算实测。请先把每个遗漏端点的实测结论写成 fact 或 finding 并绑定对应 asset_ids（确实无法测试的也要在绑定该端点的 fact 中写明原因），补齐缺口后再 prove_goal。"
+		"。仅由意图登记或归因描述不算实测。请先把每个遗漏端点的实测结论写成 fact 并绑定对应 asset_ids（确实无法测试的也要在绑定该端点的 fact 中写明原因），补齐缺口后再 prove_goal。"
 }
 
 // guardCoverageGoal 返回非空字符串表示拒绝本次 prove_goal。
+// 直接复用任务覆盖度的唯一口径（TaskCoverageWithSources + ListUntestedAssetsWithSources），
+// 不再单独维护一套 SQL，避免展示口径和硬校验口径漂移。
 func guardCoverageGoal(as *db.AssetStore, taskID int64, goal, evidence *db.Node) string {
 	if as == nil || taskID <= 0 || goal == nil {
 		return ""
@@ -77,9 +80,20 @@ func guardCoverageGoal(as *db.AssetStore, taskID int64, goal, evidence *db.Node)
 	if !coverageGoalRE.MatchString(goalText) {
 		return ""
 	}
-	total, tested, missing, err := as.EndpointEvidenceCoverage(taskID, 5)
+	cov, err := as.TaskCoverageWithSources(taskID)
 	if err != nil {
 		return ""
+	}
+	total, tested := 0, 0
+	for _, byType := range cov.ByType {
+		if byType.Type == "endpoint" {
+			total, tested = byType.Total, byType.Tested
+			break
+		}
+	}
+	var missing []db.CoverageAsset
+	if total > 0 && tested < total {
+		missing, _, _ = as.ListUntestedAssetsWithSources(taskID, "endpoint", 5, 0)
 	}
 	return coverageGoalVerdict(goalText, nodeText(evidence), total, tested, missing)
 }

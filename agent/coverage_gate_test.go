@@ -40,7 +40,7 @@ func TestCoverageGoalVerdict(t *testing.T) {
 	if msg == "" {
 		t.Fatal("归因汇总 fact 不应通过端点覆盖目标")
 	}
-	for _, want := range []string{"171", "9", "162", "未危害验证", "仅早期探测", "fact 或 finding", "asset_ids"} {
+	for _, want := range []string{"171", "9", "162", "未危害验证", "仅早期探测", "fact", "asset_ids"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("拒绝理由缺少 %q: %s", want, msg)
 		}
