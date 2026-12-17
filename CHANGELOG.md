@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v0.4.41] - 2026-12-17
+
+### LLM 性能口径修正（并发总生成速率）
+- `db/llm_metrics.go`：`output_tokens_per_sec` 改为「成功调用输出 token 总数 ÷ 成功调用在途墙钟时间并集秒数」（PostgreSQL `range_agg(tstzrange(...))`，区间下界裁剪到窗口起点、并发重叠只计一次、空闲不计入分母），即多并发下的系统总生成速率；原「Σ输出 token ÷ Σ延迟」单路加权口径保留为 `per_call_output_tokens_per_sec`（页面显示为「单路均值」）。新增 `active_seconds`；折线图 `series` 每桶同样按桶内活跃并集计算并输出 `active_seconds`。
+- 错误判断统一为 `COALESCE(error,'') <> ''`（`llm_records.error` 可为 NULL）；`top_errors` 同步应用所选 profile 过滤。
+- 首页仪表盘 `LLM 性能` 主指标改名为「总生成速率」，副文本展示「单路均值 X tok/s · 平均 Ys/次 · Z 请求/min」；图表标题改「总生成速率与延迟趋势」。
+- 生产验证（v0.4.41，`/api/llm/metrics?window=24h`）：`output_tokens_per_sec=141.18`、`per_call_output_tokens_per_sec=56.47`、`active_seconds=7869.01`、`output_tokens=1,110,968`、`requests=2488`；活跃桶 `12-16 22:00` 463,976 tok / 3163.80s = 146.65 tok/s、`12-17 00:00` 644,645 tok / 4671.52s = 137.99 tok/s，均与「输出 ÷ 活跃并集」一致。页面卡片实测显示「总生成速率 141.2 tok/s」「单路均值 56.5 tok/s」。截图 `_tmp/dashboard-llm-v0441.png`。
+
+### 资产测试覆盖度口径修正
+- `db/task_assets_context.go`、`db/task_scope.go`：覆盖度 `tested` 由只认 `fact` 锚点改为 `fact`、`finding` 以及已结束意图（`intent` 的 `done/blocked/exhausted`）锚点；`open/running/stopped` 意图仍不计入，范围分母口径不变（`task_scope` 范围资产与测试资产联合）。
+- `db/exploration_sources_test.go` 增补语义测试：open 意图不计已测，done 意图与 finding 计入，未测 backlog 随之收缩。
+- 生产验证（任务 #1043）：`/api/tasks/1043/coverage` 由 `10/173 = 6%` 修正为 `tested=173, denominator=173, pct=1.0`（endpoint 171/171、service 1/1、subdomain 1/1）；资产覆盖图页面显示「范围内 173 · 已测 173」。截图 `_tmp/task-coverage-v0441.png`。
+
 ## [v0.4.40] - 2026-12-16
 
 ### 项目「待发车」状态与项目级发车

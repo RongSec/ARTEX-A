@@ -54,9 +54,9 @@ const dailyTrendConfig = {
 // 折线图的时间窗口。15m 看排障现场，7d 看趋势；都是固定 12 个点。
 const PERF_WINDOWS: LLMMetricsWindow[] = ["15m", "1h", "6h", "24h", "3d", "7d"];
 
-// 生成速率（左轴 tok/s）与平均延迟（右轴 秒）双线
+// 总生成速率（左轴 tok/s，并发聚合）与平均延迟（右轴 秒）双线
 const perfLineConfig = {
-  rate: { label: "生成速率(tok/s)", color: "hsl(217 91% 60%)" },
+  rate: { label: "总生成速率(tok/s)", color: "hsl(217 91% 60%)" },
   latency: { label: "平均延迟(s)", color: "hsl(38 92% 50%)" },
 } satisfies ChartConfig;
 
@@ -867,11 +867,12 @@ export default function DashboardPage() {
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
                 {
-                  // 生成速率 = 输出 token ÷ 自己的耗时。含输入 token 的「总吞吐」
-                  // 会被每次重发的上下文撑到几十万/min，看着大但不反映模型快慢。
-                  label: "生成速率",
+                  // 总生成速率 = 窗口内全部成功调用的输出 token ÷ 成功调用在途墙钟并集。
+                  // 多路并发重叠只算一次墙钟，5 路各 20 tok/s → 系统约 100 tok/s；
+                  // 下方小字保留单路均值（旧口径）作对照。
+                  label: "总生成速率",
                   value: `${perf.summary.output_tokens_per_sec.toFixed(1)} tok/s`,
-                  sub: `平均 ${(perf.summary.latency_p50_ms / 1000).toFixed(1)}s/次 · ${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
+                  sub: `单路均值 ${perf.summary.per_call_output_tokens_per_sec.toFixed(1)} tok/s · 平均 ${(perf.summary.latency_p50_ms / 1000).toFixed(1)}s/次 · ${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
                   tone: "text-blue-400",
                 },
                 {
@@ -910,7 +911,7 @@ export default function DashboardPage() {
               {/* 折线：吞吐（tok/min）+ 平均延迟（s）随时间的走势 */}
               <div className="rounded-lg border p-2">
                 <div className="mb-1 flex items-center justify-between text-[10px] font-medium text-muted-foreground">
-                  <span>生成速率与延迟趋势</span>
+                  <span>总生成速率与延迟趋势</span>
                   <span className="flex items-center gap-2">
                     <span className="flex items-center gap-1">
                       <span className="inline-block size-1.5 rounded-full bg-blue-400" />
@@ -956,7 +957,7 @@ export default function DashboardPage() {
                       yAxisId="l"
                       type="monotone"
                       dataKey="rate"
-                      name="生成速率"
+                      name="总生成速率"
                       stroke="var(--color-rate)"
                       strokeWidth={1.5}
                       dot={false}

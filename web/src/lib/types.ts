@@ -2499,8 +2499,12 @@ export interface LLMWindowMetrics {
   error_rate: number;
   tokens_per_min: number;
   requests_per_min: number;
-  /** 生成速率：成功调用的 output token ÷ 其耗时，单位 tok/s（「模型有多快」）。 */
+  /** 成功调用在途墙钟区间的并集秒数（并发重叠只算一次，空闲不计）。 */
+  active_seconds: number;
+  /** 总生成速率（并发聚合）：成功 output token ÷ active_seconds，单位 tok/s。 */
   output_tokens_per_sec: number;
+  /** 单路平均生成速率（旧口径，对照用）：output token ÷ Σ 单次耗时。 */
+  per_call_output_tokens_per_sec: number;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
@@ -2531,6 +2535,9 @@ export interface LLMTimePoint {
   tokens: number;
   output_tokens: number;
   tokens_per_min: number;
+  /** 桶内成功调用在途墙钟并集秒数。 */
+  active_seconds?: number;
+  /** 桶内总生成速率（并发聚合）。 */
   output_tokens_per_sec: number;
   requests_per_min: number;
   avg_latency_ms: number;

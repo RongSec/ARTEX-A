@@ -52,8 +52,10 @@ target AS (
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+  JOIN exploration_nodes en ON en.id=ea.node_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  WHERE en.kind IN ('fact','finding')
+     OR (en.kind='intent' AND en.state IN ('done','blocked','exhausted'))
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
@@ -131,7 +133,11 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 
 // TaskCoverageWithSources computes one coverage view over the union of the
 // current task and its direct sources: source scopes and anchored assets extend
-// the denominator, while fact anchors count as tested. No row is copied.
+// the denominator; anchors from facts, findings, or terminal intents (done /
+// blocked / exhausted — stopped by an external pause is not counted) count as
+// tested. Counting completed intents matters: workers commonly attach the
+// endpoint asset_ids to the intent they execute, while a fact only carries the
+// one or two assets it directly proves. No row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
 	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
@@ -164,7 +170,8 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 }
 
 // ListUntestedAssetsWithSources is the direct-source-aware backlog query used
-// by inherited tasks. Source fact anchors remove assets from the backlog.
+// by inherited tasks. Fact/finding/terminal-intent anchors remove assets from
+// the backlog.
 func (s *AssetStore) ListUntestedAssetsWithSources(taskID int64, typ string, limit, offset int) ([]CoverageAsset, int, error) {
 	if limit <= 0 {
 		limit = 10

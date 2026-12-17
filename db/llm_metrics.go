@@ -27,14 +27,21 @@ type LLMWindowMetrics struct {
 	// 吞吐：按窗口长度归一，前端直接显示，不让人自己除。
 	TokensPerMin   float64 `json:"tokens_per_min"`
 	RequestsPerMin float64 `json:"requests_per_min"`
-	// 生成速率（输出 token / 实际生成耗时，单位 tok/s）——「模型有多快」。
+	// ActiveSeconds 是窗口内成功调用在途时间的并集（墙钟秒数）：
+	// 多路并发重叠的部分只算一次，空闲时间不计入。
+	ActiveSeconds float64 `json:"active_seconds"`
+	// 总生成速率（并发聚合）：窗口内全部成功调用的 output token ÷ ActiveSeconds。
+	// 5 路并发各 20 tok/s 时这里应约为 100 tok/s（系统总产出），而不是单路 20。
 	// 注意 TokensPerMin 含输入 token（每次调用都要重发上下文），数字会被 prompt
 	// 体量撑大（实测 50 万/min），看起来像吞吐其实不是生成速度。
 	OutputTokensPerSec float64 `json:"output_tokens_per_sec"`
-	InputTokens        int     `json:"input_tokens"`
-	OutputTokens       int     `json:"output_tokens"`
-	CacheRead          int     `json:"cache_read_tokens"`
-	CacheWrite         int     `json:"cache_write_tokens"`
+	// 单路平均生成速率（旧口径）：output token ÷ Σ 单次耗时之和，等价于按 token
+	// 加权的单次调用速度，不含并发放大；保留作为对照。
+	PerCallOutputTokensPerSec float64 `json:"per_call_output_tokens_per_sec"`
+	InputTokens               int     `json:"input_tokens"`
+	OutputTokens              int     `json:"output_tokens"`
+	CacheRead                 int     `json:"cache_read_tokens"`
+	CacheWrite                int     `json:"cache_write_tokens"`
 	// 延迟分位（毫秒）。P50 看体感，P95 看长尾。
 	LatencyP50 int `json:"latency_p50_ms"`
 	LatencyP95 int `json:"latency_p95_ms"`
@@ -65,7 +72,8 @@ type LLMTimePoint struct {
 	Tokens             int     `json:"tokens"`
 	OutputTokens       int     `json:"output_tokens"`
 	TokensPerMin       float64 `json:"tokens_per_min"`
-	OutputTokensPerSec float64 `json:"output_tokens_per_sec"` // 桶内生成速率
+	ActiveSeconds      float64 `json:"active_seconds"`
+	OutputTokensPerSec float64 `json:"output_tokens_per_sec"` // 桶内总生成速率（并发聚合）
 	AvgLatencyMs       int     `json:"avg_latency_ms"`
 	RequestsPerMin     float64 `json:"requests_per_min"`
 }
@@ -76,6 +84,73 @@ type LLMMetrics struct {
 	ByModel   []LLMModelMetrics `json:"by_model"`
 	TopErrors []LLMErrorBucket  `json:"top_errors"`
 	Series    []LLMTimePoint    `json:"series"`
+}
+
+// llmActiveSeconds 计算窗口内成功调用在途区间的并集秒数，下界裁到 since。
+// 用区间并集而不是 Σlatency：多并发重叠的墙钟只算一次，聚合速率才会随并发
+// 路数成比例放大；单路串行时并集就是 Σlatency，与单路速率一致。
+func (d *DB) llmActiveSeconds(ctx context.Context, since time.Time, profileName string) (float64, error) {
+	args := []any{since}
+	filter := ""
+	if pn := strings.TrimSpace(profileName); pn != "" {
+		filter = " AND profile_name = $2"
+		args = append(args, pn)
+	}
+	var secs float64
+	err := d.QueryRowContext(ctx, `
+WITH succ AS (
+  SELECT ts, GREATEST(COALESCE(latency_ms,0),0)::float8 / 1000.0 AS secs
+  FROM llm_records
+  WHERE ts >= $1 AND COALESCE(error,'') = ''`+filter+`
+)
+SELECT COALESCE(sum(EXTRACT(EPOCH FROM (upper(r) - lower(r)))), 0)::float8
+FROM unnest((
+  SELECT COALESCE(range_agg(tstzrange(GREATEST(ts - make_interval(secs => secs), $1), ts, '[)')), '{}'::tstzmultirange)
+  FROM succ
+  WHERE ts > GREATEST(ts - make_interval(secs => secs), $1)
+)) AS r`, args...).Scan(&secs)
+	return secs, err
+}
+
+// llmActiveSecondsByBucket 按 (ts/bucketSec) 桶返回成功调用在途区间并集秒数。
+// 区间下界裁到桶起点，避免跨桶调用的耗时全部算进结束桶。
+func (d *DB) llmActiveSecondsByBucket(ctx context.Context, since time.Time, bucketSec int64, profileName string) (map[int64]float64, error) {
+	args := []any{since}
+	filter := ""
+	if pn := strings.TrimSpace(profileName); pn != "" {
+		filter = " AND profile_name = $2"
+		args = append(args, pn)
+	}
+	b := strconv.FormatInt(bucketSec, 10)
+	rows, err := d.QueryContext(ctx, `
+WITH succ AS (
+  SELECT (floor(extract(epoch from ts)/`+b+`)*`+b+`)::bigint AS b,
+         ts, GREATEST(COALESCE(latency_ms,0),0)::float8 / 1000.0 AS secs
+  FROM llm_records
+  WHERE ts >= $1 AND COALESCE(error,'') = ''`+filter+`
+),
+spans AS (
+  SELECT b, tstzrange(GREATEST(ts - make_interval(secs => secs), to_timestamp(b)), ts, '[)') AS r
+  FROM succ
+  WHERE ts > GREATEST(ts - make_interval(secs => secs), to_timestamp(b))
+)
+SELECT b, COALESCE(sum(EXTRACT(EPOCH FROM (upper(r) - lower(r)))), 0)::float8
+FROM (SELECT b, unnest(range_agg(r)) AS r FROM spans GROUP BY b) x
+GROUP BY b`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]float64{}
+	for rows.Next() {
+		var epoch int64
+		var secs float64
+		if err := rows.Scan(&epoch, &secs); err != nil {
+			return nil, err
+		}
+		out[epoch] = secs
+	}
+	return out, rows.Err()
 }
 
 // LLMMetricsSince 聚合 since 之后的调用。profileName 非空时按 profile_name 过滤
@@ -98,7 +173,7 @@ func (d *DB) LLMMetricsSince(ctx context.Context, since time.Time, profileName s
 
 	err := d.QueryRowContext(ctx, `
 SELECT count(*),
-       count(*) FILTER (WHERE error <> ''),
+       count(*) FILTER (WHERE COALESCE(error,'') <> ''),
        COALESCE(sum(input_tokens),0), COALESCE(sum(output_tokens),0),
        COALESCE(sum(cache_read),0), COALESCE(sum(cache_write),0),
        COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0)::int,
@@ -123,16 +198,24 @@ FROM llm_records WHERE ts >= $1`+profileFilter, args...).
 	out.Summary.TokensPerMin = float64(totalTokens) / minutes
 	out.Summary.RequestsPerMin = float64(out.Summary.Requests) / minutes
 	if succLatencyMs > 0 {
-		// 耗时是「整次调用」的墙钟时间，含排队与 prefill；所以这是端到端生成速率，
-		// 会略低于模型纯解码速度（实测 ~20 tok/s）。
-		out.Summary.OutputTokensPerSec = float64(succOutputTokens) / (float64(succLatencyMs) / 1000)
+		// 旧口径保留作对照：单次调用耗时之和作分母，等于按 token 加权的单路速率，
+		// 不随并发路数放大。
+		out.Summary.PerCallOutputTokensPerSec = float64(succOutputTokens) / (float64(succLatencyMs) / 1000)
+	}
+	activeSec, aerr := d.llmActiveSeconds(ctx, since, profileName)
+	if aerr != nil {
+		return nil, fmt.Errorf("llm metrics active seconds: %w", aerr)
+	}
+	out.Summary.ActiveSeconds = activeSec
+	if activeSec > 0 {
+		out.Summary.OutputTokensPerSec = float64(succOutputTokens) / activeSec
 	}
 
 	// 按模型拆：同一窗口内谁在拖后腿（失败率高 / P95 高）。
 	rows, err := d.QueryContext(ctx, `
 SELECT COALESCE(NULLIF(model,''),'(未记录)') AS m,
        count(*),
-       count(*) FILTER (WHERE error <> ''),
+       count(*) FILTER (WHERE COALESCE(error,'') <> ''),
        COALESCE(sum(input_tokens+output_tokens),0),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::int
 FROM llm_records WHERE ts >= $1`+profileFilter+`
@@ -196,7 +279,7 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 8`, args...)
 	srows, err := d.QueryContext(ctx, `
 SELECT (floor(extract(epoch from ts)/`+bucketLiteral+`)*`+bucketLiteral+`)::bigint AS b,
        count(*),
-       count(*) FILTER (WHERE error <> ''),
+       count(*) FILTER (WHERE COALESCE(error,'') <> ''),
        COALESCE(sum(input_tokens+output_tokens),0),
        COALESCE(sum(latency_ms),0)::bigint,
        COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
@@ -225,6 +308,10 @@ GROUP BY 1 ORDER BY 1`, seriesArgs...)
 	if err := srows.Err(); err != nil {
 		return nil, err
 	}
+	activeByBucket, aerr := d.llmActiveSecondsByBucket(ctx, seriesSince, bucketSec, profileName)
+	if aerr != nil {
+		return nil, fmt.Errorf("llm metrics active seconds series: %w", aerr)
+	}
 	// 补齐完整 12 个桶（空桶补 0）：只画有数据的点，等于在两个有流量的时刻之间
 	// 假装连续，曲线会骗人。空桶必须是 0，不是缺失。
 	perMin := float64(bucket) / 60
@@ -242,8 +329,10 @@ GROUP BY 1 ORDER BY 1`, seriesArgs...)
 			p.AvgLatencyMs = a.latencySum / a.requests
 			p.TokensPerMin = float64(p.Tokens) / perMin
 			p.RequestsPerMin = float64(p.Requests) / perMin
-			if a.succLatency > 0 {
-				p.OutputTokensPerSec = float64(a.outTokens) / (float64(a.succLatency) / 1000)
+			// 桶内总生成速率 = 成功输出 token ÷ 该桶成功调用在途墙钟并集秒数。
+			if secs := activeByBucket[epoch]; secs > 0 {
+				p.ActiveSeconds = secs
+				p.OutputTokensPerSec = float64(a.outTokens) / secs
 			}
 		}
 		out.Series = append(out.Series, p)
@@ -251,11 +340,17 @@ GROUP BY 1 ORDER BY 1`, seriesArgs...)
 
 	// 错误分布：拿不到结构化错误码，就把消息前 80 字符当桶（去掉动态部分后
 	// 通常能聚起来，比如全是 "context deadline exceeded"）。
+	errArgs := []any{since}
+	errFilter := ""
+	if pn := strings.TrimSpace(profileName); pn != "" {
+		errFilter = " AND profile_name = $2"
+		errArgs = append(errArgs, pn)
+	}
 	erows, err := d.QueryContext(ctx, `
 SELECT left(regexp_replace(error, '\s+', ' ', 'g'), 80) AS msg, count(*) AS n
 FROM llm_records
-WHERE ts >= $1 AND error <> ''
-GROUP BY 1 ORDER BY n DESC LIMIT 6`, since)
+WHERE ts >= $1 AND COALESCE(error,'') <> ''`+errFilter+`
+GROUP BY 1 ORDER BY n DESC LIMIT 6`, errArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics errors: %w", err)
 	}
