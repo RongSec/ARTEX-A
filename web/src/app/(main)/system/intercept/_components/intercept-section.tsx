@@ -643,21 +643,21 @@ function JudgeCard() {
             {/* 澄清策略：只在 ask 时接管；开关、超时、超时处置三者独立配置 */}
             <Card className="flex flex-1 flex-col">
               <CardContent className="flex flex-1 flex-col space-y-3 p-4">
-                <div className="flex items-center justify-between">
-                  <div>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
                     <p className="text-sm font-medium">澄清策略</p>
                     <p className="text-xs text-muted-foreground">
                       仅在需要人工审批（ask）时接管：先让执行者解释这个操作，判得清就直接放行/拒绝，判不清才留给人。
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2 pt-0.5">
                     <Switch
                       id="clarify-enabled"
                       checked={!!clarifyCfg?.enabled}
                       disabled={saving || !clarifyCfg}
                       onCheckedChange={(v) => void saveClarifyCfg({ enabled: v })}
                     />
-                    <label htmlFor="clarify-enabled" className="cursor-pointer text-xs font-medium select-none">
+                    <label htmlFor="clarify-enabled" className="cursor-pointer whitespace-nowrap text-xs font-medium select-none">
                       {clarifyCfg?.enabled ? "已开启" : "已关闭"}
                     </label>
                   </div>
