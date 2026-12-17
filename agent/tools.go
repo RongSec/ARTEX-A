@@ -119,6 +119,9 @@ type ToolSet struct {
 	// non-empty return = reject this prove_goal with the returned instruction text.
 	// nil = gate disabled (zero-regression default for unrouted ToolSet constructions).
 	shellGate func(goal, evidence *db.Node) string
+	// coverageGate, if set, guards prove_goal for endpoint coverage/completeness
+	// goals: non-empty return = reject with the returned instruction text.
+	coverageGate func(goal, evidence *db.Node) string
 	// resumeTask, if set, revives the task after a graph change that should make a
 	// stopped task run again (currently: set_goals adds a goal). It flips a terminal/
 	// paused task back to running and (re)starts the engine loops — a plain notify()
@@ -163,6 +166,10 @@ func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = f
 // SetShellGate wires the prove_goal shell gate (see ToolSet.shellGate / shell_gate.go).
 // Wired by worker/planner/mainagent runners; nil (unwired) = gate off.
 func (t *ToolSet) SetShellGate(fn func(goal, evidence *db.Node) string) { t.shellGate = fn }
+
+// SetCoverageGate wires the prove_goal endpoint coverage gate (coverage_gate.go).
+// Wired by planner/mainagent/worker runners; nil (unwired) = gate off.
+func (t *ToolSet) SetCoverageGate(fn func(goal, evidence *db.Node) string) { t.coverageGate = fn }
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -1442,6 +1449,11 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// 没有登记过任何 shell 会话 —— 这不是达成，是把「能执行」记成了「已拿到」。
 			if t.shellGate != nil {
 				if msg := t.shellGate(goalNode, evidenceNode); msg != "" {
+					return actool.Errorf(msg), nil
+				}
+			}
+			if t.coverageGate != nil {
+				if msg := t.coverageGate(goalNode, evidenceNode); msg != "" {
 					return actool.Errorf(msg), nil
 				}
 			}

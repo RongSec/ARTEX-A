@@ -290,9 +290,7 @@ type CoverageByType struct {
 
 // Coverage is a task's rough asset test coverage — a reference figure for the agent,
 // NOT a precise metric. Denominator = assets matching any active task_scope row;
-// Tested = assets anchored to a fact/finding or to a terminal intent
-// (done/blocked/exhausted; an externally stopped intent does not count).
-// Terminal intents carry the endpoint asset_ids actually exercised in practice.
+// Tested = those anchored to at least one fact node in the exploration.
 type Coverage struct {
 	Enabled     bool             `json:"enabled"`     // 资产覆盖度功能是否开启；false 时其余字段为零值
 	ScopeRows   int              `json:"scope_rows"`  // 0 → 范围未锚定
@@ -337,9 +335,7 @@ tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id = ea.node_id
-  WHERE en.exploration_id = $2
-    AND (en.kind IN ('fact','finding')
-         OR (en.kind='intent' AND en.state IN ('done','blocked','exhausted')))
+  WHERE en.exploration_id = $2 AND en.kind = 'fact'
 )`
 
 // TaskCoverage computes rough per-type coverage for a task. taskID indexes
