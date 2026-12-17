@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [v0.4.47] - 2026-12-17
+
+### 移除 prove_goal 端点覆盖硬校验
+- 删除 v0.4.45/v0.4.46 引入的 `agent/coverage_gate.go` 及其单测、生产库 live 测试。
+- 移除 `ToolSet.coverageGate` / `SetCoverageGate` 及 planner/mainagent/worker 接线；`prove_goal` 不再按 endpoint coverage 100% 或证据文本关键词拦截，是否达到覆盖率要求由目标文本与 Planner 判断，保留任务目标层面的灵活性。
+- 覆盖度统计口径保持不变（仍只统计 fact 锚点）。
+
 ## [v0.4.46] - 2026-12-17
 
 ### prove_goal 覆盖硬校验复用覆盖度唯一口径
@@ -2596,3 +2603,4 @@ judge 判「影响面不明」（customerId 全零占位）→ ask → 问规划
 [0.3.4]: https://github.com/Autumn-27/ARTEX/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Autumn-27/ARTEX/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Autumn-27/ARTEX/compare/v0.3.1...v0.3.2
+

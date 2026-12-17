@@ -405,7 +405,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.SetShellGate(shellGateFor(ts))               // prove_goal 的 shell 目标校验（T03，查库抖动宁放过）
-	tsx.SetCoverageGate(coverageGateFor(as, taskID)) // prove_goal 的端点覆盖硬校验（归因≠实测）
 	tsx.killWork = p.killWork                        // enable kill_work tool (nil = unavailable)
 	tsx.readerAnswer = p.readerAnswer                // ask_reader → 阅读者总结（nil = 只回脱敏证据）
 	tsx.SetReaderTaskContext(goal, "")               // 下钻时告诉阅读者“当前任务目标”，便于裁剪经验
