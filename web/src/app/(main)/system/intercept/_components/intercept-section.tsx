@@ -420,9 +420,9 @@ function JudgeCard() {
       )}
 
       {cfg.enabled && (
-        <div className="grid gap-4 lg:grid-cols-5">
+        <div className="grid items-stretch gap-4 lg:grid-cols-5">
           {/* 左:提示词编辑器(直接展开,主区域) */}
-          <Card className="lg:col-span-3">
+          <Card className="h-full lg:col-span-3">
             <CardContent className="flex h-full flex-col gap-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -499,9 +499,61 @@ function JudgeCard() {
             </CardContent>
           </Card>
 
-          {/* 右:判定参数(设置栏) */}
-          <Card className="lg:col-span-2">
-            <CardContent className="space-y-5 p-4">
+          {/* 右:并发闸门 + 判定参数 + 澄清策略 */}
+          <div className="flex h-full min-w-0 flex-col gap-4 lg:col-span-2">
+            {/* 并发闸门置顶：超出并发会排队，排队期间不计算超时 */}
+            <Card>
+              <CardContent className="space-y-2 p-4">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">并发闸门</p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="判官并发（个）">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={8}
+                      value={concCfg?.judge_concurrency ?? ""}
+                      placeholder="默认 4"
+                      disabled={saving || !concCfg}
+                      onChange={(e) => {
+                        const v = e.target.value === "" ? 0 : Number(e.target.value);
+                        setConcCfg((c) => (c ? { ...c, judge_concurrency: v } : c));
+                      }}
+                      onBlur={(e) => {
+                        const raw = e.target.value.trim();
+                        const n = raw === "" ? 4 : Math.min(8, Math.max(1, Number(raw) || 4));
+                        void saveConc({ judge_concurrency: n });
+                      }}
+                    />
+                  </Field>
+                  <Field label="澄清并发（个）">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={8}
+                      value={concCfg?.clarify_concurrency ?? ""}
+                      placeholder="默认 2"
+                      disabled={saving || !concCfg}
+                      onChange={(e) => {
+                        const v = e.target.value === "" ? 0 : Number(e.target.value);
+                        setConcCfg((c) => (c ? { ...c, clarify_concurrency: v } : c));
+                      }}
+                      onBlur={(e) => {
+                        const raw = e.target.value.trim();
+                        const n = raw === "" ? 2 : Math.min(8, Math.max(1, Number(raw) || 2));
+                        void saveConc({ clarify_concurrency: n });
+                      }}
+                    />
+                  </Field>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  并发用于防网关压力：超出的审批/澄清会排队，排队期间不计算超时。留空则用默认值（判官 4、澄清 2）。
+                </p>
+              </CardContent>
+            </Card>
+
+            {/* 模型判定与策略 */}
+            <Card>
+              <CardContent className="space-y-5 p-4">
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">模型判定与策略</p>
                 <Field label="审批模型">
@@ -586,123 +638,77 @@ function JudgeCard() {
                 </Field>
               </div>
             </CardContent>
-          </Card>
+            </Card>
+
+            {/* 澄清策略：只在 ask 时接管；开关、超时、超时处置三者独立配置 */}
+            <Card className="flex flex-1 flex-col">
+              <CardContent className="flex flex-1 flex-col space-y-3 p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium">澄清策略</p>
+                    <p className="text-xs text-muted-foreground">
+                      仅在需要人工审批（ask）时接管：先让执行者解释这个操作，判得清就直接放行/拒绝，判不清才留给人。
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      id="clarify-enabled"
+                      checked={!!clarifyCfg?.enabled}
+                      disabled={saving || !clarifyCfg}
+                      onCheckedChange={(v) => void saveClarifyCfg({ enabled: v })}
+                    />
+                    <label htmlFor="clarify-enabled" className="cursor-pointer text-xs font-medium select-none">
+                      {clarifyCfg?.enabled ? "已开启" : "已关闭"}
+                    </label>
+                  </div>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="无响应超时（秒）">
+                    <Input
+                      type="number"
+                      min={5}
+                      max={300}
+                      value={clarifyCfg?.idle_timeout_seconds ?? 30}
+                      disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                      onChange={(e) => setClarifyCfg((c) => (c ? { ...c, idle_timeout_seconds: Number(e.target.value) || 30 } : c))}
+                      onBlur={(e) => void saveClarifyCfg({ idle_timeout_seconds: Number(e.target.value) || 30 })}
+                    />
+                  </Field>
+                  <Field label="整体超时（秒）">
+                    <Input
+                      type="number"
+                      min={30}
+                      max={900}
+                      value={clarifyCfg?.timeout_seconds ?? 150}
+                      disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                      onChange={(e) => setClarifyCfg((c) => (c ? { ...c, timeout_seconds: Number(e.target.value) || 150 } : c))}
+                      onBlur={(e) => void saveClarifyCfg({ timeout_seconds: Number(e.target.value) || 150 })}
+                    />
+                  </Field>
+                </div>
+                <Field label="超时或失败时">
+                  <Select
+                    value={clarifyCfg?.timeout_action ?? "ask_human"}
+                    disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                    onValueChange={(v) => void saveClarifyCfg({ timeout_action: v })}
+                  >
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ask_human">转人工审批（最稳妥，默认）</SelectItem>
+                      <SelectItem value="deny">直接拒绝</SelectItem>
+                      <SelectItem value="allow">直接放行（仅限低风险场景）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  澄清在「人工等待」之前同步执行，占用独立预算：无响应超时＝单轮模型调用连续无输出达到该秒数即中止；整体超时＝一次澄清（含多轮取证）的总上限。排队等待并发槽位的时间不计入超时；
+                  判为放行/拒绝会直接生效，不参与审批规则自身的超时倒计时。
+                </p>
+              </CardContent>
+            </Card>
+          </div>
         </div>
       )}
-
-      {/* 澄清策略：只在 ask 时接管；开关、超时、超时处置三者独立配置 */}
-      <Card>
-        <CardContent className="space-y-3 p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium">澄清策略</p>
-              <p className="text-xs text-muted-foreground">
-                仅在需要人工审批（ask）时接管：先让执行者解释这个操作，判得清就直接放行/拒绝，判不清才留给人。
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <Switch
-                id="clarify-enabled"
-                checked={!!clarifyCfg?.enabled}
-                disabled={saving || !clarifyCfg}
-                onCheckedChange={(v) => void saveClarifyCfg({ enabled: v })}
-              />
-              <label htmlFor="clarify-enabled" className="cursor-pointer text-xs font-medium select-none">
-                {clarifyCfg?.enabled ? "已开启" : "已关闭"}
-              </label>
-            </div>
-          </div>
-          {/* 并发闸门：防网关压力；排队期不消耗超时预算 */}
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="判官并发（个）">
-              <Input
-                type="number"
-                min={0}
-                max={8}
-                value={concCfg?.judge_concurrency ?? ""}
-                placeholder="默认 4"
-                disabled={saving || !concCfg}
-                onChange={(e) => {
-                  const v = e.target.value === "" ? 0 : Number(e.target.value);
-                  setConcCfg((c) => (c ? { ...c, judge_concurrency: v } : c));
-                }}
-                onBlur={(e) => {
-                  // 空值/0 → 回落默认 4（不阻止用户清空重填）
-                  const raw = e.target.value.trim();
-                  const n = raw === "" ? 4 : Math.min(8, Math.max(1, Number(raw) || 4));
-                  void saveConc({ judge_concurrency: n });
-                }}
-              />
-            </Field>
-            <Field label="澄清并发（个）">
-              <Input
-                type="number"
-                min={0}
-                max={8}
-                value={concCfg?.clarify_concurrency ?? ""}
-                placeholder="默认 2"
-                disabled={saving || !concCfg}
-                onChange={(e) => {
-                  const v = e.target.value === "" ? 0 : Number(e.target.value);
-                  setConcCfg((c) => (c ? { ...c, clarify_concurrency: v } : c));
-                }}
-                onBlur={(e) => {
-                  const raw = e.target.value.trim();
-                  const n = raw === "" ? 2 : Math.min(8, Math.max(1, Number(raw) || 2));
-                  void saveConc({ clarify_concurrency: n });
-                }}
-              />
-            </Field>
-          </div>
-          <p className="text-muted-foreground text-xs">
-            并发用于防网关压力：超出的审批/澄清会排队，排队期间不计算超时。留空则用默认值（判官 4、澄清 2）。
-          </p>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="无响应超时（秒）">
-              <Input
-                type="number"
-                min={5}
-                max={300}
-                value={clarifyCfg?.idle_timeout_seconds ?? 30}
-                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
-                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, idle_timeout_seconds: Number(e.target.value) || 30 } : c))}
-                onBlur={(e) => void saveClarifyCfg({ idle_timeout_seconds: Number(e.target.value) || 30 })}
-              />
-            </Field>
-            <Field label="整体超时（秒）">
-              <Input
-                type="number"
-                min={30}
-                max={900}
-                value={clarifyCfg?.timeout_seconds ?? 150}
-                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
-                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, timeout_seconds: Number(e.target.value) || 150 } : c))}
-                onBlur={(e) => void saveClarifyCfg({ timeout_seconds: Number(e.target.value) || 150 })}
-              />
-            </Field>
-          </div>
-          <Field label="超时或失败时">
-            <Select
-              value={clarifyCfg?.timeout_action ?? "ask_human"}
-              disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
-              onValueChange={(v) => void saveClarifyCfg({ timeout_action: v })}
-            >
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="ask_human">转人工审批（最稳妥，默认）</SelectItem>
-                <SelectItem value="deny">直接拒绝</SelectItem>
-                <SelectItem value="allow">直接放行（仅限低风险场景）</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-          <p className="text-xs text-muted-foreground">
-            澄清在「人工等待」之前同步执行，占用独立预算：无响应超时＝单轮模型调用连续无输出达到该秒数即中止；整体超时＝一次澄清（含多轮取证）的总上限。排队等待并发槽位的时间不计入超时；
-            判为放行/拒绝会直接生效，不参与审批规则自身的超时倒计时。
-          </p>
-        </CardContent>
-      </Card>
-
-
 
       <div className="flex justify-end">
         <Button size="sm" onClick={save} disabled={saving || loading}>
