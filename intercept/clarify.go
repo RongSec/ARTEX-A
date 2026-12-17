@@ -63,6 +63,14 @@ func (i *Interceptor) SetClarifier(c Clarifier) {
 	i.mu.Unlock()
 }
 
+// SetClarifySlotAcquirer 安装可选的并发槽位获取函数：在开始计算澄清整体超时
+// 之前调用，返回 release 供结束后归还槽位。排队等待不计入整体超时。
+func (i *Interceptor) SetClarifySlotAcquirer(fn func(ctx context.Context) (func(), bool)) {
+	i.mu.Lock()
+	i.clarifySlot = fn
+	i.mu.Unlock()
+}
+
 // ClarifyEnabled 读 setting intercept_clarify_enabled（默认 true）。
 // 显式写 false 才关闭——省 token 是管理员的有意选择。
 func (i *Interceptor) ClarifyEnabled() bool {
@@ -101,7 +109,7 @@ func (i *Interceptor) ClarifyTimeoutAction() string {
 // 运行期可由设置项 clarify_timeout_secs 覆盖（用户口径 2026-12-03：设置页可调）。
 const ClarifyTimeoutSecs = 150
 
-// ClarifyTimeoutSeconds 返回当前生效的澄清超时（秒）；读设置项，0/越界=默认。
+// ClarifyTimeoutSeconds 返回当前生效的澄清「整体超时」（秒）；读设置项，0/越界=默认。
 func (i *Interceptor) ClarifyTimeoutSeconds() int {
 	if i == nil || i.db == nil {
 		return ClarifyTimeoutSecs
@@ -109,6 +117,25 @@ func (i *Interceptor) ClarifyTimeoutSeconds() int {
 	n := i.getSettingInt(settingClarifyTimeoutSecs, ClarifyTimeoutSecs)
 	if n < 30 || n > 900 {
 		return ClarifyTimeoutSecs
+	}
+	return n
+}
+
+// ClarifyIdleTimeoutSecs 是澄清单轮模型调用「无响应超时」的默认值（秒）。
+// 连续这么多秒没有任何流式输出就中止该轮澄清；5-300 可配。
+const ClarifyIdleTimeoutSecs = 30
+
+// settingClarifyIdleTimeoutSecs 是澄清无响应超时设置键（与 clarify_prompt_api.go 共用）。
+const settingClarifyIdleTimeoutSecs = "clarify_idle_timeout_seconds"
+
+// ClarifyIdleTimeoutSeconds 返回当前生效的澄清无响应超时（秒）；越界/缺失回落默认。
+func (i *Interceptor) ClarifyIdleTimeoutSeconds() int {
+	if i == nil || i.db == nil {
+		return ClarifyIdleTimeoutSecs
+	}
+	n := i.getSettingInt(settingClarifyIdleTimeoutSecs, ClarifyIdleTimeoutSecs)
+	if n < 5 || n > 300 {
+		return ClarifyIdleTimeoutSecs
 	}
 	return n
 }
@@ -315,6 +342,17 @@ func (i *Interceptor) runClarifySync(ctx context.Context, pendingID int64, dec D
 	clarifier := i.clarifier
 	if clarifier == nil {
 		return ClarifyResult{}, false
+	}
+	// 并发槽位先排队（排队期间不计入澄清整体超时），拿到槽位后才开始计时。
+	i.mu.RLock()
+	slot := i.clarifySlot
+	i.mu.RUnlock()
+	if slot != nil {
+		release, ok := slot(ctx)
+		if !ok {
+			return ClarifyResult{}, false
+		}
+		defer release()
 	}
 	timeout := ClarifyTimeoutSecs * time.Second
 	if n := i.ClarifyTimeoutSeconds(); n > 0 {

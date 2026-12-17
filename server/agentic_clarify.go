@@ -12,19 +12,33 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
 )
 
 // clarifySem 是澄清的全局并发闸门（2026-12-07 用户要求）。
-// 目的：多任务并发时不要让网关被打爆；且**排队期间不开始计超时**——acquire 成功
-// 之后才创建带超时的 ctx，否则排队时间会直接吃掉澄清预算（实测 4 条 ask_human
-// 全是 context deadline exceeded，就是并发把 300s 吃光的）。
+// 目的：多任务并发时不要让网关被打爆；且**排队期间不开始计超时**——
+// 由 intercept.runClarifySync 先通过 acquireClarifySlot 拿到槽位，再创建
+// 带整体超时的 ctx，排队时间不计入澄清整体超时。
 var clarifySem = make(chan struct{}, 2)
+
+// acquireClarifySlot 等待一个澄清并发槽位，返回释放函数；ctx 取消则放弃。
+// 捕获当前 clarifySem 的引用，避免并发修改闸门容量时释放到新通道。
+func acquireClarifySlot(ctx context.Context) (func(), bool) {
+	sem := clarifySem
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
 
 // SetClarifyConcurrency 调整澄清并发（设置项触发）。
 func SetClarifyConcurrency(n int) {
@@ -40,15 +54,9 @@ func SetClarifyConcurrency(n int) {
 
 // agenticClarify 跑取证式澄清。返回 ok=false 表示这条路不可用（无 profile /
 // 无任务上下文 / 调用失败），调用方回落到旧的四问路径。
+// 并发槽位由 intercept.runClarifySync 在开始整体超时计时前获取，这里不再排队。
 func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, toolName string, input []byte, reason string) (intercept.ClarifyResult, bool) {
 	if s.m == nil || s.m.pg == nil || s.m.interceptor == nil {
-		return intercept.ClarifyResult{}, false
-	}
-	// 排队（不受超时约束）：拿到槽位后才开始计时。
-	select {
-	case clarifySem <- struct{}{}:
-		defer func() { <-clarifySem }()
-	case <-ctx.Done():
 		return intercept.ClarifyResult{}, false
 	}
 	t, ok := s.m.Task(taskID)
@@ -85,9 +93,10 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 	// Trace：把「提问 → 取证 → 回答」逐轮落进 audit，供前端展示完整澄清过程。
 	trace := []map[string]any{}
 	agent := &intercept.AgenticClarifier{
-		Provider:  prov,
-		Executor:  exec,
-		MaxRounds: 6,
+		Provider:    prov,
+		Executor:    exec,
+		MaxRounds:   6,
+		IdleTimeout: time.Duration(s.m.interceptor.ClarifyIdleTimeoutSeconds()) * time.Second,
 		Trace: func(round int, kind, text string) {
 			if len(trace) >= 40 {
 				return
@@ -99,7 +108,13 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 	ctx = llmrec.WithWorker(ctx, "intercept-clarify")
 	out, _, err := agent.Run(ctx, intercept.ClarifySystemPrompt, b.String())
 	if err != nil {
-		log.Printf("[clarify] pending #%d task %s 取证式澄清失败：%v", pendingID, taskID, err)
+		why := err.Error()
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if !strings.Contains(why, "无响应超时") {
+				why = fmt.Sprintf("整体超时（%d 秒）", s.m.interceptor.ClarifyTimeoutSeconds())
+			}
+		}
+		log.Printf("[clarify] pending #%d task %s 取证式澄清失败：%s", pendingID, taskID, why)
 		return intercept.ClarifyResult{}, false
 	}
 

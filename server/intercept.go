@@ -51,7 +51,10 @@ func (s *Server) wireInterceptReviewer() {
 		// Tag this call's usage as the "judge" lane so the config page can report
 		// how much the fallback approval has spent, separate from model profiles.
 		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
-		text, err := reviewCompletion(ctx, prov, prompt, input)
+		// 无响应超时每次从最新设置读取（热更新）：流式调用连续 N 秒没有任何
+		// 输出就中止；整体超时仍由 intercept.judgeWithConfig 的 ctx 控制。
+		idleSecs := s.m.interceptor.GetJudgeConfig().IdleTimeoutSeconds
+		text, err := reviewCompletion(ctx, prov, prompt, input, idleSecs)
 		if err != nil {
 			return intercept.Decision{ProfileID: profileID}, err
 		}
@@ -63,12 +66,14 @@ func (s *Server) wireInterceptReviewer() {
 	})
 }
 
-func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
+func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput, idleSecs int) (string, error) {
 	user, err := json.Marshal(input)
 	if err != nil {
 		return "", err
 	}
-	return streamCollectText(ctx, prov, prompt, string(user))
+	// 无响应超时（idleSecs）与整体超时（外层 ctx deadline）同时生效：
+	// 任意一方到点都会中止本次模型判定。
+	return streamCollectTextIdle(ctx, prov, prompt, string(user), 1024, false, idleSecs)
 }
 
 // streamCollectText runs a single non-streaming-style completion (thinking off,
@@ -123,7 +128,11 @@ func streamCollectTextIdle(ctx context.Context, prov llm.Provider, system, user 
 	go func() {
 		defer close(ch)
 		for ev, err := range prov.Stream(ctx2, req) {
-			ch <- evRes{ev, err}
+			select {
+			case ch <- evRes{ev, err}:
+			case <-ctx2.Done():
+				return
+			}
 			if err != nil {
 				return
 			}
@@ -131,6 +140,15 @@ func streamCollectTextIdle(ctx context.Context, prov llm.Provider, system, user 
 	}()
 	idle := time.NewTimer(time.Duration(idleSecs) * time.Second)
 	defer idle.Stop()
+	resetIdle := func() {
+		if !idle.Stop() {
+			select {
+			case <-idle.C:
+			default:
+			}
+		}
+		idle.Reset(time.Duration(idleSecs) * time.Second)
+	}
 	for {
 		select {
 		case r, ok := <-ch:
@@ -140,15 +158,13 @@ func streamCollectTextIdle(ctx context.Context, prov llm.Provider, system, user 
 			if r.err != nil {
 				return sb.String(), r.err
 			}
-			if r.ev.Type == llm.SETextDelta {
+			switch r.ev.Type {
+			case llm.SETextDelta:
 				sb.WriteString(r.ev.Text)
-				if !idle.Stop() {
-					select {
-					case <-idle.C:
-					default:
-					}
-				}
-				idle.Reset(time.Duration(idleSecs) * time.Second)
+				resetIdle()
+			case llm.SEThinkingDelta, llm.SEToolUseStart, llm.SEToolInputJSON:
+				// 有输出（思考/工具参数）也算「有响应」，重置无响应计时器。
+				resetIdle()
 			}
 		case <-idle.C:
 			cancel()
@@ -766,8 +782,10 @@ func (s *Server) wireInterceptClarifier() {
 	// 产出的记录看起来有依据（记录#xxxx）却无法复核，也没有溯源链——正是用户
 	// 反复看到的「判定说明很粗略、未取证却有依据」。留着它就是制造误导读数。
 	//
-	// 现在的行为：取证式跑不通（无 profile / 调用失败 / 超时）就返回空结果，
-	// 由 HandleAsk 按「澄清失败」处理（默认转人工），绝不伪造一份判断。
+	// 现在：取证式澄清由 agenticClarify 执行；并发槽位在 runClarifySync 开始整体
+	// 超时计时前获取（排队不耗超时）；失败/超时返回空结果，由 HandleAsk 按澄清
+	// 超时策略处置，绝不伪造判断。
+	s.m.interceptor.SetClarifySlotAcquirer(acquireClarifySlot)
 	s.m.interceptor.SetClarifier(func(ctx context.Context, pendingID int64, taskID, agentName, toolName string, input []byte, reason string) intercept.ClarifyResult {
 		res, ok := s.agenticClarify(ctx, pendingID, taskID, toolName, input, reason)
 		if !ok {

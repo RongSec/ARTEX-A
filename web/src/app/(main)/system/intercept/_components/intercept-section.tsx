@@ -207,10 +207,10 @@ const defaultJudge = (): JudgeConfig => ({
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
+  idle_timeout_seconds: 30,
   fail_action: "allow",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
-  clarify_timeout_seconds: 150,
 });
 
 function JudgeCard() {
@@ -503,7 +503,7 @@ function JudgeCard() {
           <Card className="lg:col-span-2">
             <CardContent className="space-y-5 p-4">
               <div className="space-y-4">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">判定模型与策略</p>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">模型判定与策略</p>
                 <Field label="审批模型">
                   <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -517,17 +517,34 @@ function JudgeCard() {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label="模型判定超时（秒）">
-                  <Input
-                    type="number"
-                    min={1}
-                    value={cfg.timeout_seconds}
-                    onChange={(e) => {
-                      const n = parseInt(e.target.value, 10);
-                      if (n > 0) patch({ timeout_seconds: n });
-                    }}
-                  />
-                </Field>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="无响应超时（秒）">
+                    <Input
+                      type="number"
+                      min={5}
+                      max={600}
+                      value={cfg.idle_timeout_seconds}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10);
+                        if (n > 0) patch({ idle_timeout_seconds: n });
+                      }}
+                    />
+                  </Field>
+                  <Field label="整体超时（秒）">
+                    <Input
+                      type="number"
+                      min={1}
+                      value={cfg.timeout_seconds}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10);
+                        if (n > 0) patch({ timeout_seconds: n });
+                      }}
+                    />
+                  </Field>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  无响应超时：模型连续无任何流式输出达到该秒数即中止本次判定；整体超时：单次判定（含上下文构建）的总时长上限。
+                </p>
                 <Field label="模型失败时（出错 / 超时 / 无法解析）">
                   <Select value={cfg.fail_action} onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -544,7 +561,7 @@ function JudgeCard() {
 
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">人工审批（模型判为「转人工」时）</p>
-                <Field label="审批等待超时（秒）">
+                <Field label="等待超时（秒）">
                   <Input
                     type="number"
                     min={5}
@@ -555,29 +572,9 @@ function JudgeCard() {
                     }}
                   />
                 </Field>
-                <Field label="无响应超时（秒）">
-              <Input
-                type="number"
-                min={5}
-                max={300}
-                value={clarifyCfg?.idle_timeout_seconds ?? 30}
-                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
-                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, idle_timeout_seconds: Number(e.target.value) || 30 } : c))}
-                onBlur={(e) => void saveClarifyCfg({ idle_timeout_seconds: Number(e.target.value) || 30 })}
-              />
-            </Field>
-            <Field label="整体超时（秒）">
-                  <Input
-                    type="number"
-                    min={30}
-                    max={900}
-                    value={cfg.clarify_timeout_seconds}
-                    onChange={(e) => {
-                      const n = parseInt(e.target.value, 10);
-                      if (n > 0) patch({ clarify_timeout_seconds: n });
-                    }}
-                  />
-                </Field>
+                <p className="text-xs text-muted-foreground">
+                  转人工后等待人工处理的超时时间；到点仍未处理则按下方默认动作执行。
+                </p>
                 <Field label="超时后默认动作">
                   <Select value={cfg.ask_timeout_action} onValueChange={(v) => patch({ ask_timeout_action: v as JudgeConfig["ask_timeout_action"] })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -658,10 +655,21 @@ function JudgeCard() {
             </Field>
           </div>
           <p className="text-muted-foreground text-xs">
-            并发用于防网关压力：超出的审批/澄清会排队，**排队期间不计算超时**。留空则用默认值（判官 4、澄清 2）。
+            并发用于防网关压力：超出的审批/澄清会排队，排队期间不计算超时。留空则用默认值（判官 4、澄清 2）。
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="澄清超时（秒）">
+            <Field label="无响应超时（秒）">
+              <Input
+                type="number"
+                min={5}
+                max={300}
+                value={clarifyCfg?.idle_timeout_seconds ?? 30}
+                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+                onChange={(e) => setClarifyCfg((c) => (c ? { ...c, idle_timeout_seconds: Number(e.target.value) || 30 } : c))}
+                onBlur={(e) => void saveClarifyCfg({ idle_timeout_seconds: Number(e.target.value) || 30 })}
+              />
+            </Field>
+            <Field label="整体超时（秒）">
               <Input
                 type="number"
                 min={30}
@@ -672,24 +680,24 @@ function JudgeCard() {
                 onBlur={(e) => void saveClarifyCfg({ timeout_seconds: Number(e.target.value) || 150 })}
               />
             </Field>
-            <Field label="超时或失败时">
-              <Select
-                value={clarifyCfg?.timeout_action ?? "ask_human"}
-                disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
-                onValueChange={(v) => void saveClarifyCfg({ timeout_action: v })}
-              >
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="ask_human">转人工审批（最稳妥，默认）</SelectItem>
-                  <SelectItem value="deny">直接拒绝</SelectItem>
-                  <SelectItem value="allow">直接放行（仅限低风险场景）</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
           </div>
+          <Field label="超时或失败时">
+            <Select
+              value={clarifyCfg?.timeout_action ?? "ask_human"}
+              disabled={saving || !clarifyCfg || !clarifyCfg.enabled}
+              onValueChange={(v) => void saveClarifyCfg({ timeout_action: v })}
+            >
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ask_human">转人工审批（最稳妥，默认）</SelectItem>
+                <SelectItem value="deny">直接拒绝</SelectItem>
+                <SelectItem value="allow">直接放行（仅限低风险场景）</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
           <p className="text-xs text-muted-foreground">
-            澄清在「人工等待」之前同步执行，占用独立预算（默认 150 秒），不参与审批规则自身的超时倒计时——
-            澄清给出的放行不会因晚到而被超时拒绝覆盖。
+            澄清在「人工等待」之前同步执行，占用独立预算：无响应超时＝单轮模型调用连续无输出达到该秒数即中止；整体超时＝一次澄清（含多轮取证）的总上限。排队等待并发槽位的时间不计入超时；
+            判为放行/拒绝会直接生效，不参与审批规则自身的超时倒计时。
           </p>
         </CardContent>
       </Card>

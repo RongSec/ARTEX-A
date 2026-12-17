@@ -152,9 +152,10 @@ type Interceptor struct {
 	cached        []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools  map[string]bool // nil means not loaded yet
 	pending       *pendingManager
-	reviewer      Reviewer                       // nil = LLM fallback judge not wired
-	clarifier     Clarifier                      // nil = 审批前自动澄清分支关闭（见 clarify.go）
-	externalTools map[string]externalToolVerdict // 工具是否必须送判官（TTL 60s，见 tool_external.go）
+	reviewer      Reviewer                             // nil = LLM fallback judge not wired
+	clarifier     Clarifier                            // nil = 审批前自动澄清分支关闭（见 clarify.go）
+	clarifySlot   func(context.Context) (func(), bool) // 可选：等待澄清并发槽位（排队不计超时）
+	externalTools map[string]externalToolVerdict       // 工具是否必须送判官（TTL 60s，见 tool_external.go）
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -348,6 +349,7 @@ const (
 	settingJudgeProfileID        = "llm_judge_profile_id"
 	settingJudgePrompt           = "llm_judge_prompt"
 	settingJudgeTimeoutSecs      = "llm_judge_timeout_seconds"
+	settingJudgeIdleTimeoutSecs  = "llm_judge_idle_timeout_seconds"
 	settingJudgeFailAction       = "llm_judge_fail_action"
 	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
 	settingClarifyTimeoutSecs    = "clarify_timeout_seconds"
@@ -369,6 +371,7 @@ const SettingJudgeAllTools = "intercept_judge_all_tools"
 // 规则。管理员仍可在「系统 → 命令拦截」里显式改成 allow / ask，那是有意的放宽。
 const (
 	defaultJudgeTimeoutSecs      = 15
+	defaultJudgeIdleTimeoutSecs  = 30
 	defaultJudgeFailAction       = "deny"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
@@ -377,16 +380,16 @@ const (
 // JudgeConfig is the resolved LLM-fallback-judge configuration. Prompt is always
 // non-empty (falls back to DefaultJudgePrompt).
 type JudgeConfig struct {
-	Enabled           bool   `json:"enabled"`
-	ProfileID         int64  `json:"profile_id"` // 0 = follow active/default
-	Prompt            string `json:"prompt"`
-	TimeoutSeconds    int    `json:"timeout_seconds"`
-	FailAction        string `json:"fail_action"` // allow|ask|deny
-	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
-	// ClarifyTimeoutSeconds 澄清（问规划者）单次最长等待；0=默认 150s（用户口径
-	// 2026-12-03：超时可设置，就叫「澄清超时」）。
-	ClarifyTimeoutSeconds int    `json:"clarify_timeout_seconds"`
-	AskTimeoutAction      string `json:"ask_timeout_action"` // allow|deny
+	Enabled        bool   `json:"enabled"`
+	ProfileID      int64  `json:"profile_id"` // 0 = follow active/default
+	Prompt         string `json:"prompt"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	// IdleTimeoutSeconds 是模型判定「无响应超时」：流式调用连续这么久没有任何
+	// 输出就中止本次判定（0/越界回落默认值）。
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
+	FailAction         string `json:"fail_action"` // allow|ask|deny
+	AskTimeoutSeconds  int    `json:"ask_timeout_seconds"`
+	AskTimeoutAction   string `json:"ask_timeout_action"` // allow|deny
 	// AskPolicy 决定判官自己给出 ask 时的收敛方式（V6-AUTO）：
 	//   auto（默认）—— 立即按规则自带的 timeout_action 落定终局，不进人工；
 	//   human       —— 保留旧行为，回落人工审批。
@@ -432,14 +435,14 @@ func judgeFailAction(stored string) string {
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	failStored, _, _ := i.db.GetSetting(settingJudgeFailAction)
 	c := JudgeConfig{
-		Enabled:               i.db.GetBool(settingJudgeEnabled, false),
-		ProfileID:             int64(i.getSettingInt(settingJudgeProfileID, 0)),
-		TimeoutSeconds:        i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:            judgeFailAction(failStored),
-		AskTimeoutSeconds:     i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
-		AskTimeoutAction:      i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
-		AskPolicy:             i.getSettingChoice(settingJudgeAskPolicy, judgeAskPolicyAuto, judgeAskPolicyAuto, judgeAskPolicyHuman),
-		ClarifyTimeoutSeconds: i.getSettingInt(settingClarifyTimeoutSecs, ClarifyTimeoutSecs),
+		Enabled:            i.db.GetBool(settingJudgeEnabled, false),
+		ProfileID:          int64(i.getSettingInt(settingJudgeProfileID, 0)),
+		TimeoutSeconds:     i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		IdleTimeoutSeconds: i.getSettingInt(settingJudgeIdleTimeoutSecs, defaultJudgeIdleTimeoutSecs),
+		FailAction:         judgeFailAction(failStored),
+		AskTimeoutSeconds:  i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		AskTimeoutAction:   i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		AskPolicy:          i.getSettingChoice(settingJudgeAskPolicy, judgeAskPolicyAuto, judgeAskPolicyAuto, judgeAskPolicyHuman),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
 	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
@@ -450,11 +453,11 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
 	}
+	if c.IdleTimeoutSeconds < 5 || c.IdleTimeoutSeconds > 600 {
+		c.IdleTimeoutSeconds = defaultJudgeIdleTimeoutSecs
+	}
 	if c.AskTimeoutSeconds <= 0 {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
-	}
-	if c.ClarifyTimeoutSeconds < 30 || c.ClarifyTimeoutSeconds > 900 {
-		c.ClarifyTimeoutSeconds = ClarifyTimeoutSecs
 	}
 	return c
 }
@@ -510,10 +513,20 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
+	idle := c.IdleTimeoutSeconds
+	if idle <= 0 {
+		idle = defaultJudgeIdleTimeoutSecs
+	}
+	if idle < 5 {
+		idle = 5
+	}
+	if idle > 600 {
+		idle = 600
+	}
+	if err := i.db.SetSetting(settingJudgeIdleTimeoutSecs, strconv.Itoa(idle)); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingClarifyTimeoutSecs, strconv.Itoa(c.ClarifyTimeoutSeconds)); err != nil {
+	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
 		return err
 	}
 	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
@@ -584,7 +597,13 @@ func (i *Interceptor) judgeWithConfig(ctx context.Context, cfg JudgeConfig, tool
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
 	}
 	if err != nil {
-		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
+		msg := "模型审批失败,按失败策略处理: " + err.Error()
+		// 整体超时与无响应超时分开留痕：整体超时是判官总预算耗尽；无响应超时
+		// 已在流式收集层写成明确错误，这里不覆盖。
+		if errors.Is(cctx.Err(), context.DeadlineExceeded) && !strings.Contains(err.Error(), "无响应超时") {
+			msg = fmt.Sprintf("模型审批失败,按失败策略处理: 整体超时（%d 秒）", cfg.TimeoutSeconds)
+		}
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: msg}
 	}
 	switch out.Action {
 	case "allow", "ask", "deny":

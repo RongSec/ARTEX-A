@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [v0.4.42] - 2026-12-17
+
+### 审批/澄清超时 UI 布局与运行时生效
+- 拦截页「判定模型与策略」拆为两个超时：**无响应超时（默认 30s，5-600）** + **整体超时**；新增设置项 `llm_judge_idle_timeout_seconds`（`JudgeConfig.idle_timeout_seconds`），模型判定流式调用连续无输出达到该秒数即中止（`streamCollectTextIdle`），整体超时仍由 `judgeWithConfig` 的 ctx 控制并留痕「整体超时（N 秒）」。
+- 「人工审批（模型判为转人工时）」只保留一个 **等待超时（秒）**（`llm_judge_ask_timeout_seconds`）+ 超时默认动作；移除错放在此处的澄清无响应/整体超时字段。
+- 「澄清策略」卡片补齐两个超时：**无响应超时（秒）**（`clarify_idle_timeout_seconds`，5-300，默认 30）和 **整体超时（秒）**（`clarify_timeout_seconds`，30-900，默认 150）。澄清每轮模型流式调用受 `AgenticClarifier.IdleTimeout` 无响应超时约束；整体超时 ctx 在获取澄清并发槽位后开始计时（排队不计超时），两者同时生效。
+- `JudgeConfig` 不再包含/写入 `clarify_timeout_seconds`，澄清超时只由澄清设置接口维护，避免保存判定配置时用旧值覆盖澄清设置。
+- 单测：`server/intercept_timeout_test.go`（判定无响应中止/持续输出不误杀/整体 deadline 优先）、`intercept/clarify_agent_timeout_test.go`（澄清无响应/持续输出/整体 deadline）。
+- 生产验证：v0.4.42 部署后确认 `/api/intercept/judge`、`/api/intercept/clarify-settings` 读写新字段并实际生效；UI 截图 `_tmp/intercept-timeout-v0442.png`。
+
 ## [v0.4.41] - 2026-12-17
 
 ### LLM 性能口径修正（并发总生成速率）

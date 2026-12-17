@@ -71,14 +71,16 @@ func effectiveClarifyPrompt(cur string) string {
 	return cur
 }
 
-// GET /api/intercept/clarify-settings —— 澄清行为的总开关 + 超时 + 超时处置。
+// GET /api/intercept/clarify-settings —— 澄清行为的总开关 + 超时（无响应 + 整体）+ 超时处置。
+// 两项超时：idle_timeout_seconds=无响应超时（5-300s，默认 30），
+// timeout_seconds=整体超时（30-900s，默认 150）。
 // 用户口径（2026-12-06）：这三项单独一块配置，不混在审批提示词里。
 func (s *Server) clarifySettingsGet(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	if v, ok, err := s.m.pg.GetSetting(intercept.SettingClarifyEnabled); err == nil && ok {
 		enabled = v == "1" || strings.EqualFold(v, "true")
 	}
-	secs := 150
+	secs := intercept.ClarifyTimeoutSecs
 	if v, ok, err := s.m.pg.GetSetting("clarify_timeout_seconds"); err == nil && ok {
 		if n, err2 := strconv.Atoi(strings.TrimSpace(v)); err2 == nil && n >= 30 && n <= 900 {
 			secs = n
@@ -91,7 +93,7 @@ func (s *Server) clarifySettingsGet(w http.ResponseWriter, r *http.Request) {
 			action = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
-	idle := 30
+	idle := intercept.ClarifyIdleTimeoutSecs
 	if v, ok, err := s.m.pg.GetSetting("clarify_idle_timeout_seconds"); err == nil && ok {
 		if n, err2 := strconv.Atoi(strings.TrimSpace(v)); err2 == nil && n >= 5 && n <= 300 {
 			idle = n

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -59,9 +60,10 @@ type ClarifyExecutor interface {
 
 // AgenticClarifier 是取证式澄清的驱动器。
 type AgenticClarifier struct {
-	Provider  llm.Provider
-	Executor  ClarifyExecutor
-	MaxRounds int // 含工具调用轮，默认 6
+	Provider    llm.Provider
+	Executor    ClarifyExecutor
+	MaxRounds   int           // 含工具调用轮，默认 6
+	IdleTimeout time.Duration // 单轮模型调用无响应超时（<=0 不启用）
 	// Trace 每轮之后回调（用于把「提问/回答/追问」落成可展示的记录）。
 	Trace func(round int, kind, text string)
 }
@@ -167,10 +169,7 @@ func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history 
 	}
 	var sb strings.Builder
 	var calls []toolCall
-	for ev, err := range a.Provider.Stream(ctx, req) {
-		if err != nil {
-			return sb.String(), calls, err
-		}
+	consume := func(ev llm.StreamEvent) {
 		switch ev.Type {
 		case llm.SETextDelta:
 			sb.WriteString(ev.Text)
@@ -182,7 +181,66 @@ func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history 
 			}
 		}
 	}
-	return sb.String(), calls, nil
+	// 无响应超时：连续 IdleTimeout 没有任何流式事件就中止本轮（整体超时由外层 ctx
+	// deadline 控制，两者同时生效）。
+	if a.IdleTimeout <= 0 {
+		for ev, err := range a.Provider.Stream(ctx, req) {
+			if err != nil {
+				return sb.String(), calls, err
+			}
+			consume(ev)
+		}
+		return sb.String(), calls, nil
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type turnEvent struct {
+		ev  llm.StreamEvent
+		err error
+	}
+	ch := make(chan turnEvent, 32)
+	go func() {
+		defer close(ch)
+		for ev, err := range a.Provider.Stream(cctx, req) {
+			select {
+			case ch <- turnEvent{ev: ev, err: err}:
+			case <-cctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	idle := time.NewTimer(a.IdleTimeout)
+	defer idle.Stop()
+	resetIdle := func() {
+		if !idle.Stop() {
+			select {
+			case <-idle.C:
+			default:
+			}
+		}
+		idle.Reset(a.IdleTimeout)
+	}
+	for {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				return sb.String(), calls, nil
+			}
+			if r.err != nil {
+				return sb.String(), calls, r.err
+			}
+			resetIdle()
+			consume(r.ev)
+		case <-idle.C:
+			cancel()
+			return sb.String(), calls, fmt.Errorf("澄清无响应超时（%s 内无任何输出）", a.IdleTimeout)
+		case <-ctx.Done():
+			return sb.String(), calls, ctx.Err()
+		}
+	}
 }
 
 type toolCall struct {
