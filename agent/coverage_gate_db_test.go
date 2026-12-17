@@ -24,7 +24,7 @@ func TestCoverageGateProveGoalLive(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	name := fmt.Sprintf("coverage-gate-test-%d", time.Now().UnixNano())
 	task, err := d.CreateTask(name, "test goal", nil, 0, 0)
