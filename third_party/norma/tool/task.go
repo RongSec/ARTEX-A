@@ -70,9 +70,9 @@ type Task struct {
 	OutputPath  string
 
 	// internal, guarded by Manager.mu
-	backgrounded bool          // surfaced as a background task: notify on exit
-	notified     bool          // completion already enqueued into pending
-	oversize     bool          // terminated by the size watchdog
+	backgrounded bool // surfaced as a background task: notify on exit
+	notified     bool // completion already enqueued into pending
+	oversize     bool // terminated by the size watchdog
 	cmd          *exec.Cmd
 	done         chan struct{} // closed by watch when the process exits
 }
@@ -88,15 +88,15 @@ func (t *Task) info() TaskInfo {
 
 // TaskInfo is an immutable snapshot of a task for safe reads outside the lock.
 type TaskInfo struct {
-	ID          string
-	Kind        TaskKind
-	Command     string
-	Description string
-	Status      TaskStatus
-	ExitCode    int
-	StartTime   time.Time
-	EndTime     time.Time
-	OutputPath  string
+	ID           string
+	Kind         TaskKind
+	Command      string
+	Description  string
+	Status       TaskStatus
+	ExitCode     int
+	StartTime    time.Time
+	EndTime      time.Time
+	OutputPath   string
 	Backgrounded bool
 }
 
@@ -131,6 +131,8 @@ type SpawnSpec struct {
 	// Env holds extra "KEY=VALUE" entries layered onto the process environment for
 	// this command (see ToolContext.Env). Empty still applies nonInteractiveEnv.
 	Env []string
+	// Sandbox, when active, wraps this background command in the runtime sandbox.
+	Sandbox *ExecSandbox
 }
 
 // nonInteractiveEnv are defaults every spawned shell gets, whether or not the
@@ -328,7 +330,11 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		kind = KindBash
 	}
 	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, spec.Command)...)
+	bin, argv := shell, append(flags, spec.Command)
+	if spec.Sandbox.Active() {
+		bin, argv = spec.Sandbox.shellCommand(shell, flags, spec.Command)
+	}
+	cmd := exec.CommandContext(m.rootCtx, bin, argv...)
 	cmd.Dir = spec.WorkingDir
 	cmd.Env = withEnv(spec.Env)
 	cmd.Stdout = f

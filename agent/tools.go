@@ -64,6 +64,9 @@ type ToolSet struct {
 	ts              *db.ExplorationStore
 	worker          string
 	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	// scopeSource 是 add_task_scope 写入时的来源：""=agent（策略审批）；goals 第 0 轮
+	// 显式设 manual（用户目标/描述抽取视为人工声明，直接 approved 并进入基线）。
+	scopeSource string
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -79,6 +82,8 @@ type ToolSet struct {
 	writes    WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
+	// Queued/paused intents do not need the engine: kill_work directly CAS-marks
+	// them stopped so they are never claimed.
 	killWork func(intentID int64) error
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
@@ -138,7 +143,14 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// notifyPolicySync, if set, broadcasts the latest goals+constraints snapshot to all
+	// running workers of this task (realtime sync after set_goals / set_constraints).
+	// Wired for the main agent; nil elsewhere → no broadcast.
+	notifyPolicySync func(summary string)
 }
+
+// SetNotifyPolicySync wires the realtime worker-broadcast callback (see ToolSet.notifyPolicySync).
+func (t *ToolSet) SetNotifyPolicySync(fn func(summary string)) { t.notifyPolicySync = fn }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
@@ -225,6 +237,9 @@ func (t *ToolSet) SetReaderAnswer(fn func(ctx context.Context, req ReaderDrillRe
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+// SetScopeSource 设置 add_task_scope 的范围来源（""/agent 走策略审批；goals 设 manual）。
+func (t *ToolSet) SetScopeSource(source string) { t.scopeSource = source }
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block
@@ -1264,6 +1279,17 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
 	}
+	// 蜜罐硬预算只包含墙钟硬上限和总 Token 上限；意图数、目标请求数、无进展
+	// 时间属于正常任务活动，不做硬限制。达到硬预算后规划者不能再派生新意图，
+	// 已运行的 worker 允许收尾，服务端 watchdog/deadline 协调器负责收尾。
+	if t.ts != nil && (HoneypotEnforcementEnabled == nil || HoneypotEnforcementEnabled(t.taskID)) {
+		if check, err := t.ts.CheckTaskBudget(t.taskID); err != nil {
+			return 0, fmt.Errorf("硬预算校验失败：%w", err)
+		} else if check != nil && check.Exhausted {
+			t.ts.RecordBudgetBlocked(t.taskID, check)
+			return 0, fmt.Errorf("硬预算拦截：%s；停止派生新意图，先由人工调整预算或结束任务", check.Reason)
+		}
+	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
@@ -1826,6 +1852,10 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				if t.resumeTask != nil {
 					t.resumeTask()
 				}
+				// 目标已变化 → 立刻把最新目标/约束广播给所有运行中 worker（实时的同步通道）。
+				if t.notifyPolicySync != nil {
+					t.notifyPolicySync(fmt.Sprintf("新增 %d 个目标：%s", len(addedTexts), strings.Join(addedTexts, "；")))
+				}
 			}
 
 			if !batch { // 单条:保持原返回
@@ -1894,6 +1924,7 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 			}
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			var addedTexts []string
 			for i, it := range items {
 				id, err := t.addOneConstraint(it)
 				if err != nil {
@@ -1901,6 +1932,16 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 					continue
 				}
 				ids[i] = id
+				addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
+			}
+			if len(addedTexts) > 0 {
+				// 约束变更立即唤醒 planner，并把最新目标/约束广播给运行中 worker。
+				if t.notify != nil {
+					t.notify()
+				}
+				if t.notifyPolicySync != nil {
+					t.notifyPolicySync(fmt.Sprintf("新增 %d 条操作约束：%s", len(addedTexts), strings.Join(addedTexts, "；")))
+				}
 			}
 			if !batch { // 单条:保持简单返回
 				if e, bad := errs["0"]; bad {
@@ -1977,8 +2018,8 @@ func (t *ToolSet) addHint() actool.CoreTool {
 
 // killWorkTool lets the planner terminate a single running work (by intent id).
 func (t *ToolSet) killWorkTool() actool.CoreTool {
-	return t.writeExpTool("kill_work", "终止一条正在运行的意图(work)。用于叫停跑偏/无意义的探索；被终止的意图标记为 stopped，不再自动重领。先用 get_worker_output 看看它在干嘛再决定。",
-		obj(map[string]any{"intent_id": idp("要终止的意图 id（= work 句柄）")}, "intent_id"),
+	return t.writeExpTool("kill_work", "终止或取消一条意图：运行中的 work 会收到终止信号并标记 stopped；排队中(open)或已暂停(paused)的意图直接标记 stopped，不再被 worker 领取。用于叫停跑偏/无意义的探索；先用 get_worker_output 看看它在干嘛再决定。",
+		obj(map[string]any{"intent_id": idp("要终止/取消的意图 id（= work 句柄）")}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.killWork == nil {
 				return actool.Errorf("kill_work 当前不可用"), nil
@@ -1991,14 +2032,44 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
 			}
-			node, err := t.ts.GetNode(id)
-			if err != nil || node == nil || node.Kind != db.KindIntent {
-				return actool.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）"), nil
+			// 最多两轮：处理 open→running 或 running→终态 的并发状态变化。
+			for attempt := 0; attempt < 2; attempt++ {
+				node, err := t.ts.GetNode(id)
+				if err != nil || node == nil || node.Kind != db.KindIntent {
+					return actool.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）"), nil
+				}
+				switch node.State {
+				case "open", "paused":
+					changed, err := t.ts.CompareAndSetIntentState(id, node.State, "stopped")
+					if err != nil {
+						return actool.Errorf(fmt.Sprintf("取消意图 %d 失败: %v", id, err)), nil
+					}
+					if changed {
+						label := "排队中"
+						if node.State == "paused" {
+							label = "已暂停"
+						}
+						return actool.Text(fmt.Sprintf("已取消%s的意图 %d，标记为 stopped", label, id)), nil
+					}
+					continue // 状态被并发推进，重读后再决定
+				case "running":
+					if err := t.killWork(id); err != nil {
+						// 可能刚刚跑完/被取消，重读一次：若已不在 running 则按实际状态回复；
+						// 若仍在 running（例如刚被领取但 work 尚未注册），保留原错误。
+						latest, gerr := t.ts.GetNode(id)
+						if gerr == nil && latest != nil && latest.Kind == db.KindIntent && latest.State != "running" {
+							continue
+						}
+						return actool.Errorf(err.Error()), nil
+					}
+					return actool.Text(fmt.Sprintf("已向运行中的意图 %d 的 work 发送终止信号", id)), nil
+				case "done", "blocked", "exhausted", "stopped", "deleted":
+					return actool.Text(fmt.Sprintf("意图 %d 已是 %s 状态，无需终止", id, node.State)), nil
+				default:
+					return actool.Errorf(fmt.Sprintf("意图 %d 当前状态为 %s，无法终止", id, node.State)), nil
+				}
 			}
-			if err := t.killWork(id); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text(fmt.Sprintf("已向意图 %d 的 work 发送终止信号", id)), nil
+			return actool.Errorf(fmt.Sprintf("意图 %d 状态并发变化，请稍后重试", id)), nil
 		})
 }
 

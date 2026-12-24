@@ -84,7 +84,7 @@ func chatWorkDirSpec(workDir string) string {
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir) + untrustedOutputGuidance
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -115,6 +115,26 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
+	// 漏洞复测会话：不再直接在宿主工作目录执行工具，而是套与服务端一致的
+	// bubblewrap 运行时隔离 + 空 netns egress 白名单代理（fail-closed）。
+	// 每轮结束先快照会话工作区到 audit/sandbox 再销毁 sessions/<id>，下一轮
+	// 需要时重新创建空白工作区（可销毁、可回溯）。
+	var runSandbox *actool.ExecSandbox
+	if agentKey == db.FindingRetestAgentKey {
+		ctx = guard.WithHoneypotGuard(ctx)
+		if scope, ok := RetestScopeFromContext(ctx); ok {
+			convID := intercept.ConvIDFromContext(ctx)
+			sb, sbCfg, serr := newRetestSandbox(scope.TaskID, scope.FindingID, convID, c.workDir, sessionWorkDir, proxyEnv(c.proxyAddr, c.proxyCACert))
+			if serr != nil {
+				return "", serr
+			}
+			if sb != nil {
+				runSandbox = sb
+				defer finishRetestSandbox(c.workDir, scope.TaskID, scope.FindingID, convID, sessionWorkDir, sb, sbCfg)
+			}
+		}
+	}
+
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
@@ -126,7 +146,11 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	chatSys := chatSystem(agentKey, c.workDir, sessionWorkDir)
+	if scope, ok := RetestScopeFromContext(ctx); ok {
+		chatSys += honeypotGuidanceForTask(scope.TaskID)
+	}
+	system, boundary := deferredSystem(chatSys, def)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -151,6 +175,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WebSearchProxy:        ws.Proxy,
 		BashEnv:               proxyEnv(c.proxyAddr, c.proxyCACert), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:            sessionWorkDir,
+		Sandbox:               runSandbox,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
 		Compaction:            compactionConfig(c.window),

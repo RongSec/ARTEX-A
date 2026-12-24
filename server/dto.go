@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -64,6 +65,18 @@ type TaskDTO struct {
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
 	// ReaderVisible 任务级阅读者可视性（V16-VIS）：false=别的任务的阅读者读不到本任务。
 	ReaderVisible bool `json:"reader_visible"`
+	// 蜜罐对抗模式与任务级硬预算（v0.4.48）。
+	ScopeEnforce          bool   `json:"scope_enforce"`
+	HoneypotMode          string `json:"honeypot_mode"`
+	SandboxEnabled        bool   `json:"sandbox_enabled"`
+	TimeoutSeconds        int    `json:"timeout_seconds"`
+	MaxIntents            int    `json:"max_intents"`
+	MaxTotalTokens        int64  `json:"max_total_tokens"`
+	MaxTargetRequests     int    `json:"max_target_requests"`
+	MaxNoProgressSeconds  int    `json:"max_no_progress_seconds"`
+	BudgetExhaustedReason string `json:"budget_exhausted_reason,omitempty"`
+	BudgetExempt          bool   `json:"budget_exempt,omitempty"`
+	Contained             bool   `json:"contained,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -112,33 +125,45 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	contained := status == "paused" && strings.TrimSpace(lifecycle.BudgetExhaustedReason) != ""
 	return TaskDTO{
-		ID:                 t.ID,
-		ExplorationID:      t.ExpID,
-		ProjectID:          cloneInt64Ptr(t.ProjectID),
-		Name:               lifecycle.Name,
-		CategoryID:         lifecycle.CategoryID,
-		CategoryName:       lifecycle.CategoryName,
-		Pinned:             lifecycle.PinnedAt > 0,
-		PinnedAt:           completedRFC(lifecycle.PinnedAt),
-		Description:        t.Description,
-		Goal:               t.Goal,
-		Status:             status,
-		CreatedAt:          rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:        t.CreatedAt,
-		CompletedAt:        completedRFC(lifecycle.CompletedAt),
-		CompletedUnix:      lifecycle.CompletedAt,
-		Paused:             lifecycle.Paused,
-		Queued:             lifecycle.Queued,
-		LLMProfileID:       llmState.ProfileID,
-		LLMProfileIDs:      profileIDs,
-		ActiveLLMProfileID: llmState.ActiveID,
-		LLMFailoverState:   llmState.FailoverState,
-		LLMFailoverReason:  llmState.FailoverReason,
-		SourceTaskIDs:      sourceIDs,
-		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
-		ReaderVisible:      lifecycle.ReaderVisible,
+		ID:                    t.ID,
+		ExplorationID:         t.ExpID,
+		ProjectID:             cloneInt64Ptr(t.ProjectID),
+		Name:                  lifecycle.Name,
+		CategoryID:            lifecycle.CategoryID,
+		CategoryName:          lifecycle.CategoryName,
+		Pinned:                lifecycle.PinnedAt > 0,
+		PinnedAt:              completedRFC(lifecycle.PinnedAt),
+		Description:           t.Description,
+		Goal:                  t.Goal,
+		Status:                status,
+		CreatedAt:             rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:           t.CreatedAt,
+		CompletedAt:           completedRFC(lifecycle.CompletedAt),
+		CompletedUnix:         lifecycle.CompletedAt,
+		Paused:                lifecycle.Paused,
+		Queued:                lifecycle.Queued,
+		LLMProfileID:          llmState.ProfileID,
+		LLMProfileIDs:         profileIDs,
+		ActiveLLMProfileID:    llmState.ActiveID,
+		LLMFailoverState:      llmState.FailoverState,
+		LLMFailoverReason:     llmState.FailoverReason,
+		SourceTaskIDs:         sourceIDs,
+		CompanyIDs:            lifecycle.CompanyIDs,
+		CoverageEnabled:       t.CoverageEnabled,
+		ReaderVisible:         lifecycle.ReaderVisible,
+		ScopeEnforce:          lifecycle.ScopeEnforce,
+		HoneypotMode:          lifecycle.HoneypotMode,
+		SandboxEnabled:        lifecycle.SandboxEnabled,
+		TimeoutSeconds:        lifecycle.TimeoutSeconds,
+		MaxIntents:            lifecycle.MaxIntents,
+		MaxTotalTokens:        lifecycle.MaxTotalTokens,
+		MaxTargetRequests:     lifecycle.MaxTargetRequests,
+		MaxNoProgressSeconds:  lifecycle.MaxNoProgressSeconds,
+		BudgetExhaustedReason: lifecycle.BudgetExhaustedReason,
+		BudgetExempt:          lifecycle.BudgetExempt,
+		Contained:             contained,
 	}
 }
 

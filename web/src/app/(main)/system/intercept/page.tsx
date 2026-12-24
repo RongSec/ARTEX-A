@@ -56,7 +56,7 @@ function InterceptPageInner() {
           <SectionHeader
             icon={ShieldAlertIcon}
             title="拦截规则"
-            description="工具执行前先按拦截规则匹配（唯一一套规则）；未命中的命令可交由模型兜底判定。"
+            description="工具执行前先按拦截规则匹配（唯一一套规则）；未命中的命令可交由模型兜底判定。仅拦截范围内启用的工具会进入该流程。"
           />
           <InterceptSection />
         </section>

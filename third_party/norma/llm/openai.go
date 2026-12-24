@@ -255,13 +255,19 @@ func flattenText(blocks []ContentBlock) string {
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
+	requestDisabledThinking := req.Thinking == "disabled"
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
 	}
 	// The request is in thinking mode when either a thinking type is set (a
 	// `thinking` body field goes out) or a reasoning effort is configured — the
 	// same providers that then demand reasoning_content be echoed back.
-	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
+	// Per-request disabled wins over Config.ReasoningEffort: otherwise a profile
+	// with thinking=enabled/reasoning_effort=high leaks reasoning tokens into
+	// calls that explicitly asked for a cheap, thinking-free response (compactor,
+	// judge), and OpenAI-compatible gateways honor reasoning_effort even when
+	// thinking is disabled.
+	thinking := !requestDisabledThinking && (thinkingType != "" || p.cfg.ReasoningEffort != "")
 
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
@@ -294,7 +300,9 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	if req.JSONMode {
 		body.ResponseFormat = &oaResponseFormat{Type: "json_object"}
 	}
-	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
+	if !requestDisabledThinking {
+		body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
+	}
 	for _, t := range req.Tools {
 		var ot oaTool
 		ot.Type = "function"

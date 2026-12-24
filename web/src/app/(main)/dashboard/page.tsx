@@ -23,9 +23,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { taskDisplayStatus } from "@/lib/task-order";
 import type {
   Activity,
   Agent,
+  DashboardSummary,
   Finding,
   InterceptPending,
   LLMMetrics,
@@ -150,6 +152,7 @@ export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [summary, setSummary] = React.useState<DashboardSummary | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
@@ -170,22 +173,25 @@ export default function DashboardPage() {
   const [perfProfile, setPerfProfile] = React.useState<string | null>(null);
   const [perf, setPerf] = React.useState<LLMMetrics | null>(null);
 
-  // The task list is the most expensive dashboard source. Poll it independently
-  // so a large history cannot hold back every other dashboard panel.
+  // 任务/漏洞聚合走轻量 summary：此前每 5s 拉全量 /api/tasks（426 条）和
+  // /api/findings（最多 500 条，~1.8MB）只为算状态计数、5 个最近任务和 8 条漏洞。
+  // 切到 /api/dashboard/summary 后 payload 小两个数量级，且页面隐藏时暂停轮询。
   React.useEffect(() => {
     let alive = true;
     let loading = false;
     let signature = "";
     const load = async () => {
-      if (loading) return;
+      if (loading || document.hidden) return;
       loading = true;
       try {
-        const tr = await api.tasks();
+        const s = await api.dashboardSummary();
         if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
+        const nextSignature = JSON.stringify(s);
         if (nextSignature !== signature) {
           signature = nextSignature;
-          setTasks(tr.tasks);
+          setSummary(s);
+          setTasks(s.recent_tasks ?? []);
+          setFindings(s.recent_findings ?? []);
         }
       } catch {
         /* transient errors — next poll retries */
@@ -206,11 +212,10 @@ export default function DashboardPage() {
     let alive = true;
     let loading = false;
     const load = async () => {
-      if (loading) return;
+      if (loading || document.hidden) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens] = await Promise.all([
-          api.findings(),
+        const [stats, settings, pending, activity, tokens] = await Promise.all([
           api.stats(),
           api.settings(),
           api.interceptPending(),
@@ -218,7 +223,6 @@ export default function DashboardPage() {
           api.tokenStats(),
         ]);
         if (!alive) return;
-        setFindings(findings);
         setStats(stats);
         setSettings(settings);
         setPending(pending);
@@ -241,7 +245,10 @@ export default function DashboardPage() {
   // slow poll: traffic, assets, system-static (every 15s)
   React.useEffect(() => {
     let alive = true;
+    let loading = false;
     const load = async () => {
+      if (loading || document.hidden) return;
+      loading = true;
       try {
         const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
           api.traffic(0, 50),
@@ -264,6 +271,8 @@ export default function DashboardPage() {
         setUsageStats(usage);
       } catch {
         /* transient errors */
+      } finally {
+        loading = false;
       }
     };
     void load();
@@ -276,32 +285,19 @@ export default function DashboardPage() {
 
   // ── derived ───────────────────────────────────────────────────────────────
 
-  const tasksByStatus = React.useMemo(() => {
-    const m: Record<string, number> = {};
-    for (const t of tasks) m[t.status] = (m[t.status] ?? 0) + 1;
-    return m;
-  }, [tasks]);
-
-  const findingsBySev = React.useMemo(() => {
-    const m = { critical: 0, high: 0, medium: 0, low: 0 };
-    for (const f of findings) {
-      if (f.severity in m) m[f.severity as keyof typeof m]++;
-    }
-    return m;
-  }, [findings]);
-
-  const sortedTasks = React.useMemo(
-    () =>
-      [...tasks]
-        .sort((a, b) => (b.last_activity_unix ?? b.created_unix ?? 0) - (a.last_activity_unix ?? a.created_unix ?? 0))
-        .slice(0, 5),
-    [tasks],
+  const taskTotal = summary?.task_total ?? 0;
+  const findingsTotal = summary?.findings_total ?? 0;
+  const tasksByStatus = React.useMemo<Record<string, number>>(
+    () => summary?.status_counts ?? {},
+    [summary],
   );
 
-  const recentFindings = React.useMemo(
-    () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
-    [findings],
+  const findingsBySev = React.useMemo(
+    () => summary?.findings_by_severity ?? { critical: 0, high: 0, medium: 0, low: 0 },
+    [summary],
   );
+  const recentFindings = findings;
+  const sortedTasks = React.useMemo(() => tasks.slice(0, 5), [tasks]);
 
   // LLM 性能指标：跟着窗口走；失败静默（仪表盘不该因为一个聚合接口挂掉而空白）。
   React.useEffect(() => {
@@ -491,14 +487,14 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-baseline gap-1.5">
               <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              <span className="text-xs text-muted-foreground">/ {taskTotal}</span>
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
             {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">探索 {tasksByStatus.running}</span>}
             {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>}
             {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">完成 {tasksByStatus.done}</span>}
-            {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
+            {taskTotal === 0 && <span className="text-muted-foreground">暂无任务</span>}
           </CardContent>
         </Card>
 
@@ -508,7 +504,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> 确认发现
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">{findingsTotal}</div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
             <span className="text-rose-500">严重 {findingsBySev.critical}</span>
@@ -1178,7 +1174,7 @@ export default function DashboardPage() {
             任务
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{tasks.length} 个任务</span>
+            <span className="text-[10px] text-muted-foreground">{taskTotal} 个任务</span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
@@ -1219,7 +1215,7 @@ export default function DashboardPage() {
                       </Link>
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge domain="task" value={t.status} dot className="px-1.5 py-0 text-[10px]" />
+                      <StatusBadge domain="task" value={taskDisplayStatus(t)} dot className="px-1.5 py-0 text-[10px]" />
                     </td>
                     <td className="px-4 py-3">
                       <StatusBadge

@@ -133,3 +133,43 @@ func (t *Traffic) DeleteOldestShards(limit int) (freed int64, removed int) {
 	}
 	return freed, removed
 }
+
+// PruneOldestBytesCtx removes whole day shards older than today (never the
+// active today shard) until roughly targetBytes are freed, without exceeding
+// targetBytes unless no shard could be removed otherwise. It backs the
+// water-level "delete ~50% of the largest storage type" policy.
+func (t *Traffic) PruneOldestBytesCtx(ctx context.Context, targetBytes int64, keepHosts map[string]bool) (freed int64, removed int, rows int64) {
+	if t == nil || targetBytes <= 0 {
+		return 0, 0, 0
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	todayKey := shardKeyForTime(time.Now())
+	for _, sh := range t.shardList() {
+		if ctx.Err() != nil {
+			return freed, removed, rows
+		}
+		if sh.key >= todayKey {
+			continue // 保留当天活跃分片，避免把正在写入的流量删空
+		}
+		if len(keepHosts) > 0 && t.shardHasKeptHost(sh, keepHosts) {
+			continue
+		}
+		sz := shardDirBytes(sh.dir)
+		if freed > 0 && freed+sz > targetBytes {
+			break
+		}
+		r, f, err := t.dropShardLocked(sh)
+		if err != nil {
+			continue
+		}
+		rows += r
+		freed += f
+		removed++
+		log.Printf("[traffic] 水位半量清理：删除最久分片 %s（%d 条，释放 %d 字节）", sh.key, r, f)
+		if freed >= targetBytes {
+			break
+		}
+	}
+	return freed, removed, rows
+}

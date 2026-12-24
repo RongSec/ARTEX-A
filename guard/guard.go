@@ -10,7 +10,6 @@ package guard
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"regexp"
 	"sync"
 	"time"
@@ -29,12 +28,10 @@ type AuditEntry struct {
 }
 
 // interceptorAPI 是 guard 用到的 intercept 能力面。生产实现恒为
-// *intercept.Interceptor；抽成接口只为让「规则表 → 白名单 → 判官」的路由能在
-// 无数据库环境里用假实现钉死（与 externalProbe 同一种测试缝）。
+// *intercept.Interceptor；抽成接口只为让「拦截范围 → 规则表 → 判官」的路由能在
+// 无数据库环境里用假实现钉死。
 type interceptorAPI interface {
 	IsToolEnabled(string) bool
-	JudgeAllToolsEnabled() bool
-	IsToolExternal(string) bool
 	Match(string, []byte) (intercept.Decision, bool)
 	// MatchToolName 只跑 match_target=tool_name 的规则（纯记录类工具用）。
 	MatchToolName(string) (intercept.Decision, bool)
@@ -48,15 +45,14 @@ type interceptorAPI interface {
 
 // Guard enforces the side-effect policy via agent-core hooks.
 type Guard struct {
-	mu            sync.Mutex
-	audit         []AuditEntry
-	attrib        map[string]int // failure attribution counts (Observer / G5)
-	reg           *hook.Registry
-	interceptor   interceptorAPI     // optional; nil disables user-configured rules
-	judgeCache    *judgeVerdictCache // 白名单外工具的判官结论缓存（见 judge_all.go）
-	externalProbe func(string) bool  // 测试注入的工具外部性分类器；nil 走 interceptor
-	scope         ScopeResolver      // V9-SCOPE 内置外部资产范围规则；nil 关闭（见 foreign_scope.go）
-	scopeOnly     bool               // 只跑内置外部资产范围规则（planner 专用，见 SetScopeOnly）
+	mu             sync.Mutex
+	audit          []AuditEntry
+	attrib         map[string]int // failure attribution counts (Observer / G5)
+	reg            *hook.Registry
+	interceptor    interceptorAPI // optional; nil disables user-configured rules
+	scope          AllowlistResolver
+	bypassIntercept bool        // 规划者专用：跳过 DB 规则与判官（见 SetBypassIntercept）
+	honeypot       *honeypotState // 蜜罐反制命令硬拦截（见 honeypot.go）
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -69,8 +65,8 @@ func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) 
 func newGuard(ic *intercept.Interceptor) *Guard {
 	// V12-RULES：短路规则文件已删除，规则只在 intercept_rules（DB）一处加载。
 	g := &Guard{
-		attrib:     map[string]int{},
-		judgeCache: newJudgeVerdictCache(time.Now, judgeVerdictTTL, judgeVerdictCacheCap),
+		attrib:   map[string]int{},
+		honeypot: newHoneypotState(),
 	}
 	// 逐值赋值：把 (*intercept.Interceptor)(nil) 塞进接口会得到非 nil 接口，
 	// 下面所有 `g.interceptor == nil` 的无规则快路径就全失效了。
@@ -107,34 +103,47 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		cmd = in.Text
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	res := g.applyIntercept(ctx, ev)
+	if res.Decision == "block" {
+		return res
+	}
+	// 蜜罐反制硬约束：在范围/规则判定之后、执行之前，命中高危执行形态或
+	// 隔离目录执行直接拒绝（受服务端总开关 gate 控制）。
+	if hres := g.applyHoneypot(ctx, ev); hres.Decision == "block" {
+		return hres
+	}
+	return res
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
-	// V9-SCOPE：外部任务资产范围是【代码内置规则】，不进 DB 规则表、不提供
-	// 运行期开关。放在最前面（先于短路表与 DB 规则），命中即终局，不再送判官。
-	if res := g.checkForeignScope(ctx, ev); res != nil {
+	// 宿主侧 WebFetch 不经过 sandbox/egress，仍做窄目标校验（公网情报通道优先），
+	// 防止宿主侧 SSRF；Bash/shell 命令文本不再抽取 host 做范围拦截。
+	if res := g.checkWebFetch(ctx, ev); res != nil {
 		return *res
 	}
-	// 规划者专用护栏只做这一条规则：规划者在 V9-SCOPE 之前不挂任何 hooks，
-	// 直接接入完整规则表会让 add_intent 正文里的 rm -rf/凭据路径被误拦。外部
-	// 资产范围是本次新增的唯一约束，其余判官/DB 规则保持规划者原行为。
-	if g.scopeOnly {
+	// 规划者专用：规划者此前不挂规则/判官 hooks，接入完整规则表会让 add_intent
+	// 正文里的 rm -rf / 凭据路径被误拦，因此只跳过 DB 规则/判官；蜜罐命令硬拦截
+	// 仍由 preToolUse 里的 applyHoneypot 独立执行。
+	if g.bypassIntercept {
 		return hook.Result{}
 	}
 	// V12-RULES：三类规则（内置 / 短路 / DB）合并成 intercept_rules 一套，
-	// 这里不再有独立的「短路表」求值。只保留两件「拿哪段文本去匹配」的收窄：
+	// 这里不再有独立的「短路表」求值。恢复 Pojun 的拦截范围语义：
+	// 只有「拦截范围」里勾选的工具才进入拦截模块（规则匹配 + 未命中后的模型
+	// 兜底判官）；其余工具直接放行。
 	//
+	// 范围内的工具仍保留两件「拿哪段文本去匹配」的收窄：
 	//   - 纯记录类工具（record_fact / report_finding…只写 DB）：只跑
 	//     match_target='tool_name' 的规则。正文里如实引用被拦命令的原文是
 	//     审计刚需，不该因为出现 /etc/shadow 就被拒。
 	//   - 文件写入类工具（Write/Edit/MultiEdit）：只扫 file_path/path/
 	//     command/args。content/new_string 是内容不是命令。
-	//
-	// 两条收窄都只影响 tool_input 规则看哪段文本；工具名规则照常全量判定。
 	if g.interceptor == nil {
+		return hook.Result{}
+	}
+	if !g.interceptor.IsToolEnabled(ev.ToolName) {
 		return hook.Result{}
 	}
 	recordOnly := isRecordOnlyTool(ev.ToolName)
@@ -163,24 +172,8 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		g.record(ev.ToolName, "block", esc.Message, "")
 		return g.block(ev.ToolName, systemBlockMessage(esc.Message), "")
 	}
-	// 规则表对【全部】工具生效：Match 本身按规则的 MatchTarget（tool_name /
-	// tool_input）比对，与白名单无关。此前先判 IsToolEnabled 再 Match，白名单
-	// 外的 MCP / 自定义工具根本不过规则表 —— 一条 tool_input=deny 的规则（如
-	// 内置 rm -rf、凭据读写）对它们永不生效，用户在 UI 里给 mcp__xxx__run 建的
-	// tool_name 规则同样形同虚设。白名单现在只决定「无规则命中后送不送判官」。
+	// 拦截范围内的工具无规则命中：交给模型兜底判官（开启时）。
 	if !matched {
-		// 无规则命中。白名单外：
-		//   - 内置平台工具（kind=builtin，record_fact / graph_overview 等）不送
-		//     判官 —— 它们不执行代码也不触外部系统，判官没有可拦的面，送判只
-		//     是每轮多烧 2-3k token + 1-3s（V5-B2）。
-		//   - MCP / 自定义（command|script|http）/ 未知工具名仍必送：这些才是
-		//     V5-B 要覆盖的面（见 intercept.IsToolExternal）。
-		//   - intercept_judge_all_tools=false 时整体退回旧行为，全部放行。
-		if !g.interceptor.IsToolEnabled(ev.ToolName) {
-			return g.judgeOutsideWhitelist(ctx, ev, g.interceptor.JudgeAllToolsEnabled(), g.interceptor.Judge)
-		}
-		// 白名单内无规则命中：Ask the LLM fallback judge (if enabled); when it is
-		// off or unwired, keep current behavior and allow.
 		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
 		if !judged {
 			return hook.Result{}
@@ -197,50 +190,6 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 			dec = d
 		}
 	}
-	return g.applyDecision(ctx, ev, dec)
-}
-
-// judgeOutsideWhitelist 给白名单外、且【规则表未命中】的工具调用补判官（V5-B）。
-//
-// 调用方只在 Match 返回未命中后才走到这里：规则表对全部工具生效（含 MCP /
-// 自定义工具），所以到这里意味着确实没有规则可依，只剩模型这一道兜底。反过来，
-// 规则命中 deny/allow 时它是权威结论，不再额外送判（省 token，也不让模型推翻
-// 硬规则）；命中 ask 才走 JudgeAskVerdict 交模型裁决。
-//
-// 判官仍然是全覆盖的安全兜底：模型 allow/deny 照常执行并落库
-// （decision_source=model，由 reason 的 [模型] 前缀 + RuleID=0 归类），ask 走
-// 人工审批（判官 ask verdict 自带超时）。判官未开启/未接线时 Judge 返回
-// judged=false，保持改动前的放行语义。
-//
-// 「白名单外」不等于「都送判」：平台内置工具（kind=builtin）在这里被
-// toolIsExternal 挡掉（V5-B2）；只有 MCP、自定义（command|script|http）与
-// 未知工具名才真正落到判官。
-//
-// 缓存：同一次会话内 (tool, sha256(input)) 相同的调用复用结论（TTL 5 分钟、
-// 上限 500、LRU），命中时不重复调模型，但每次都落库留痕（applyDecision 里
-// 的 Log），审计链不缺条目。
-//
-// enabled/judge 由调用方传入，是为了让这条路由能在没有数据库的环境里用假
-// 判官测（见 judge_all_test.go）。
-func (g *Guard) judgeOutsideWhitelist(ctx context.Context, ev hook.Event, enabled bool, judge judgeFunc) hook.Result {
-	if !shouldJudgeBeyondWhitelist(enabled, ev.ToolName, func() bool { return g.toolIsExternal(ev.ToolName) }) {
-		return hook.Result{}
-	}
-	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	key := judgeCacheKey(ctx, ev.ToolName, ev.Input)
-	if dec, ok := g.judgeCache.get(key); ok {
-		log.Printf("[judge] nonwhitelist=1 cache=hit tool=%s action=%s", ev.ToolName, dec.Action)
-		return g.applyDecision(ctx, ev, dec)
-	}
-	dec, judged := judge(ctx, ev.ToolName, ev.Input)
-	if !judged {
-		return hook.Result{}
-	}
-	if cacheableJudgeVerdict(dec) {
-		g.judgeCache.put(key, dec)
-	}
-	log.Printf("[judge] nonwhitelist=1 cache=miss tool=%s action=%s model_fallback=%t",
-		ev.ToolName, dec.Action, dec.ModelFallback)
 	return g.applyDecision(ctx, ev, dec)
 }
 

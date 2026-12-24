@@ -233,3 +233,77 @@ func (d *DB) ClearLLMRecordsPartitioned(ctx context.Context) (int64, error) {
 	}
 	return n, nil
 }
+
+// LLMPartitionStat describes one daily llm_records partition for size-based
+// water-level cleanup.
+type LLMPartitionStat struct {
+	Name      string
+	DayKey    string
+	SizeBytes int64
+	Rows      int64
+}
+
+// LLMPartitionStats lists daily llm_records partitions ordered oldest -> newest
+// with pg_total_relation_size (heap + TOAST + indexes). Default partition is
+// excluded: it normally stays empty and cannot be dropped safely.
+func (d *DB) LLMPartitionStats(ctx context.Context) ([]LLMPartitionStat, error) {
+	partitioned, err := d.IsLLMRecordsPartitioned(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !partitioned {
+		return nil, fmt.Errorf("llm_records 不是分区表")
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT c.relname, pg_total_relation_size(c.oid)::bigint
+FROM pg_inherits i
+JOIN pg_class p ON p.oid = i.inhparent
+JOIN pg_class c ON c.oid = i.inhrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE p.oid = to_regclass('llm_records') AND n.nspname = current_schema()
+ORDER BY c.relname`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LLMPartitionStat
+	for rows.Next() {
+		var name string
+		var size int64
+		if err := rows.Scan(&name, &size); err != nil {
+			return nil, err
+		}
+		m := llmDailyPartitionRe.FindStringSubmatch(name)
+		if len(m) != 2 {
+			continue
+		}
+		var cnt int64
+		_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(name)).Scan(&cnt)
+		out = append(out, LLMPartitionStat{Name: name, DayKey: m[1], SizeBytes: size, Rows: cnt})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// DropLLMPartitionNames drops the named daily partitions (validated against the
+// llm_records_YYYYMMDD pattern) and returns dropped rows and names.
+func (d *DB) DropLLMPartitionNames(ctx context.Context, names []string) (int64, []string, error) {
+	var rows int64
+	var dropped []string
+	for _, name := range names {
+		if !llmDailyPartitionRe.MatchString(name) {
+			return rows, dropped, fmt.Errorf("非法分区名: %s", name)
+		}
+		var n int64
+		_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(name)).Scan(&n)
+		if _, err := d.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteIdent(name)); err != nil {
+			return rows, dropped, fmt.Errorf("drop partition %s: %w", name, err)
+		}
+		rows += n
+		dropped = append(dropped, name)
+	}
+	return rows, dropped, nil
+}

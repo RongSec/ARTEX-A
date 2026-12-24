@@ -61,18 +61,10 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { deriveProjectState } from "@/lib/project-status";
 import { departProjectTasks } from "@/lib/project-depart";
+import { compareTasksByLifecycle, taskDisplayStatus } from "@/lib/task-order";
 import type { Project, ProjectDetail, ReportTemplate, Task } from "@/lib/types";
-
-// 项目内任务排序：正在进行的置顶，其次排队/暂停，最后终态；同档按 id 倒序
-// （新任务在上）。用户反馈原来按 id 倒序，跑到一半的任务沉在最下面要翻。
-function taskOrderRank(t: Task): number {
-  if (t.queued) return 1;
-  if (t.status === "running") return 0;
-  if (t.paused) return 2;
-  if (t.status === "done" || t.status === "failed" || t.status === "timeout") return 4;
-  return 3;
-}
 
 function fmtToken(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "—";
@@ -157,24 +149,11 @@ function ProjectDetailInner() {
   const p = detail.project;
   const tasks = detail.tasks;
 
-  // 状态以任务为口径：status='active' 只说明没被暂停/归档，没有活干就不该写「进行中」。
-  // 仅有待发车任务（从未启动）时显示「待发车」，避免被当成已经开跑。
-  const liveTaskList = tasks.filter((t) => t.status !== "done" && t.status !== "failed" && t.status !== "timeout");
-  const liveTasks = liveTaskList.length;
+  // 状态统一由 lib/project-status.ts 派生：手动暂停全部任务后显示「已暂停（任务全部暂停）」，
+  // 不自动改项目持久化状态；全部待发车仍显示「待发车」。
   const waitingTasks = tasks.filter((t) => t.status === "queued_departure");
-  const allWaiting = liveTasks > 0 && liveTaskList.every((t) => t.status === "queued_departure");
-  const projState =
-    p.status === "archived"
-      ? ({ label: "已归档", variant: "secondary" } as const)
-      : p.status === "paused"
-        ? ({ label: "已暂停", variant: "secondary" } as const)
-        : allWaiting
-          ? ({ label: "待发车", variant: "outline" } as const)
-          : liveTasks > 0
-            ? ({ label: "进行中", variant: "default" } as const)
-            : tasks.length === 0
-              ? ({ label: "空闲", variant: "outline" } as const)
-              : ({ label: "已收官", variant: "outline" } as const);
+  const projView = deriveProjectState(p.status, tasks);
+  const projState = { label: projView.label, variant: projView.variant, cls: projView.cls } as const;
 
   async function archiveToggle() {
     try {
@@ -252,10 +231,7 @@ function ProjectDetailInner() {
               </Link>
             </Button>
             <h1 className="truncate font-semibold text-xl">{p.name}</h1>
-            <Badge
-              variant={projState.variant}
-              className={projState.label === "待发车" ? "text-sky-600 dark:text-sky-400" : undefined}
-            >
+            <Badge variant={projState.variant} className={projState.cls}>
               {projState.label}
             </Badge>
             {p.observer_enabled && (
@@ -570,7 +546,7 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
   }
 
   const orderedTasks = React.useMemo(
-    () => [...tasks].sort((a, b) => taskOrderRank(a) - taskOrderRank(b) || Number(b.id) - Number(a.id)),
+    () => [...tasks].sort(compareTasksByLifecycle),
     [tasks],
   );
   const taskPageCount = Math.max(1, Math.ceil(orderedTasks.length / TASK_PAGE_SIZE));
@@ -622,7 +598,7 @@ function TasksTab({ tasks, onChanged }: { tasks: Task[]; onChanged: () => void }
                   </Link>
                 </TableCell>
                 <TableCell>
-                  <StatusBadge domain="task" value={t.status} dot />
+                  <StatusBadge domain="task" value={taskDisplayStatus(t)} dot />
                 </TableCell>
                 <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
                   {typeof t.goals_total === "number" && t.goals_total > 0 ? `${t.goals_met}/${t.goals_total}` : "—"}

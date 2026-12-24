@@ -422,7 +422,8 @@ WHERE id = $1 AND deleted_at IS NULL`, taskID, description, goal, applyGoal, cat
 }
 
 // ReplaceTaskTemplateConstraints 用模板自带的约束整段替换任务里 origin='template'
-// 的条目（任务自己的 human/project 约束不动）。
+// 的条目（任务自己的 human/project 约束不动）。插入受 (exploration_id,kind,text)
+// 唯一索引保护：与项目/人工约束同文时不会叠加第二份重复行。
 func (d *DB) ReplaceTaskTemplateConstraints(explorationID int64, items []ConstraintInput) error {
 	if explorationID <= 0 {
 		return nil
@@ -442,7 +443,7 @@ func (d *DB) ReplaceTaskTemplateConstraints(explorationID int64, items []Constra
 			continue
 		}
 		if _, err := tx.Exec(`INSERT INTO task_constraints(exploration_id, kind, text, origin) VALUES ($1,$2,$3,'template')
-ON CONFLICT DO NOTHING`, explorationID, kind, text); err != nil {
+ON CONFLICT (exploration_id, kind, text) DO NOTHING`, explorationID, kind, text); err != nil {
 			return err
 		}
 	}

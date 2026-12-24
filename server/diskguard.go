@@ -85,50 +85,21 @@ func (s *Server) diskGuardOnce(ctx context.Context) {
 	if !st.Alarm {
 		return
 	}
-	log.Printf("[diskguard] 磁盘告警：%s 可用 %.1fG < 阈值 %.1fG，开始降级清理", st.Path, st.FreeGB, minFree)
+	log.Printf("[diskguard] 磁盘告警：%s 可用 %.1fG < 阈值 %.1fG，按存储策略清理", st.Path, st.FreeGB, minFree)
 
-	// ① LLM 录制原始报文（每天都在涨，最先清；元数据保留）
-	days := int(s.settingFloat("llm_record_retention_days", llmRetentionDef))
-	if n, freed, err := s.m.pg.TrimLLMRecordsRaw(days); err != nil {
-		log.Printf("[diskguard] 清理 LLM 原始报文失败: %v", err)
-	} else if n > 0 {
-		st.LastAction = fmt.Sprintf("清理 LLM 原始报文 %d 条（约 %.1fG）", n, float64(freed)/1073741824)
+	// 2026-12-24 用户口径：水位告警不再无条件清 raw 字段/审批/当天流量分片，
+	// 统一交给存储自动清理：先按各数据集保留天数清过期，再按占用从大到小
+	// 依次清理每类约 50%，每次清理后重读水位，达标即停。
+	if !s.settingBool(settingStorageAutoCleanup, true) {
+		st.LastAction = "磁盘告警但「可用空间低于阈值时自动清理」未开启，未执行清理"
 		log.Printf("[diskguard] %s", st.LastAction)
-		if st = s.recheck(st); !st.Alarm {
-			s.recordDiskAction(st)
-			return
-		}
+		s.recordDiskAction(st)
+		return
 	}
-
-	// ② 超期审批记录
-	pdays := int(s.settingFloat("pending_retention_days", pendingRetentionDef))
-	if n, err := s.m.pg.DeleteInterceptPendingOlderThan(pdays); err != nil {
-		log.Printf("[diskguard] 清理审批记录失败: %v", err)
-	} else if n > 0 {
-		st = s.recheck(st)
-		st.LastAction = fmt.Sprintf("清理超期审批记录 %d 条", n)
-		log.Printf("[diskguard] %s", st.LastAction)
-		if !st.Alarm {
-			s.recordDiskAction(st)
-			return
-		}
+	final := s.autoCleanupIfNeeded(ctx)
+	if final.Alarm {
+		log.Printf("[diskguard] 存储自动清理后仍不足（可用 %.1fG < 阈值 %.1fG），本轮停止，等待下一轮/人工处理", final.FreeGB, minFree)
 	}
-
-	// ③ 最久远的流量录制（最后手段：它是漏洞证据的来源）。2026-12-16 起流量按天
-	// 分片，清理单位是整片日分片目录（index + _blobs 一起删）。
-	if freed, removed := s.purgeOldestTraffic(20); removed > 0 {
-		st = s.recheck(st)
-		st.LastAction = fmt.Sprintf("清理最久远流量分片 %d 个（约 %.1fG）", removed, float64(freed)/1073741824)
-		log.Printf("[diskguard] %s", st.LastAction)
-	}
-
-	if st.Alarm {
-		log.Printf("[diskguard] 三级清理后仍不足（可用 %.1fG），已停止删除业务数据，请人工处理", st.FreeGB)
-	}
-	s.recordDiskAction(st)
-
-	// 存储自动清理：水位达到阈值时按各数据集保留天数清理（2026-12-07）。
-	s.autoCleanupIfNeeded(ctx)
 }
 
 // recheck 重新读一次水位（保留 LastAction）。

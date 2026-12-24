@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS llm_records (
 ) PARTITION BY RANGE (ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
+CREATE INDEX IF NOT EXISTS idx_llm_records_task_worker_id ON llm_records(task_id, worker, id DESC) WHERE worker IN ('reader','observer');
 `
 
 // llmRecordsMigrate adds new columns to existing tables.
@@ -374,7 +375,7 @@ func (d *DB) ListReaderRunsForTask(ctx context.Context, taskID string, limit int
 	rows, err := d.QueryContext(ctx, `
 SELECT id, COALESCE(worker,''), COALESCE(ts, now()), COALESCE(response_body,'')
 FROM llm_records
-WHERE COALESCE(task_id,'') = $1 AND worker IN ('reader','observer')
+WHERE task_id = $1 AND worker IN ('reader','observer')
 ORDER BY id DESC LIMIT $2`, taskID, limit)
 	if err != nil {
 		return nil, err
@@ -403,7 +404,7 @@ func (d *DB) ListReaderRunsGlobal(ctx context.Context, limit int) ([]ReaderLLMRu
 	rows, err := d.QueryContext(ctx, `
 SELECT id, COALESCE(worker,''), COALESCE(ts, now()), COALESCE(response_body,'')
 FROM llm_records
-WHERE COALESCE(task_id,'') IN ('','0') AND worker IN ('reader','observer')
+WHERE (task_id IS NULL OR task_id IN ('','0')) AND worker IN ('reader','observer')
 ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err

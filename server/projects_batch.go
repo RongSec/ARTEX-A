@@ -145,6 +145,10 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 
 	created := make([]string, 0, len(targets))
 	var failed []string
+	sandboxEnabled := proj.SandboxEnabled
+	wallClockEnabled := proj.WallClockEnabled
+	hp := s.loadHoneypotPolicy()
+	mode, sandboxEnabled, timeout := resolveTaskSecuritySettings(hp, proj.HoneypotMode, &sandboxEnabled, &wallClockEnabled, req.Common.TimeoutSeconds)
 	for _, target := range targets {
 		desc := strings.TrimSpace(strings.ReplaceAll(descTmpl, "{target}", target))
 		if tpl != nil && strings.TrimSpace(tpl.PlannerGoal) != "" {
@@ -179,10 +183,12 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 			Name:                 name,
 			CategoryID:           req.Common.CategoryID,
 			LLMProfileIDs:        req.Common.LLMProfileIDs,
-			TimeoutSeconds:       req.Common.TimeoutSeconds,
+			TimeoutSeconds:       timeout,
 			PlanHeartbeatSeconds: req.Common.PlanHeartbeatSeconds,
 			CoverageEnabled:      req.Common.CoverageEnabled,
+			ScopeEnforce:         boolPtr(proj.ScopeEnforce),
 			ProjectID:            &pid, // 创建时直接挂项目（存在性已在 opts 校验里挡过）
+			HoneypotMode:         mode, SandboxEnabled: &sandboxEnabled,
 		})
 		if err != nil {
 			// 单行失败不中断整批（分类不存在等已在前面整体校验过，这里失败

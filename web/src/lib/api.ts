@@ -8,6 +8,10 @@ import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
   DeleteProjectResult,
+  DashboardSummary,
+  HoneypotEventPage,
+  HoneypotOverview,
+  HoneypotPolicy,
   ActiveFindingRetest,
   Activity,
   Agent,
@@ -74,6 +78,7 @@ import type {
   LLMRetryPolicy,
   LLMTask,
   MCPServer,
+  MCPBreakerStatus,
   MCPTool,
   MissingSkill,
   ModelTokenStat,
@@ -114,8 +119,10 @@ import type {
   Task,
   TaskArchive,
   TaskArchivePage,
+  TaskOverviewSummary,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskEgressScope,
   TaskCategory,
   TaskGoal,
   TaskLLMResolutions,
@@ -393,6 +400,7 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  taskOverview: (id: string) => get<TaskOverviewSummary>(`/tasks/${encodeURIComponent(id)}/overview`),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -411,6 +419,12 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     autoReport?: boolean;
+    scopeEnforce?: boolean; // 任务级范围硬边界开关
+    /** 创建表单「沙箱」「墙钟」开关：默认打开并跟随蜜罐对抗全局参数。 */
+    sandboxEnabled?: boolean;
+    /** 任务级蜜罐命令对抗模式（off/standard/strict），r37 起与沙箱独立。 */
+    honeypotMode?: "off" | "standard" | "strict";
+    wallClockEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
     /** 建任务时录入的凭据；落库到目标资产 auth。 */
     credentials?: TaskCredentialPayload[];
@@ -437,6 +451,9 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       auto_report: input.autoReport ?? false, // R5:完成后自动生成任务级报告;默认关
+      ...(input.sandboxEnabled === undefined ? {} : { sandbox_enabled: input.sandboxEnabled }),
+      ...(input.honeypotMode === undefined ? {} : { honeypot_mode: input.honeypotMode }),
+      ...(input.wallClockEnabled === undefined ? {} : { wall_clock_enabled: input.wallClockEnabled }),
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       credentials: input.credentials ?? [], // 建任务时录入的凭据（落目标资产 auth）
       constraints: input.constraints ?? [], // 建任务时录入的操作约束（落 task_constraints）
@@ -543,6 +560,67 @@ export const api = {
   setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
+  // 仪表盘聚合：状态计数 + 最近 5 个任务 + 最近 8 条漏洞/分档，替代每 5s 拉全量任务与 findings。
+  dashboardSummary: () => get<DashboardSummary>("/dashboard/summary"),
+  // ---- 蜜罐对抗页面 ----
+  honeypotOverview: (params?: {
+    project_id?: number;
+    status?: string;
+    q?: string;
+    exhausted?: boolean;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const p = new URLSearchParams();
+    if (params?.project_id) p.set("project_id", String(params.project_id));
+    if (params?.status && params.status !== "all") p.set("status", params.status);
+    if (params?.q?.trim()) p.set("q", params.q.trim());
+    if (params?.exhausted) p.set("exhausted", "1");
+    if (params?.limit) p.set("limit", String(params.limit));
+    if (params?.offset) p.set("offset", String(params.offset));
+    const qs = p.toString();
+    return get<HoneypotOverview>(`/honeypot/overview${qs ? `?${qs}` : ""}`);
+  },
+  honeypotSavePolicy: (policy: HoneypotPolicy) => put<HoneypotPolicy>("/honeypot/policy", policy),
+  honeypotPolicy: () => get<HoneypotPolicy>("/honeypot/policy"),
+  honeypotTaskBudget: (
+    id: string,
+    body: {
+      scope_enforce?: boolean;
+      honeypot_mode?: "off" | "standard" | "strict";
+      sandbox_enabled?: boolean;
+      budget_exempt?: boolean;
+      budget?: Partial<{
+        timeout_seconds: number;
+        max_total_tokens: number;
+      }>;
+    },
+  ) => post<Task>(`/honeypot/tasks/${id}/budget`, body),
+  honeypotEvents: (params?: { limit?: number; offset?: number }) => {
+    const p = new URLSearchParams();
+    if (params?.limit) p.set("limit", String(params.limit));
+    if (params?.offset) p.set("offset", String(params.offset));
+    const qs = p.toString();
+    return get<HoneypotEventPage>(`/honeypot/events${qs ? `?${qs}` : ""}`);
+  },
+  honeypotBatch: (body: {
+    task_ids?: string[];
+    project_id?: number;
+    all?: boolean;
+    scope_enforce?: boolean;
+    honeypot_mode?: "off" | "standard" | "strict";
+    sandbox_enabled?: boolean;
+    budget_exempt?: boolean;
+    budget?: Partial<{
+      timeout_seconds: number;
+      max_total_tokens: number;
+    }>;
+    action?: "apply_budget" | "pause" | "resume" | "freeze" | "unfreeze";
+  }) =>
+    post<{ ok: boolean; action: string; count: number; items: { id: string; ok: boolean; error?: string; status?: string }[] }>(
+      "/honeypot/tasks/batch",
+      body,
+    ),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact / finding / 已结束意图(done|blocked|exhausted)碰过的占比 + 按类型的 总数/已测。
   taskCoverage: (id: string) =>
     get<{
@@ -607,6 +685,11 @@ export const api = {
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
   addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
     post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
+  // 人工审批超基线 pending 范围（approve 后才进入 egress allowlist 与覆盖度分母）。
+  approveTaskScope: (id: string, scopeId: number) =>
+    post<TaskScopeRow>(`/tasks/${id}/scope/${scopeId}/approve`, {}),
+  rejectTaskScope: (id: string, scopeId: number) =>
+    post<TaskScopeRow>(`/tasks/${id}/scope/${scopeId}/reject`, {}),
   // 删除本任务的一条测试范围。
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
@@ -697,6 +780,7 @@ export const api = {
     post<{ ids?: number[]; created?: number }>("/assets", { task_id: taskId, assets }),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
+  taskEgressScope: (taskId: string) => get<TaskEgressScope>(`/tasks/${taskId}/egress-scope`),
 
   // ---- companies (企业 + 资产范围；归属唯一来源) ----
   companies: () => get<Company[]>("/companies").then(arr),
@@ -1347,6 +1431,7 @@ export const api = {
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
   refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  resetMcpBreaker: (id: number) => post<{ ok: boolean; breaker: MCPBreakerStatus }>(`/mcp/${id}/breaker/reset`, {}),
 
   // ---- 资产同步 (ScopeSentry 数据源) ----
   ssStatus: () =>
@@ -1643,6 +1728,10 @@ export const api = {
       observer_enabled: boolean;
       reader_enabled: boolean;
       reader_visible: boolean;
+      scope_enforce?: boolean;
+      sandbox_enabled?: boolean;
+      honeypot_mode?: "off" | "standard" | "strict";
+      wall_clock_enabled?: boolean;
       auto_report: boolean;
       auto_report_tasks: boolean;
       report_template_id: number | null;
@@ -1660,6 +1749,7 @@ export const api = {
       deleted?: number[];
       failed_deletes?: number[];
       synced_tasks?: number;
+      honeypot_synced?: number;
       template_applied?: number;
     }>(`/projects/${id}/sync`, input),
 
@@ -1694,6 +1784,10 @@ export const api = {
     auto_report_tasks?: boolean;
     reader_enabled?: boolean;
     reader_visible?: boolean;
+    scope_enforce?: boolean;
+    sandbox_enabled?: boolean;
+    honeypot_mode?: "off" | "standard" | "strict";
+    wall_clock_enabled?: boolean;
     task_template_id?: number | null;
     /** 项目默认测试资产文本与凭据行；批量下发时作为默认值带出。 */
     targets?: string;
@@ -1713,6 +1807,9 @@ export const api = {
       auto_report_tasks: input.auto_report_tasks ?? false,
       reader_enabled: input.reader_enabled ?? false,
       reader_visible: input.reader_visible ?? false,
+      sandbox_enabled: input.sandbox_enabled ?? true,
+      honeypot_mode: input.honeypot_mode ?? "off",
+      wall_clock_enabled: input.wall_clock_enabled ?? true,
       task_template_id: input.task_template_id ?? null,
       targets: input.targets ?? "",
       credentials: input.credentials ?? [],
@@ -1735,6 +1832,9 @@ export const api = {
       auto_report_tasks?: boolean;
       reader_enabled?: boolean;
       reader_visible?: boolean;
+      sandbox_enabled?: boolean;
+      honeypot_mode?: "off" | "standard" | "strict";
+      wall_clock_enabled?: boolean;
       /** 三态同 report_template_id：键缺席=不动、null=清除、数字=绑定。 */
       task_template_id?: number | null;
       /** 整段替换：空串=清空资产；credentials 同理。 */

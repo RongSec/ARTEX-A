@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -246,27 +247,33 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 // ---- MCP ----
 
 type mcpToolInput struct {
-	ID        int64           `json:"id"`
-	Name      string          `json:"name"`
-	Transport string          `json:"transport"`
-	Command   string          `json:"command"`
-	Args      json.RawMessage `json:"args"`
-	Env       json.RawMessage `json:"env"`
-	URL       string          `json:"url"`
-	Enabled   *bool           `json:"enabled"`
-	Insecure  *bool           `json:"insecure"`
+	ID                     int64           `json:"id"`
+	Name                   string          `json:"name"`
+	Transport              string          `json:"transport"`
+	Command                string          `json:"command"`
+	Args                   json.RawMessage `json:"args"`
+	Env                    json.RawMessage `json:"env"`
+	URL                    string          `json:"url"`
+	Enabled                *bool           `json:"enabled"`
+	Insecure               *bool           `json:"insecure"`
+	BreakerEnabled         *bool           `json:"breaker_enabled"`
+	BreakerThreshold       *int            `json:"breaker_threshold"`
+	BreakerCooldownSeconds *int            `json:"breaker_cooldown_seconds"`
 }
 
 func mcpSchema(withID bool) map[string]any {
 	props := map[string]any{
-		"name":      strParam("MCP 服务器名"),
-		"transport": strParam("stdio | http / sse"),
-		"command":   strParam("stdio 的启动命令(如 npx)"),
-		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "命令参数数组"},
-		"env":       map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}"},
-		"url":       strParam("http/sse 的 URL"),
-		"enabled":   map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
-		"insecure":  map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
+		"name":                     strParam("MCP 服务器名"),
+		"transport":                strParam("stdio | http / sse"),
+		"command":                  strParam("stdio 的启动命令(如 npx)"),
+		"args":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "命令参数数组"},
+		"env":                      map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}"},
+		"url":                      strParam("http/sse 的 URL"),
+		"enabled":                  map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
+		"insecure":                 map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
+		"breaker_enabled":          map[string]any{"type": "boolean", "description": "远程 MCP 熔断开关(默认 true)"},
+		"breaker_threshold":        map[string]any{"type": "integer", "description": "连续传输失败多少次后打开熔断(默认 2, 1-100)"},
+		"breaker_cooldown_seconds": map[string]any{"type": "integer", "description": "熔断基础冷却时间，单位秒(默认 300, 1-86400)"},
 	}
 	required := []string{"name", "transport"}
 	if withID {
@@ -285,9 +292,22 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 	if a.Insecure != nil {
 		insecure = *a.Insecure
 	}
+	breakerEnabled := true
+	if a.BreakerEnabled != nil {
+		breakerEnabled = *a.BreakerEnabled
+	}
+	threshold := 2
+	if a.BreakerThreshold != nil {
+		threshold = *a.BreakerThreshold
+	}
+	cooldown := 300
+	if a.BreakerCooldownSeconds != nil {
+		cooldown = *a.BreakerCooldownSeconds
+	}
 	return &db.MCPServer{
 		ID: a.ID, Name: a.Name, Transport: a.Transport, Command: a.Command,
 		Args: a.Args, Env: a.Env, URL: a.URL, Enabled: enabled, Insecure: insecure,
+		BreakerEnabled: breakerEnabled, BreakerThreshold: threshold, BreakerCooldownSeconds: cooldown,
 	}
 }
 
@@ -301,10 +321,15 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport 必填"), nil
 			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
+			m := a.toDB()
+			if err := normalizeMCPBreaker(m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id, err := s.m.pg.SaveMCP(m)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			mcphttp.ConfigureBreaker(m.Name, mcpBreakerConfig(m))
 			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
 		})
 }
@@ -318,9 +343,32 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 			if a.ID == 0 {
 				return actool.Errorf("id 必填"), nil
 			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+			m := a.toDB()
+			// Keep existing breaker settings when an update omits them.
+			if existing, _ := s.m.pg.ListMCP(); existing != nil {
+				for _, e := range existing {
+					if e.ID != m.ID {
+						continue
+					}
+					if a.BreakerEnabled == nil {
+						m.BreakerEnabled = e.BreakerEnabled
+					}
+					if a.BreakerThreshold == nil {
+						m.BreakerThreshold = e.BreakerThreshold
+					}
+					if a.BreakerCooldownSeconds == nil {
+						m.BreakerCooldownSeconds = e.BreakerCooldownSeconds
+					}
+					break
+				}
+			}
+			if err := normalizeMCPBreaker(m); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if _, err := s.m.pg.SaveMCP(m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			mcphttp.ConfigureBreaker(m.Name, mcpBreakerConfig(m))
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})
 }

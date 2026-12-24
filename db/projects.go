@@ -31,6 +31,16 @@ type Project struct {
 	// ReaderVisible 是【可视性】开关：本项目的任务是否允许被别的项目的阅读者读到。
 	// 与 ReaderEnabled 正交——「我去读别人」和「别人能读我」是两件事。
 	ReaderVisible bool `json:"reader_visible"`
+	// ScopeEnforce 是项目默认的范围硬边界开关：新建/批量下发的任务默认继承，
+	// 任务级仍可单独覆盖。
+	ScopeEnforce bool `json:"scope_enforce"`
+	// SandboxEnabled/WallClockEnabled 是项目默认的沙箱与墙钟开关：新建/批量下发/
+	// 同步新增任务默认继承；开启后跟随蜜罐对抗全局参数。
+	SandboxEnabled bool `json:"sandbox_enabled"`
+	// HoneypotMode 是项目级蜜罐命令对抗开关（off/standard/strict），r37 起与
+	// sandbox_enabled 独立（各管各的）。
+	HoneypotMode     string `json:"honeypot_mode"`
+	WallClockEnabled bool   `json:"wall_clock_enabled"`
 	// TaskTemplateID 是项目默认任务模板（task_templates.id）；nil=未预设。
 	// 批量下发时作为默认带出，用户仍可在下发弹窗里改。
 	TaskTemplateID *int64 `json:"task_template_id"`
@@ -74,13 +84,13 @@ func normalizeProjectConcurrency(n int) int {
 	return n
 }
 
-const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, planner_goal, goals, created_at, updated_at`
+const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, honeypot_mode, wall_clock_enabled, task_template_id, targets, credentials, planner_goal, goals, created_at, updated_at`
 
 func scanProject(sc interface{ Scan(...any) error }) (*Project, error) {
 	var p Project
 	var credJSON []byte
 	var goalsJSON []byte
-	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.TaskTemplateID, &p.Targets, &credJSON, &p.PlannerGoal, &goalsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.ScopeEnforce, &p.SandboxEnabled, &p.HoneypotMode, &p.WallClockEnabled, &p.TaskTemplateID, &p.Targets, &credJSON, &p.PlannerGoal, &goalsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if len(credJSON) > 0 {
@@ -105,7 +115,13 @@ type CreateProjectInput struct {
 	AutoReport       bool   // 只出一个项目汇总报告
 	AutoReportTasks  bool   // 子任务都出报告（可与 AutoReport 同真=叠加）
 	ReaderEnabled    bool
-	ReaderVisible    bool   // 任务默认对其它项目的阅读者可见
+	ReaderVisible    bool // 任务默认对其它项目的阅读者可见
+	ScopeEnforce     bool // 新建任务默认开启范围硬边界
+	// SandboxEnabled/WallClockEnabled 为 nil 时采用默认 true（新项目默认开启）；
+	// HoneypotMode 空=off（蜜罐命令对抗与沙箱各自独立）。
+	SandboxEnabled   *bool
+	HoneypotMode     string
+	WallClockEnabled *bool
 	TaskTemplateID   *int64 // 项目默认任务模板；nil=未预设
 	Targets          string // 项目默认测试资产文本
 	Credentials      []map[string]any
@@ -145,12 +161,24 @@ func (d *DB) CreateProject(in CreateProjectInput) (*Project, error) {
 	if in.Goals == nil {
 		goalsJSON = []byte("[]")
 	}
+	sandboxEnabled := true
+	if in.SandboxEnabled != nil {
+		sandboxEnabled = *in.SandboxEnabled
+	}
+	wallClockEnabled := true
+	if in.WallClockEnabled != nil {
+		wallClockEnabled = *in.WallClockEnabled
+	}
+	honeypotMode := strings.ToLower(strings.TrimSpace(in.HoneypotMode))
+	if honeypotMode != "off" && honeypotMode != "standard" && honeypotMode != "strict" {
+		honeypotMode = "off"
+	}
 	return scanProject(d.QueryRow(`
-INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, task_template_id, targets, credentials, planner_goal, goals)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15::jsonb)
+INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, wall_clock_enabled, task_template_id, targets, credentials, planner_goal, goals, honeypot_mode)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18::jsonb, $19)
 RETURNING `+projectCols, name, strings.TrimSpace(in.Description), strings.TrimSpace(in.Owner),
-		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, in.ReaderVisible, taskTmpl,
-		strings.TrimSpace(in.Targets), string(credJSON), strings.TrimSpace(in.PlannerGoal), string(goalsJSON)))
+		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, in.ReaderVisible, in.ScopeEnforce, sandboxEnabled, wallClockEnabled, taskTmpl,
+		strings.TrimSpace(in.Targets), string(credJSON), strings.TrimSpace(in.PlannerGoal), string(goalsJSON), honeypotMode))
 }
 
 // GetProject 返回单个项目；不存在时返回 ErrProjectNotFound。
@@ -273,6 +301,13 @@ type UpdateProjectPatch struct {
 	// ReaderVisible 改动会【级联】写一遍本项目所有任务的 tasks.reader_visible
 	// （用户口径：改项目连带改下面所有任务，单任务仍可再覆盖）。
 	ReaderVisible *bool
+	// ScopeEnforce 项目默认范围硬边界开关（只作为新建任务默认值，不级联已有任务）。
+	ScopeEnforce *bool
+	// SandboxEnabled/WallClockEnabled 项目默认沙箱/墙钟开关（只作为新建任务默认值，
+	// 不级联已有任务）；HoneypotMode 项目级蜜罐对抗开关，与沙箱独立。
+	SandboxEnabled   *bool
+	HoneypotMode     *string
+	WallClockEnabled *bool
 	// TaskTemplateIDSet/TaskTemplateID 与 ReportTemplateID 同款：nil 无法区分
 	// 「键缺席」与「显式清除」，由 server 判键后置 Set。
 	TaskTemplateID    *int64
@@ -319,7 +354,11 @@ func (d *DB) UpdateProject(id int64, patch UpdateProjectPatch) (*Project, error)
 	targets       = CASE WHEN $26::boolean THEN $27 ELSE targets END,
 	credentials   = CASE WHEN $28::boolean THEN $29::jsonb ELSE credentials END,
 	planner_goal  = CASE WHEN $30::boolean THEN $31::text ELSE planner_goal END,
-	goals         = CASE WHEN $32::boolean THEN $33::jsonb ELSE goals END
+	goals         = CASE WHEN $32::boolean THEN $33::jsonb ELSE goals END,
+	scope_enforce = CASE WHEN $34::boolean THEN $35 ELSE scope_enforce END,
+	sandbox_enabled = CASE WHEN $36::boolean THEN $37 ELSE sandbox_enabled END,
+	wall_clock_enabled = CASE WHEN $38::boolean THEN $39 ELSE wall_clock_enabled END,
+	honeypot_mode = CASE WHEN $40::boolean THEN $41 ELSE honeypot_mode END
 WHERE id=$1
 RETURNING `+projectCols,
 		id,
@@ -338,7 +377,11 @@ RETURNING `+projectCols,
 		patch.Targets != nil, derefStr(patch.Targets),
 		patch.Credentials != nil, credentialsJSON(patch.Credentials),
 		patch.PlannerGoal != nil, derefStr(patch.PlannerGoal),
-		patch.Goals != nil, templateGoalsJSON(patch.Goals)))
+		patch.Goals != nil, templateGoalsJSON(patch.Goals),
+		patch.ScopeEnforce != nil, derefBool(patch.ScopeEnforce),
+		patch.SandboxEnabled != nil, derefBool(patch.SandboxEnabled),
+		patch.WallClockEnabled != nil, derefBool(patch.WallClockEnabled),
+		patch.HoneypotMode != nil, derefStr(patch.HoneypotMode)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrProjectNotFound
 	}
@@ -500,6 +543,49 @@ ORDER BY id DESC`, projectID)
 func (d *DB) MarkTaskPausedByProject(taskID int64) error {
 	_, err := d.Exec(`UPDATE tasks SET paused_by_project=true WHERE id=$1`, taskID)
 	return err
+}
+
+// MarkProjectPausedTasksByProject 批量给项目下所有已暂停的非终态任务打上
+// paused_by_project 标记（一条 UPDATE 替代 N 次逐条标记）。
+func (d *DB) MarkProjectPausedTasksByProject(projectID int64) (int64, error) {
+	res, err := d.Exec(`UPDATE tasks SET paused_by_project=true
+		WHERE deleted_at IS NULL AND project_id=$1 AND paused=true
+		  AND status NOT IN ('done','failed','timeout')`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ProjectTaskPauseBrief 是暂停项目时需要的轻量任务字段（不 hydrate 上下文，
+// 不查 findings/LLM 等大表），避免项目任务多时暂停项目要等数秒。
+type ProjectTaskPauseBrief struct {
+	ID     int64
+	Status string
+	Paused bool
+	Queued bool
+}
+
+// ProjectTasksPauseBrief 只返回项目下未终态任务的暂停控制所需字段。
+func (d *DB) ProjectTasksPauseBrief(projectID int64) ([]ProjectTaskPauseBrief, error) {
+	rows, err := d.Query(`SELECT id, status, COALESCE(paused,false), COALESCE(queued,false)
+		FROM tasks
+		WHERE deleted_at IS NULL AND project_id=$1
+		  AND status NOT IN ('done','failed','timeout')
+		ORDER BY id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProjectTaskPauseBrief
+	for rows.Next() {
+		var b ProjectTaskPauseBrief
+		if err := rows.Scan(&b.ID, &b.Status, &b.Paused, &b.Queued); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // ClearTaskPausedByProject 清除项目暂停标记（任务恢复/用户手动操作时调用）。

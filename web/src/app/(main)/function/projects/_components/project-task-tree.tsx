@@ -61,7 +61,9 @@ import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-opti
 import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
 import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dialog";
 import { api } from "@/lib/api";
+import { deriveProjectState, projectStateOrder } from "@/lib/project-status";
 import { departProjectTasks } from "@/lib/project-depart";
+import { compareTasksByLifecycle, isTaskContained } from "@/lib/task-order";
 import type { DeleteTaskOptions, ProjectWithStats, Task, TaskStatus } from "@/lib/types";
 
 // 每组任务一页显示多少行——可由用户在页面顶部切换，默认 20（记住选择）。
@@ -79,6 +81,7 @@ function pagedTasks(list: Task[], page: number, size: number): Task[] {
 const STATUS_LABEL: Record<string, string> = {
   pending: "待启动",
   running: "运行中",
+  contained: "已遏制",
   paused: "已暂停",
   done: "已完成",
   failed: "失败",
@@ -88,6 +91,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 function statusText(t: Task): string {
+  if (isTaskContained(t)) return "已遏制";
   // 待发车：从未跑过（first_run_at=0）且被置停 —— 与「跑过再暂停」区分开。
   if (t.status === "queued_departure") return "待发车";
   if (t.queued) return "排队";
@@ -95,45 +99,21 @@ function statusText(t: Task): string {
   return STATUS_LABEL[t.status] ?? t.status;
 }
 
-/** 终态任务：不再占用并发，也不会再自己动。项目状态靠它判定。 */
-function isTerminal(t: Task): boolean {
-  return t.status === "done" || t.status === "failed" || t.status === "timeout";
-}
-
-/**
- * 项目状态以任务为口径：projects.status='active' 只表示「没被暂停/归档」，
- * 不代表还有活在跑。任务删光或全部终态时继续显示「进行中」会误导。
- * 仅创建不执行出来的任务（从未启动、待发车）全部属于这一类时显示「待发车」。
- */
+// 共享派生逻辑见 lib/project-status.ts：手动暂停全部任务后不能继续显示「进行中」。
+// projects.status 只表达显式生命周期（active/paused/archived），不自动回写。
 function projectState(p: ProjectWithStats, list: Task[]): { label: string; cls: string } {
-  if (p.status === "archived") return { label: "已归档", cls: "text-muted-foreground" };
-  if (p.status === "paused") return { label: "已暂停", cls: "text-amber-600" };
-  const liveList = list.filter((t) => !isTerminal(t));
-  if (liveList.length > 0) {
-    if (liveList.every((t) => t.status === "queued_departure")) {
-      return { label: "待发车", cls: "text-sky-600 dark:text-sky-400" };
-    }
-    return { label: "进行中", cls: "text-emerald-600" };
-  }
-  if (list.length === 0) return { label: "空闲", cls: "text-muted-foreground" };
-  return { label: "已收官", cls: "text-slate-600 dark:text-slate-300" };
+  const view = deriveProjectState(p.status, list);
+  return { label: view.label, cls: view.cls };
 }
 
-// 项目内任务排序：进行中置顶，其次排队/暂停，最后终态；同档新任务在前。
-function taskRank(t: Task): number {
-  if (t.queued) return 1;
-  if (t.status === "queued_departure") return 1;
-  if (t.status === "running") return 0;
-  if (t.paused) return 2;
-  if (t.status === "done" || t.status === "failed" || t.status === "timeout") return 4;
-  return 3;
-}
-
+// 项目内任务统一排序：运行中 → 已遏制 → 已暂停 → 排队/待发车 → 失败/超时 → 完成；
+// 同档新任务在前（lib/task-order.ts 与任务列表页共用同一口径）。
 function sortTasks(list: Task[]): Task[] {
-  return [...list].sort((a, b) => taskRank(a) - taskRank(b) || Number(b.id) - Number(a.id));
+  return [...list].sort(compareTasksByLifecycle);
 }
 
 function statusClass(t: Task): string {
+  if (isTaskContained(t)) return "border-red-300 text-red-600 dark:text-red-400";
   if (t.status === "queued_departure") return "border-sky-300 text-sky-600 dark:text-sky-400";
   if (t.queued) return "border-amber-300 text-amber-600 dark:text-amber-400";
   switch (t.status) {
@@ -182,6 +162,8 @@ interface Props {
   onCreateProject: () => void;
   onCreateTask: () => void;
   onRefresh: () => void;
+  /** 暂停/继续项目时先就地切换项目徽标，避免等接口+全量刷新才变色；失败由页面回滚刷新。 */
+  onLocalProjectStatus?: (projectId: number, status: "active" | "paused" | "archived") => void;
   onDeleteProject: (p: ProjectWithStats) => void;
   /** 2026-12-14 P5：从其它页面 ?task=<id> 跳来时，自动展开/翻页/高亮该任务。 */
   focusTaskId?: string;
@@ -194,6 +176,7 @@ export function ProjectTaskTree({
   onCreateProject,
   onCreateTask,
   onRefresh,
+  onLocalProjectStatus,
   onDeleteProject,
   focusTaskId,
 }: Props) {
@@ -265,7 +248,12 @@ export function ProjectTaskTree({
       !q ||
       (t.name || t.description || "").toLowerCase().includes(q) ||
       (idQuery !== "" && String(t.id).includes(idQuery));
-    for (const p of projects) {
+    const orderedProjects = [...projects].sort((a, b) => {
+      const stateA = deriveProjectState(a.status, byProject.get(a.id) ?? []);
+      const stateB = deriveProjectState(b.status, byProject.get(b.id) ?? []);
+      return projectStateOrder(stateA.key) - projectStateOrder(stateB.key) || b.id - a.id;
+    });
+    for (const p of orderedProjects) {
       const list = sortTasks(byProject.get(p.id) ?? []);
       const matchProject = !q || p.name.toLowerCase().includes(q) || p.owner?.toLowerCase().includes(q);
       const matched = q ? list.filter(matchTask) : list;
@@ -339,6 +327,9 @@ export function ProjectTaskTree({
   }
 
   async function toggleProjectPause(p: ProjectWithStats) {
+    const targetStatus = p.status === "paused" ? "active" : "paused";
+    // 乐观切换徽标：后端暂停大量任务/拉全量列表前，界面立即响应。
+    onLocalProjectStatus?.(p.id, targetStatus);
     setArchiving(p.id);
     try {
       if (p.status === "paused") {
@@ -355,6 +346,8 @@ export function ProjectTaskTree({
       }
       onRefresh();
     } catch (e) {
+      onLocalProjectStatus?.(p.id, p.status as "active" | "paused" | "archived");
+      onRefresh();
       toast.error("操作失败：" + (e as Error).message);
     } finally {
       setArchiving(null);

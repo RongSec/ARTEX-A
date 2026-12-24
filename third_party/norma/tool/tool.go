@@ -47,6 +47,9 @@ type ToolContext struct {
 	// DEBIAN_FRONTEND — see tool.nonInteractiveEnv), which override any value
 	// inherited for those four keys. Naming one here is how a host takes it back.
 	Env []string
+	// Sandbox, when non-nil and active, wraps Bash / background tasks / PTY
+	// shells in a runtime-isolated sandbox (bwrap). Nil = legacy host execution.
+	Sandbox *ExecSandbox
 }
 
 func (tc *ToolContext) progress(msg string) {

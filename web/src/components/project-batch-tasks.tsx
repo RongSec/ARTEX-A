@@ -69,7 +69,7 @@ export function ProjectBatchTasks({
   const [templateID, setTemplateID] = React.useState<number | null>(null);
   const [descTemplate, setDescTemplate] = React.useState("");
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false);
-  const [timeoutSeconds, setTimeoutSeconds] = React.useState<string>("0");
+  const [timeoutMin, setTimeoutMin] = React.useState<string>("");
   const [categories, setCategories] = React.useState<{ id: number; name: string }[]>([]);
   const [template, setTemplate] = React.useState<TaskTemplate | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
@@ -143,7 +143,7 @@ export function ProjectBatchTasks({
     setTemplate(null);
     setDescTemplate("");
     setSeedFirstIntent(false);
-    setTimeoutSeconds("0");
+    setTimeoutMin("");
   }
 
   async function submit() {
@@ -156,9 +156,9 @@ export function ProjectBatchTasks({
       toast.error("并发数须为 1-8 的整数");
       return;
     }
-    const timeout = Number(timeoutSeconds);
+    const timeout = Number(timeoutMin);
     if (!Number.isFinite(timeout) || timeout < 0) {
-      toast.error("超时秒数须为 ≥0 的数字（0=不限时）");
+      toast.error("墙钟时长须为 ≥0 的分钟数（留空=跟随项目/蜜罐对抗预算）");
       return;
     }
     setSubmitting(true);
@@ -170,7 +170,7 @@ export function ProjectBatchTasks({
           desc_template: descTemplate.trim() || undefined,
           category_id: categoryID,
           llm_profile_ids: [],
-          timeout_seconds: timeout || 0,
+          timeout_seconds: timeoutMin.trim() === "" ? 0 : Math.floor(timeout) * 60,
           seed_first_intent: seedFirstIntent,
           credentials: rowsToCredentials(effectiveRows),
           constraints,
@@ -315,13 +315,14 @@ export function ProjectBatchTasks({
                 />
               </div>
               <div className="grid gap-2">
-                <Label htmlFor="batch-timeout">任务超时（秒，0=不限）</Label>
+                <Label htmlFor="batch-timeout">自定义墙钟（分钟，留空=跟随项目/蜜罐对抗预算）</Label>
                 <Input
                   id="batch-timeout"
                   type="number"
                   min={0}
-                  value={timeoutSeconds}
-                  onChange={(e) => setTimeoutSeconds(e.target.value)}
+                  placeholder="留空 = 跟随项目设置"
+                  value={timeoutMin}
+                  onChange={(e) => setTimeoutMin(e.target.value)}
                 />
               </div>
             </div>

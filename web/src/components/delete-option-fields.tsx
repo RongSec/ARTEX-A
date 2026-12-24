@@ -23,6 +23,7 @@ export const emptyDeleteOptions = (): DeleteTaskOptions => ({
   delete_assets: false,
   delete_traffic: false,
   delete_files: false,
+  delete_sandbox_snapshots: false,
   delete_findings: false,
   delete_llm_records: false,
   delete_intel: false,
@@ -35,6 +36,7 @@ export const deleteOptionKeys: (keyof DeleteTaskOptions)[] = [
   "delete_assets",
   "delete_traffic",
   "delete_files",
+  "delete_sandbox_snapshots",
   "delete_findings",
   "delete_evidence",
   "delete_reports",
@@ -84,6 +86,7 @@ export function DeleteOptionFields({
       delete_assets: checked,
       delete_traffic: checked,
       delete_files: checked,
+      delete_sandbox_snapshots: checked,
       delete_findings: checked,
       delete_evidence: checked,
       delete_reports: checked,
@@ -107,7 +110,7 @@ export function DeleteOptionFields({
           <FieldContent>
             <FieldLabel htmlFor={`delete-all-${idPrefix}`}>全部删除</FieldLabel>
             <FieldDescription>
-              选中下方全部关联数据：资产、流量、任务文件、漏洞、证据截图、报告、LLM 记录、情境与复用记录、项目图谱投影。
+              选中下方全部关联数据：资产、流量、任务文件、沙箱快照、漏洞、证据截图、报告、LLM 记录、情境与复用记录、项目图谱投影。
             </FieldDescription>
           </FieldContent>
         </Field>
@@ -145,6 +148,20 @@ export function DeleteOptionFields({
           <FieldContent>
             <FieldLabel htmlFor={`delete-files-${idPrefix}`}>任务文件</FieldLabel>
             <FieldDescription>删除该任务工作目录中的上传文件、命令输出和其他产物。</FieldDescription>
+          </FieldContent>
+        </Field>
+        <Field orientation="horizontal">
+          <Checkbox
+            id={`delete-sandbox-snapshots-${idPrefix}`}
+            checked={isChecked("delete_sandbox_snapshots")}
+            disabled={isOff("delete_sandbox_snapshots")}
+            onCheckedChange={(checked) => updateOption("delete_sandbox_snapshots", checked === true)}
+          />
+          <FieldContent>
+            <FieldLabel htmlFor={`delete-sandbox-snapshots-${idPrefix}`}>沙箱快照</FieldLabel>
+            <FieldDescription>
+              删除该任务尚未销毁的隔离沙箱在工作区销毁前归档的快照文件（data/audit/sandbox/task-&lt;id&gt;/，含 SHA-256 清单）。
+            </FieldDescription>
           </FieldContent>
         </Field>
         <Field orientation="horizontal">

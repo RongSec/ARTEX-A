@@ -11,9 +11,9 @@ import (
 )
 
 // 总览「约束管理」的人工 CRUD 接口 + 注入范围开关的解析。操作约束(allow/deny)与 agent 侧的
-// set_constraints 工具写同一张 task_constraints 表;这里是人类在 UI 上直接增删改。约束仅是
-// 提示上下文——增删改后【不】通知 planner,下一轮规划自然读库生效(按产品决策)。每个变更 handler
-// 都走 beginTaskOperation/decInflight,避免与任务删除竞态(与目标/意图 CRUD 一致)。
+// set_constraints 工具写同一张 task_constraints 表;这里是人类在 UI 上直接增删改。约束变更
+// 后立即唤醒 planner 并把最新目标/约束广播给运行中 worker（下一次非写回工具调用前生效）。
+// 每个变更 handler 都走 beginTaskOperation/decInflight,避免与任务删除竞态(与目标/意图 CRUD 一致)。
 
 // 注入范围开关的 settings key,默认都开(GetBool 第二参数 = true)。
 const (
@@ -46,7 +46,7 @@ func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"constraints": constraintDTOs(rows)})
 }
 
-// addConstraint 人工新增一条操作约束(kind=allow|deny)。不通知 planner。
+// addConstraint 人工新增一条操作约束(kind=allow|deny)，并实时同步给 planner/运行中 worker。
 func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -82,10 +82,11 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.notifyTaskPolicyLive(t, "新增操作约束："+text)
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
 }
 
-// editConstraint 人工修改一条约束(kind + text)。不通知 planner。
+// editConstraint 人工修改一条约束(kind + text)，并实时同步给 planner/运行中 worker。
 func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -125,10 +126,11 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.notifyTaskPolicyLive(t, "修改操作约束："+text)
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(cid, 10), Kind: kind, Text: text})
 }
 
-// deleteConstraint 人工删除一条约束。不通知 planner。
+// deleteConstraint 人工删除一条约束，并实时同步给 planner/运行中 worker。
 func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -150,6 +152,7 @@ func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.notifyTaskPolicyLive(t, "删除操作约束")
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -220,6 +223,7 @@ func (s *Server) replaceProjectConstraints(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.notifyProjectConstraintsLive(pid, "项目约束已更新")
 	rows, err := s.m.PG().ListProjectConstraints(pid)
 	if err != nil {
 		writeErr(w, 500, err.Error())

@@ -24,7 +24,10 @@ type TaskScope struct {
 	Net         string `json:"net,omitempty"`
 	Value       string `json:"value,omitempty"`
 	Source      string `json:"source"`
-	Reason      string `json:"reason,omitempty"`
+	// State 是范围审批状态：approved 才进入 egress allowlist 与覆盖度分母；
+	// pending 等待人工审批；rejected 被拒绝。存量行默认 approved。
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port
@@ -76,18 +79,22 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
+	state := ts.State
+	if state == "" {
+		state = ScopeStateApproved
+	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, state)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9)
 ON CONFLICT DO NOTHING`
 	var (
 		result sql.Result
 		err    error
 	)
 	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, state)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, state)
 	}
 	if err != nil {
 		return false, err
@@ -143,11 +150,8 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	return nil
 }
 
-// AddAgentScope parses a (kind,value) pair and records it as task scope.
-// source is "agent" when called from an LLM tool, "manual" from the UI.
-// company: value = company name or id (must already exist). root_domain/subdomain:
-// value = a domain. ip/cidr: value = an IP or CIDR (bare IP → /32,/128).
-func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
+// buildAgentScope 解析并归一化一条 (kind,value) 范围但不写库。source 为空按 agent。
+func (s *AssetStore) buildAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
 	}
@@ -178,6 +182,7 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 			return ts, fmt.Errorf("company 不存在: %s（先用 list_companies 确认，或建好企业）", value)
 		}
 		ts.CompanyID = &comp.ID
+		ts.CompanyName = comp.Name
 	case "root_domain":
 		d := DomainKey(stripHostPort(value))
 		root, _ := RootDomain(d)
@@ -229,6 +234,18 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	default:
 		return ts, fmt.Errorf("不支持的 kind: %s（company/root_domain/subdomain/service/ip/cidr/icp/keyword）", kind)
 	}
+	return ts, nil
+}
+
+// AddAgentScope parses a (kind,value) pair and records it as task scope.
+// source is "agent" when called from an LLM tool, "manual" from the UI.
+// 这是不经过审批策略的兼容入口（直接 approved）；需要基线/策略判定的调用方使用 AddAgentScopeWithPolicy。
+func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
+	ts, err := s.buildAgentScope(taskID, kind, value, reason, source)
+	if err != nil {
+		return ts, err
+	}
+	ts.State = ScopeStateApproved
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
 	}
@@ -250,7 +267,7 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.state,'approved'), COALESCE(ts.reason,'')
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
 WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
@@ -262,7 +279,7 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	for rows.Next() {
 		var t TaskScope
 		var cid int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.State, &t.Reason); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
@@ -320,7 +337,7 @@ target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON ts.task_id = $1 AND (
+  JOIN task_scope ts ON ts.task_id = $1 AND COALESCE(ts.state,'approved')='approved' AND (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
@@ -342,7 +359,7 @@ tested AS (
 // task_scope + assets; expID indexes the fact anchors. Reference figure only.
 func (s *AssetStore) TaskCoverage(taskID, expID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows)
+	_ = s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`, taskID).Scan(&cov.ScopeRows)
 	rows, err := s.db.Query(`WITH `+covTargetCTE+`
 SELECT t.type, count(*) AS total,
        count(*) FILTER (WHERE t.id IN (SELECT asset_id FROM tested)) AS tested

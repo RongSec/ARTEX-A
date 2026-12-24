@@ -71,6 +71,9 @@ type QueryInput struct {
 	// non-interactive defaults (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND);
 	// see tool.ToolContext.Env.
 	BashEnv []string
+	// Sandbox, when non-nil and active, wraps Bash/PTY tool processes in the
+	// runtime-isolated execution sandbox.
+	Sandbox *tool.ExecSandbox
 
 	// Permission policy.
 	PermissionMode     permission.Mode

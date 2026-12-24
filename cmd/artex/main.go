@@ -50,6 +50,11 @@ func main() {
 }
 
 func run() int {
+	// Inside the bwrap isolated netns the sandbox command is wrapped by this
+	// same executable as a loopback TCP -> host Unix-socket egress bridge.
+	if len(os.Args) > 1 && os.Args[1] == "egress-bridge" {
+		return agent.RunEgressBridge(os.Args[2:])
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")

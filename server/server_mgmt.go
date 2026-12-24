@@ -25,6 +25,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -882,6 +883,35 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 
 // ---------- mcp ----------
 
+type mcpServerView struct {
+	*db.MCPServer
+	Breaker mcphttp.BreakerStatus `json:"breaker"`
+}
+
+func mcpBreakerConfig(m *db.MCPServer) mcphttp.BreakerConfig {
+	return mcphttp.BreakerConfig{
+		Enabled:         m.BreakerEnabled,
+		Threshold:       m.BreakerThreshold,
+		CooldownSeconds: m.BreakerCooldownSeconds,
+	}
+}
+
+func normalizeMCPBreaker(m *db.MCPServer) error {
+	if m.BreakerThreshold <= 0 {
+		m.BreakerThreshold = 2
+	}
+	if m.BreakerCooldownSeconds <= 0 {
+		m.BreakerCooldownSeconds = 300
+	}
+	if m.BreakerThreshold > 100 {
+		return fmt.Errorf("连续失败阈值需在 1-100 之间")
+	}
+	if m.BreakerCooldownSeconds > 86400 {
+		return fmt.Errorf("冷却时间需在 1-86400 秒之间")
+	}
+	return nil
+}
+
 func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -892,10 +922,18 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if ms == nil {
-		ms = []*db.MCPServer{}
+	views := make([]mcpServerView, 0, len(ms))
+	for _, m := range ms {
+		if m.BreakerThreshold <= 0 {
+			m.BreakerThreshold = 2
+		}
+		if m.BreakerCooldownSeconds <= 0 {
+			m.BreakerCooldownSeconds = 300
+		}
+		mcphttp.ConfigureBreaker(m.Name, mcpBreakerConfig(m))
+		views = append(views, mcpServerView{MCPServer: m, Breaker: mcphttp.BreakerStatusFor(m.Name)})
 	}
-	writeJSON(w, 200, map[string]any{"servers": ms})
+	writeJSON(w, 200, map[string]any{"servers": views})
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
@@ -908,12 +946,17 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if err := normalizeMCPBreaker(&m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	isNew := m.ID == 0
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	mcphttp.ConfigureBreaker(m.Name, mcpBreakerConfig(&m))
 	// On initial add, auto-discover + cache the tool list so the UI shows it right
 	// away (bounded so a slow/broken server can't hang the request). Skipped on
 	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
@@ -926,6 +969,34 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// pgResetMCPBreaker manually closes one MCP's circuit breaker (the policy stays).
+func (s *Server) pgResetMCPBreaker(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	all, err := pg.ListMCP()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	var target *db.MCPServer
+	for _, m := range all {
+		if m.ID == id {
+			target = m
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, 404, "MCP 不存在")
+		return
+	}
+	mcphttp.ConfigureBreaker(target.Name, mcpBreakerConfig(target))
+	mcphttp.ResetBreaker(target.Name)
+	writeJSON(w, 200, map[string]any{"ok": true, "breaker": mcphttp.BreakerStatusFor(target.Name)})
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
@@ -965,6 +1036,10 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "MCP 不存在")
 		return
 	}
+	// Manual refresh is an explicit probe: clear the breaker so an open circuit
+	// does not immediately fast-fail the discovery request.
+	mcphttp.ConfigureBreaker(target.Name, mcpBreakerConfig(target))
+	mcphttp.ResetBreaker(target.Name)
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {

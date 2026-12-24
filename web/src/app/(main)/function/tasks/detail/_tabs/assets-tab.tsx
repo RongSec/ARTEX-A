@@ -41,7 +41,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
-import type { Asset, NewAssetType } from "@/lib/types";
+import type { Asset, NewAssetType, TaskEgressScope } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZES = [25, 50, 100, 200];
@@ -339,6 +339,110 @@ function AddTaskAssetsSheet({
   );
 }
 
+// 允许请求范围（DNS 双解析）：测试资产创建/任务启动时自动记录当前环境 DNS +
+// 公网 DNS 的解析结果，供 egress 白名单与用户核对；解析 IP 只记录，不建成
+// 独立测试资产（避免一个域名解析出多个 IP 后重复测试）。
+export function EgressScopeCard({ data }: { data: TaskEgressScope | null }) {
+  const groups = React.useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        host: string;
+        port: number;
+        local: string[];
+        publicIPs: string[];
+        resolvedAt: string;
+      }
+    >();
+    for (const row of data?.items ?? []) {
+      const key = `${row.asset_id}|${row.host}|${row.port}`;
+      let g = map.get(key);
+      if (!g) {
+        g = {
+          key,
+          label: row.asset_label || row.asset_value || `#${row.asset_id}`,
+          host: row.host,
+          port: row.port,
+          local: [],
+          publicIPs: [],
+          resolvedAt: row.resolved_at,
+        };
+        map.set(key, g);
+      }
+      if (row.source === "public") {
+        if (!g.publicIPs.includes(row.ip)) g.publicIPs.push(row.ip);
+      } else if (!g.local.includes(row.ip)) {
+        g.local.push(row.ip);
+      }
+      if (row.resolved_at > g.resolvedAt) g.resolvedAt = row.resolved_at;
+    }
+    return Array.from(map.values());
+  }, [data]);
+
+  const statusText = !data
+    ? "加载中"
+    : !data.master_enabled
+      ? "蜜罐总开关关闭"
+      : data.egress_allowlist_enabled
+        ? "egress 强制启用"
+        : "总开关开 · egress 未启用";
+  const statusVariant = !data || !data.master_enabled ? "outline" : data.egress_allowlist_enabled ? "default" : "secondary";
+
+  return (
+    <Card className="py-0">
+      <CardContent className="space-y-2.5 p-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-sm font-medium">允许请求范围（DNS 双解析）</div>
+            <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+              资产入库与任务启动时用当前环境 DNS + 公网 DNS 分别解析，结果记录在此并自动纳入 egress 白名单；解析出的 IP 只作为允许请求范围，不新增测试资产。
+            </p>
+          </div>
+          <Badge variant={statusVariant} className="text-[10px]">{statusText}</Badge>
+        </div>
+        {groups.length === 0 ? (
+          <div className="rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+            暂无解析记录：任务创建/启动或手动新增测试资产后自动解析；若域名为内网专有，公网 DNS 可能无结果，仍会记录当前环境 DNS 结果。
+          </div>
+        ) : (
+          <div className="max-h-56 overflow-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="h-8 text-xs">资产</TableHead>
+                  <TableHead className="h-8 text-xs">主机:端口</TableHead>
+                  <TableHead className="h-8 text-xs">当前环境 DNS</TableHead>
+                  <TableHead className="h-8 text-xs">公网 DNS</TableHead>
+                  <TableHead className="h-8 text-xs">最近解析</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {groups.map((g) => (
+                  <TableRow key={g.key}>
+                    <TableCell className="max-w-52 truncate py-1.5 text-xs" title={g.label}>{g.label}</TableCell>
+                    <TableCell className="py-1.5 font-mono text-xs">{g.host}{g.port > 0 ? `:${g.port}` : ""}</TableCell>
+                    <TableCell className="py-1.5 font-mono text-xs">{g.local.length ? g.local.join(", ") : <span className="text-muted-foreground">—</span>}</TableCell>
+                    <TableCell className="py-1.5 font-mono text-xs">{g.publicIPs.length ? g.publicIPs.join(", ") : <span className="text-muted-foreground">—</span>}</TableCell>
+                    <TableCell className="whitespace-nowrap py-1.5 text-xs text-muted-foreground">
+                      {g.resolvedAt ? new Date(g.resolvedAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        <div className="text-[11px] leading-relaxed text-muted-foreground">
+          <span>公网 DNS：{data?.public_dns?.length ? data.public_dns.join("、") : "223.5.5.5:53 等"}；外网白名单（egress）：</span>
+          <span className="font-mono">{data?.extra_allowlist?.trim() ? data.extra_allowlist.replace(/\s+/g, " ") : "未配置"}</span>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function AssetsTab({ taskId }: { taskId: string }) {
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -355,7 +459,25 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
   const assetsRequestRef = React.useRef(0);
+  const [egressScope, setEgressScope] = React.useState<TaskEgressScope | null>(null);
   const dslMode = query.trim() !== "";
+
+  React.useEffect(() => {
+    let active = true;
+    const load = () =>
+      api
+        .taskEgressScope(taskId)
+        .then((d) => {
+          if (active) setEgressScope(d);
+        })
+        .catch(() => {});
+    void load();
+    const timer = setInterval(() => void load(), 10_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [taskId]);
 
   React.useEffect(() => {
     setPage(0);
@@ -485,6 +607,8 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           新增测试资产
         </Button>
       </div>
+
+      <EgressScopeCard data={egressScope} />
 
       <Tabs
         value={tab}

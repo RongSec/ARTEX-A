@@ -52,6 +52,16 @@ export interface Task {
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
   auto_report?: boolean; // R5: 完成后自动生成任务级报告（默认关）
   project_id?: number; // artex-hs 项目归属；缺省=无项目（原版任务零感知）
+  // 蜜罐对抗模式与任务级硬预算（v0.4.48）。
+  scope_enforce?: boolean; // 任务级范围硬边界开关（历史字段）
+  honeypot_mode?: "off" | "standard" | "strict" | string;
+  /** 任务级运行时沙箱/egress 开关（r37 起与 honeypot_mode 解耦，各管各的）。 */
+  sandbox_enabled?: boolean;
+  timeout_seconds?: number;
+  max_total_tokens?: number;
+  budget_exhausted_reason?: string;
+  budget_exempt?: boolean;
+  contained?: boolean;
 }
 
 export interface TaskCategory {
@@ -85,6 +95,8 @@ export interface DeleteTaskOptions {
   delete_assets: boolean;
   delete_traffic: boolean;
   delete_files: boolean;
+  // 沙箱销毁前归档的只读隔离快照目录（data/audit/sandbox/task-<id>/）。
+  delete_sandbox_snapshots: boolean;
   delete_findings: boolean;
   delete_llm_records: boolean;
   // 任务情报表 + 阅读者勾连/下钻记录（task_intel / task_intel_links / reader_drills）。
@@ -100,6 +112,171 @@ export interface DeleteTaskOptions {
 /** 删除项目：五个清理开关与任务删除同义；delete_tasks=true 时连旗下任务一起删。 */
 export interface DeleteProjectOptions extends DeleteTaskOptions {
   delete_tasks: boolean;
+}
+
+// ---- 蜜罐对抗（v0.4.48） ----
+
+export interface HoneypotBudgetConfig {
+  timeout_seconds: number;
+  max_total_tokens: number;
+}
+
+export interface HoneypotPolicy {
+  enabled: boolean;
+  wall_clock_enabled: boolean;
+  budget: HoneypotBudgetConfig;
+  target_retry: {
+    enabled: boolean;
+    max_retries: number;
+    retry_after_cap_seconds: number;
+    methods: string[];
+    host_cooldown_seconds: number;
+  };
+  scope: {
+    auto_approve: "all" | "covered" | "off" | string;
+    auto_approve_baseline?: boolean;
+    max_violations: number;
+    pause_on_max_violations: boolean;
+  };
+  circuit: {
+    enabled: boolean;
+    window_seconds: number;
+    recovery_schedule_minutes: number[];
+  };
+  sandbox: {
+    runtime_enabled: boolean;
+    granularity: "task" | "intent" | string;
+    destroy_on_terminal: boolean;
+    retention_minutes: number;
+        network_egress_allowlist: boolean;
+  };
+  /** egress 外网白名单（逗号/换行分隔；支持 host、host:port、*.domain；含包源与漏洞情报等工具站） */
+  network_egress_extra_allowlist?: string;
+  updated_at?: string;
+}
+
+/** 任务资产的双 DNS 解析记录（允许请求范围模块）。 */
+export interface TaskEgressResolution {
+  id: number;
+  asset_id: number;
+  task_id: number;
+  host: string;
+  port: number;
+  ip: string;
+  source: "local" | "public" | string;
+  resolver: string;
+  resolved_at: string;
+  asset_type?: string;
+  asset_value?: string;
+  asset_label?: string;
+}
+
+export interface TaskEgressScope {
+  task_id: number;
+  items: TaskEgressResolution[];
+  public_dns?: string[];
+  extra_allowlist?: string;
+  master_enabled?: boolean;
+  egress_allowlist_enabled?: boolean;
+}
+
+export interface HoneypotBaselineItem {
+  key: string;
+  title: string;
+  readonly: boolean;
+  enabled: boolean;
+  detail: string;
+}
+
+export interface HoneypotSandboxStep {
+  phase: string;
+  title: string;
+  detail: string;
+  status: string;
+}
+
+export interface HoneypotTaskUsage {
+  intents: number;
+  running_intents: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  /** 总 Token = input_tokens + output_tokens（input_tokens 已含 cache_read/cache_write，不重复相加） */
+  total_tokens: number;
+  target_requests: number;
+  findings: number;
+  last_activity_unix: number;
+}
+
+export interface HoneypotTaskRow {
+  id: string;
+  exploration_id: number;
+  name: string;
+  description: string;
+  project_id?: number;
+  project_name?: string;
+  status: string;
+  paused: boolean;
+  queued: boolean;
+  contained?: boolean;
+  budget_exempt?: boolean;
+  scope_enforce: boolean;
+  honeypot_mode: string;
+  configured: HoneypotBudgetConfig;
+  effective: HoneypotBudgetConfig;
+  usage: HoneypotTaskUsage;
+  budget_exhausted_reason?: string;
+}
+
+export interface HoneypotEvent {
+  id: number;
+  task_id?: number;
+  kind: string;
+  message: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface HoneypotOverview {
+  policy: HoneypotPolicy;
+  baseline: HoneypotBaselineItem[];
+  sandbox_plan: HoneypotSandboxStep[];
+  sandbox_runtime?: {
+    runtime: string;
+    available: boolean;
+    binary?: string;
+    detail?: string;
+  };
+  tasks: HoneypotTaskRow[];
+  total: number;
+  summary: {
+    tasks_total: number;
+    running: number;
+    paused: number;
+    contained?: number;
+    honeypot_tasks: number;
+    budget_exhausted: number;
+    total_tokens: number;
+    target_requests: number;
+  };
+  events: HoneypotEvent[];
+}
+
+export interface HoneypotEventPage {
+  events: HoneypotEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DashboardSummary {
+  status_counts: Record<string, number>;
+  task_total: number;
+  recent_tasks: Task[];
+  findings_total: number;
+  findings_by_severity: { critical: number; high: number; medium: number; low: number };
+  recent_findings: Finding[];
+  generated_at?: string;
 }
 
 export interface DeleteProjectResult {
@@ -122,6 +299,7 @@ export interface DeleteTaskResult {
   graph_index_deleted: number;
   graph_events_deleted: number;
   snapshots_deleted: number;
+  sandbox_snapshot_dirs_deleted?: number;
   cleanup_warning?: string;
 }
 
@@ -400,13 +578,15 @@ export interface WorkspaceFile {
 export interface TaskScopeRow {
   id: number;
   task_id: number;
-  kind: "company" | "root_domain" | "subdomain" | "ip" | "cidr" | "icp" | "keyword";
+  kind: "company" | "root_domain" | "subdomain" | "service" | "ip" | "cidr" | "icp" | "keyword";
   company_id?: number;
   company_name?: string; // 后端 JOIN companies 解析，仅 kind=company 有值
   domain?: string;
   net?: string;
   value?: string;
   source: "auto" | "agent" | "manual";
+  /** 审批状态：只有 approved 进入 egress allowlist 与覆盖度分母。 */
+  state?: "approved" | "pending" | "rejected" | string;
   reason?: string;
 }
 
@@ -456,6 +636,28 @@ export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "
 export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
 export type ExploreRel = "spawns" | "derived_from" | "yields" | "proves" | "covers";
+
+export interface TaskOverviewSummary {
+  intents: {
+    total: number;
+    open: number;
+    running: number;
+    blocked: number;
+    running_items: TaskNode[];
+    blocked_items: TaskNode[];
+  };
+  findings: {
+    total: number;
+    recent: {
+      id: number | string;
+      name: string;
+      vulnclass: string;
+      severity: string;
+      summary: string;
+      created_at: string;
+    }[];
+  };
+}
 
 export interface TaskNode {
   id: string;
@@ -1316,6 +1518,21 @@ export interface AgentDetail {
 }
 
 // ---- MCP ----
+export interface MCPBreakerStatus {
+  enabled: boolean;
+  state: "disabled" | "closed" | "open" | "half_open";
+  threshold: number;
+  cooldown_seconds: number;
+  failures: number;
+  trips: number;
+  open_until?: string;
+  retry_after_seconds?: number;
+  probing?: boolean;
+  last_error?: string;
+  last_failure_at?: string;
+  last_success_at?: string;
+}
+
 export interface MCPServer {
   id: number;
   name: string;
@@ -1326,6 +1543,10 @@ export interface MCPServer {
   url?: string;
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
+  breaker_enabled?: boolean;
+  breaker_threshold?: number;
+  breaker_cooldown_seconds?: number;
+  breaker?: MCPBreakerStatus;
   tools?: string[]; // mcp_tools_cache (names only, for the count)
 }
 
@@ -1805,6 +2026,14 @@ export interface Project {
   reader_enabled: boolean; // V6-DUAL 跨项目阅读开关：跨项目聚合/来源校验/注入。与 observer_enabled 互相独立
   // 阅读者可视性：本项目的任务是否允许被别的项目读到（改它会级联改任务）
   reader_visible: boolean;
+  /** 项目默认范围硬边界开关：新建/批量下发的任务默认继承，任务级可单独覆盖。 */
+  scope_enforce?: boolean;
+  /** 项目默认运行时沙箱/egress 开关：新建/批量/同步新增任务默认继承，与蜜罐模式独立。 */
+  sandbox_enabled?: boolean;
+  /** 项目级蜜罐命令对抗开关（off/standard/strict），与沙箱独立。 */
+  honeypot_mode?: "off" | "standard" | "strict" | string;
+  /** 项目默认墙钟硬上限开关：新建/批量/同步新增任务默认继承，跟随蜜罐对抗全局预算。 */
+  wall_clock_enabled?: boolean;
   /** 项目默认任务模板（task_templates.id）；null=未预设。批量下发时自动带出。 */
   task_template_id: number | null;
   /** 项目默认测试资产（一行一个的原始文本）；批量下发时作为默认值带出。 */

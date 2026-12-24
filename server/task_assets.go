@@ -55,6 +55,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		task.Notify()
+		s.refreshTaskAssetResolutionsAsync(taskID)
 		writeJSON(w, http.StatusOK, mutation)
 		return
 	}
@@ -64,6 +65,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.Notify()
+	s.refreshTaskAssetResolutionsAsync(taskID)
 	writeJSON(w, http.StatusOK, mutation)
 }
 

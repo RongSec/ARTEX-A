@@ -101,14 +101,20 @@ func TestOpenAIPerRequestThinkingOverride(t *testing.T) {
 	// (this test only inspects the request body, so give it minimal content).
 	stub := sse(`data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}`, ``, `data: [DONE]`, ``)
 	req := CompletionRequest{Thinking: "disabled", Messages: []Message{UserText("hi")}}
-	_, m := captureReq(t, Config{Format: FormatOpenAI, ThinkingType: "enabled"}, req, stub)
+	raw, m := captureReq(t, Config{Format: FormatOpenAI, ThinkingType: "enabled", ReasoningEffort: "high"}, req, stub)
 	if thinkingType(m) != "disabled" {
 		t.Fatalf("override should force disabled, got %q", thinkingType(m))
 	}
+	if strings.Contains(raw, "reasoning_effort") {
+		t.Fatalf("per-request disabled must not send reasoning_effort, body=%s", raw)
+	}
 	// Empty override inherits config.
 	req2 := CompletionRequest{Messages: []Message{UserText("hi")}}
-	_, m2 := captureReq(t, Config{Format: FormatOpenAI, ThinkingType: "enabled"}, req2, stub)
+	_, m2 := captureReq(t, Config{Format: FormatOpenAI, ThinkingType: "enabled", ReasoningEffort: "high"}, req2, stub)
 	if thinkingType(m2) != "enabled" {
 		t.Fatalf("empty override should inherit config, got %q", thinkingType(m2))
+	}
+	if _, ok := m2["reasoning_effort"]; !ok {
+		t.Fatal("config reasoning_effort should still be sent when override is empty")
 	}
 }

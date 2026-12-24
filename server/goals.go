@@ -54,6 +54,11 @@ func (s *Server) seedTaskAssets(t *Task, creds []TaskCredentialInput, targets []
 	for _, target := range credentialTargets(creds) {
 		s.seedWithAuth(t, target, authItemsFor(creds, target))
 	}
+	// 资产入库后登记当前环境 DNS + 公网 DNS 解析结果到「允许请求范围」，
+	// 只记录 IP，不把解析 IP 建成独立资产（避免同一目标被重复测试）。
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
+		s.refreshTaskAssetResolutionsAsync(id)
+	}
 }
 
 func (s *Server) launchTaskWithCredentials(t *Task, seedText string, seedFirstIntent bool, creds []TaskCredentialInput, targets []string) {
@@ -100,8 +105,21 @@ func classifyTarget(raw string) (kind, value string) {
 	if net.ParseIP(v) != nil {
 		return "ip", v
 	}
+	// host:port（无 scheme）：规范化为 http(s)://host:port 的 service 资产，
+	// 保留端口用于 egress/范围硬边界的端口绑定；否则会被误判成带冒号的域名。
+	if h, p, err := net.SplitHostPort(v); err == nil && h != "" {
+		if port, perr := strconv.Atoi(p); perr == nil && port > 0 && port <= 65535 {
+			if looksLikeDomainHost(h) {
+				scheme := "http"
+				if port == 443 {
+					scheme = "https"
+				}
+				return "service", scheme + "://" + v
+			}
+		}
+	}
 	if strings.Contains(v, "/") && strings.Contains(v, ":") {
-		return "", "" // 网段/带端口但不带协议的写法，资产表没有对应类型
+		return "", "" // 网段/带路径的复杂写法，资产表没有对应类型
 	}
 	if strings.Contains(v, ".") && !strings.ContainsAny(v, " /\\") {
 		if strings.Count(strings.Trim(v, "."), ".") >= 2 {
@@ -110,6 +128,14 @@ func classifyTarget(raw string) (kind, value string) {
 		return "root_domain", v
 	}
 	return "", ""
+}
+
+func looksLikeDomainHost(h string) bool {
+	h = strings.Trim(h, "[]")
+	if net.ParseIP(h) != nil {
+		return true
+	}
+	return strings.Contains(h, ".") && !strings.ContainsAny(h, " /\\:")
 }
 
 // seedTargetAsset 把「创建任务时用户填的一条资产」原样登记到该任务名下。
@@ -353,6 +379,9 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
+		s.refreshTaskAssetResolutionsAsync(id)
+	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
@@ -525,6 +554,9 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		as = s.m.Assets()
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	// r37：目标拆解第 0 轮抽取的范围按 manual（人工声明）直接 approved 并进入基线；
+	// 沙箱/egress 只采信 approved 范围，pending/rejected 不生效。
+	// 旧版此处对蜜罐任务禁用范围抽取，会导致解耦后“开沙箱+关蜜罐”或新任务基线缺项，已移除。
 	// 模板已预置目标：第 0 轮降级为「仅范围」——目标不再重拆（避免模型漂移与重复
 	// goal 节点），但仍要按实际资产登记范围，否则覆盖度分母会缺。
 	if preset, _ := t.Store.ListByKind(db.KindGoal, 1); len(preset) > 0 {

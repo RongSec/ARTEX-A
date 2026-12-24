@@ -362,6 +362,11 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 	if intentID > 0 {
 		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
 	}
+	// 已销毁的意图工作区会留下指向历史快照的只读 symlink；重跑同一意图必须
+	// 先移除 symlink 再建全新可写沙箱，绝不能跟随 symlink 把旧快照当工作区。
+	if st, err := os.Lstat(dir); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(dir)
+	}
 	_ = os.MkdirAll(dir, 0o755)
 	return dir
 }
@@ -374,7 +379,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + untrustedInputSpec() + specialSurfaceSpec() + artifactDiscoverySpec()
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + snapshotHistorySpec(dataDir) + untrustedInputSpec() + untrustedOutputGuidance + specialSurfaceSpec() + artifactDiscoverySpec()
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -483,6 +488,11 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	// 暂停/取消可能在 worker 被领走之后、真正进入 execute 之前发生；先检查
+	// ctx，避免已暂停的任务继续建目录/建沙箱（2026-12-24 暂停竞态修复）。
+	if err := ctx.Err(); err != nil {
+		return "", WriteCounts{}, err
+	}
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetReproEnricher(w.reproEnricher)
@@ -510,10 +520,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
-	tsx.SetOwnerNode(intent.ID)                      // assets this worker discovers anchor to its intent → visible to the task
-	tsx.SetEnrich(enr)                               // async DNS/HTTP auto-completion for assets this worker writes
-	tsx.SetNotifyFinding(notifyFinding)              // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
-	tsx.SetShellGate(shellGateFor(ts))               // prove_goal 的 shell 目标校验（T03，查库抖动宁放过）
+	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
+	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
+	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetShellGate(shellGateFor(ts))  // prove_goal 的 shell 目标校验（T03，查库抖动宁放过）
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -532,13 +542,37 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 与 planner「态势块放 user turn」分叉是有意的：planner 本身是产意图的那个、没有单一 mandate，
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
+	if err := ctx.Err(); err != nil {
+		return "", WriteCounts{}, err
+	}
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	// 可调整生命周期的运行时隔离沙箱：按任务/意图粒度套 bwrap；启用了但运行时
+	// 缺失时 fail-closed（返回错误，不回退宿主机共享执行）。
+	if err := ctx.Err(); err != nil {
+		return "", WriteCounts{}, err
+	}
+	runSandbox, sandboxCfg, sbErr := newRunSandbox(taskID, intent.ID, w.workDir, runDir, proxyEnv(w.proxyAddr, w.proxyCACert))
+	if sbErr != nil {
+		return "", WriteCounts{}, sbErr
+	}
+	// 沙箱一旦创建就立刻挂 defer：后续任何提前返回/取消都不会遗留沙箱与 egress 代理。
+	// finishRunSandbox 对 intent 粒度执行快照+销毁+软链，对 task 粒度只关闭代理不删目录
+	// （task 粒度工作区由任务终态 sweeper 归档，见 sandbox.go 注释）。
+	if runSandbox != nil {
+		defer finishRunSandbox(w.workDir, taskID, intent.ID, runDir, runSandbox, sandboxCfg)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", WriteCounts{}, err
+	}
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overviewData := tsx.graphOverviewData()
 	overview := renderWorkerGraphOverview(overviewData)
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	if g := honeypotGuidanceForTask(taskID); g != "" {
+		sysBody += g
+	}
 	// 只有本任务确实采纳过参考任务时才解释 ask_reader，避免给没有 refs 的
 	// worker 灌输一个永远报“不在采纳列表”的工具。
 	if _, ok := overviewData["reader_refs"]; ok {
@@ -555,13 +589,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				if b, err := json.Marshal(assets); err == nil {
 					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
 				}
-				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
-				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
-				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
-				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
+				// 意图明确针对的这些资产 → 基线内自动纳入任务已批准范围（同 root domain /
+				// 基线已声明 IP/CIDR，精确 host/URL/IP）；超基线不扩范围，由 planner 走
+				// add_task_scope 策略审批。资产覆盖度关闭时不再累积测试范围(分母)。
 				if coverageEnabled {
 					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+						_, _, _, _ = as.AddAutoScopeIfBaseline(taskID, a.Type, a.Domain, a.URL, a.IP)
 					}
 				}
 			}
@@ -602,6 +635,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
 		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
+		Sandbox:    runSandbox,
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
@@ -646,6 +680,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
+	// s.Close 释放后台任务管理器；finishRunSandbox 已在沙箱创建后立即 defer 注册，
+	// 这里注册的 s.Close 为 LIFO 先执行，保证后台进程先收尾再快照/销毁沙箱。
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
 	// Resume prior conversation if this intent was paused/blocked/exhausted and is

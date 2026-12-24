@@ -37,6 +37,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { isTaskContained } from "@/lib/task-order";
 import type { LLMProfile, Task } from "@/lib/types";
 import { TaskIntelView } from "@/app/(main)/function/facts/_components/facts-panel";
 
@@ -45,6 +46,7 @@ import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
+import { HoneypotTab } from "./_tabs/honeypot-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
@@ -55,6 +57,7 @@ import { ThirdPartyTab } from "./_tabs/thirdparty-tab";
 const TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "honeypot", label: "蜜罐对抗" },
   { value: "summary", label: "总结" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
@@ -232,7 +235,8 @@ function TaskDetailInner() {
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
+    const load = () => {
+      if (document.hidden) return;
       api
         .interceptTask(id)
         .then((rows) => {
@@ -241,6 +245,7 @@ function TaskDetailInner() {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
+    };
     void load();
     const t = setInterval(load, 5000);
     return () => {
@@ -251,7 +256,7 @@ function TaskDetailInner() {
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
+    if (taskLoadInFlight.current === id || document.hidden) return;
     taskLoadInFlight.current = id;
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
@@ -343,6 +348,7 @@ function TaskDetailInner() {
 
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const contained = isTaskContained(task);
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
@@ -421,7 +427,11 @@ function TaskDetailInner() {
             </TooltipContent>
           </Tooltip>
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          <StatusBadge
+            domain={terminal || contained ? "task" : "engine"}
+            value={terminal ? task.status : contained ? "contained" : engineMode}
+            dot
+          />
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
@@ -477,6 +487,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="honeypot" className="mt-0">
+          <HoneypotTab task={task} onUpdated={load} />
         </TabsContent>
         <TabsContent value="summary" className="mt-0">
           <TaskIntelView taskId={id} />

@@ -35,6 +35,8 @@ var (
 	// 的任务一并停下；项目继续时只恢复带 paused_by_project 标记的任务。
 	AbortPausedByProject = cause("paused_by_project", "项目暂停了任务",
 		"项目被暂停（POST /api/projects/{id}/pause），其正在运行的任务一并暂停。项目继续后会自动恢复；本次运行中未完成的意图退回 frontier(open) 重新执行")
+	AbortPausedByBudget = cause("paused_by_budget", "硬预算耗尽暂停了任务",
+		"任务超过硬预算（总 Token 达到硬上限），系统自动暂停了任务并取消本次 Planner/Worker 运行；运行中的意图会退回 frontier(open)，调整预算上限或设置预算豁免后可恢复继续")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
 		"任务正在删除（DELETE /api/tasks/{id}），删除屏障已取消该任务正在运行的 Planner、Worker 和主 Agent；本次运行结果不会再被使用")
 	AbortPausedOnReload = cause("paused_on_reload", "后端恢复了任务的暂停状态",

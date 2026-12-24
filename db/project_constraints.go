@@ -43,6 +43,7 @@ ORDER BY (kind='deny'), id`, projectID)
 // 返回同步到任务的约束行数（用于接口回执）。
 func (d *DB) ReplaceProjectConstraints(projectID int64, items []ConstraintInput) (int, error) {
 	clean := make([]ConstraintInput, 0, len(items))
+	seen := make(map[string]bool, len(items))
 	for _, it := range items {
 		kind := strings.TrimSpace(strings.ToLower(it.Kind))
 		text := strings.TrimSpace(it.Text)
@@ -52,6 +53,11 @@ func (d *DB) ReplaceProjectConstraints(projectID int64, items []ConstraintInput)
 		if text == "" {
 			return 0, fmt.Errorf("约束内容不能为空")
 		}
+		key := kind + "\x00" + text
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		clean = append(clean, ConstraintInput{Kind: kind, Text: text})
 	}
 	tx, err := d.Begin()
@@ -59,6 +65,26 @@ func (d *DB) ReplaceProjectConstraints(projectID int64, items []ConstraintInput)
 		return 0, err
 	}
 	defer tx.Rollback()
+	// 先记下旧的项目约束：稍后清理任务里与旧项目约束同文的 template 副本，
+	// 否则项目改了约束后，旧模板副本会作为「叠加项」永久留在任务里。
+	oldRows, err := tx.Query(`SELECT kind, text FROM project_constraints WHERE project_id=$1`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	var oldKinds, oldTexts []string
+	for oldRows.Next() {
+		var k, t string
+		if err := oldRows.Scan(&k, &t); err != nil {
+			oldRows.Close()
+			return 0, err
+		}
+		oldKinds = append(oldKinds, k)
+		oldTexts = append(oldTexts, t)
+	}
+	oldRows.Close()
+	if err := oldRows.Err(); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(`DELETE FROM project_constraints WHERE project_id=$1`, projectID); err != nil {
 		return 0, err
 	}
@@ -90,21 +116,38 @@ WHERE project_id=$1 AND deleted_at IS NULL`, projectID)
 	}
 	synced := 0
 	for _, eid := range exps {
-		// 只清项目来源副本；任务自己/拆解器抽的 human 约束不动。
-		if _, err := tx.Exec(`DELETE FROM task_constraints
+		// 删旧副本：origin='project' 全部清掉；另外把「与旧项目约束同文的
+		// origin='template' 副本」也清掉（历史版本模板复制未去重，且项目改约束后
+		// 这些模板副本会变成陈旧叠加项）。任务自己/拆解器抽的 human/goals 不动。
+		if len(oldKinds) > 0 {
+			if _, err := tx.Exec(`
+DELETE FROM task_constraints c
+WHERE c.exploration_id=$1
+  AND (
+    c.origin='project'
+    OR (
+      c.origin='template'
+      AND EXISTS (
+        SELECT 1 FROM unnest($2::text[], $3::text[]) AS o(kind, text)
+        WHERE o.kind=c.kind AND o.text=c.text
+      )
+    )
+  )`, eid, oldKinds, oldTexts); err != nil {
+				return 0, err
+			}
+		} else {
+			if _, err := tx.Exec(`DELETE FROM task_constraints
 WHERE exploration_id=$1 AND origin='project'`, eid); err != nil {
-			return 0, err
+				return 0, err
+			}
 		}
 		res, err := tx.Exec(`
 INSERT INTO task_constraints(exploration_id, kind, text, origin)
 SELECT $1, p.kind, p.text, 'project'
 FROM project_constraints p
 WHERE p.project_id=$2
-  AND NOT EXISTS (
-    SELECT 1 FROM task_constraints c
-    WHERE c.exploration_id=$1 AND c.kind=p.kind AND c.text=p.text
-  )
-ORDER BY (p.kind='deny'), p.id`, eid, projectID)
+ORDER BY (p.kind='deny'), p.id
+ON CONFLICT (exploration_id, kind, text) DO NOTHING`, eid, projectID)
 		if err != nil {
 			return 0, err
 		}
@@ -123,14 +166,11 @@ ORDER BY (p.kind='deny'), p.id`, eid, projectID)
 func (d *DB) CopyProjectConstraintsToTask(projectID, explorationID int64) (int, error) {
 	res, err := d.Exec(`
 INSERT INTO task_constraints(exploration_id, kind, text, origin)
-SELECT $2, kind, text, 'project'
+SELECT $2, p.kind, p.text, 'project'
 FROM project_constraints p
 WHERE p.project_id=$1
-  AND NOT EXISTS (
-    SELECT 1 FROM task_constraints c
-    WHERE c.exploration_id=$2 AND c.kind=p.kind AND c.text=p.text
-  )
-ORDER BY (kind='deny'), id`, projectID, explorationID)
+ORDER BY (p.kind='deny'), p.id
+ON CONFLICT (exploration_id, kind, text) DO NOTHING`, projectID, explorationID)
 	if err != nil {
 		return 0, err
 	}
@@ -153,10 +193,8 @@ func (d *DB) InsertTaskConstraints(explorationID int64, items []ConstraintInput)
 		}
 		res, err := d.Exec(`
 INSERT INTO task_constraints(exploration_id, kind, text, origin)
-SELECT $1,$2,$3,'human'
-WHERE NOT EXISTS (
-  SELECT 1 FROM task_constraints WHERE exploration_id=$1 AND kind=$2 AND text=$3
-)`, explorationID, kind, text)
+VALUES ($1,$2,$3,'human')
+ON CONFLICT (exploration_id, kind, text) DO NOTHING`, explorationID, kind, text)
 		if err != nil {
 			return n, err
 		}

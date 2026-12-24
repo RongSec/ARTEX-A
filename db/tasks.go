@@ -61,6 +61,18 @@ type Task struct {
 	// ReaderVisible 是任务级的【阅读者可视性】覆盖（默认跟随项目开关；
 	// 改项目会连带写一遍本列）。
 	ReaderVisible bool `json:"reader_visible"`
+	// 蜜罐对抗模式与任务级硬预算（v0.4.48）。timeout_seconds 复用为墙钟上限。
+	// ScopeEnforce 是任务级「范围硬边界」开关（独立于 honeypot_mode）。
+	ScopeEnforce bool   `json:"scope_enforce"`
+	HoneypotMode string `json:"honeypot_mode"`
+	// SandboxEnabled 是任务级运行时沙箱/egress 开关（r37 起独立于 honeypot_mode）。
+	SandboxEnabled        bool   `json:"sandbox_enabled"`
+	MaxIntents            int    `json:"max_intents"`
+	MaxTotalTokens        int64  `json:"max_total_tokens"` // stored in legacy max_input_tokens column; now total tokens (input+output)
+	MaxTargetRequests     int    `json:"max_target_requests"`
+	MaxNoProgressSeconds  int    `json:"max_no_progress_seconds"`
+	BudgetExhaustedReason string `json:"budget_exhausted_reason,omitempty"`
+	BudgetExempt          bool   `json:"budget_exempt,omitempty"`
 }
 
 // ErrTaskProjectNotFound 拒绝把任务挂到不存在的项目 id 上（T05）。
@@ -209,6 +221,16 @@ type TaskCreateOptions struct {
 	AutoReport bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	// ScopeEnforce 是任务级范围硬边界开关；nil=按旧兼容（蜜罐模式非 off 则开启）。
+	ScopeEnforce *bool
+	// 蜜罐对抗模式与硬预算（0=使用蜜罐政策默认值，负值归一为 0）。
+	HoneypotMode string
+	// SandboxEnabled 独立控制运行时沙箱 + egress；nil=旧兼容（honeypot_mode 非 off 即开启）。
+	SandboxEnabled       *bool
+	MaxIntents           int
+	MaxTotalTokens       int64
+	MaxTargetRequests    int
+	MaxNoProgressSeconds int
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -259,6 +281,29 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
 	}
+	if opts.MaxIntents < 0 {
+		opts.MaxIntents = 0
+	}
+	if opts.MaxTotalTokens < 0 {
+		opts.MaxTotalTokens = 0
+	}
+	if opts.MaxTargetRequests < 0 {
+		opts.MaxTargetRequests = 0
+	}
+	if opts.MaxNoProgressSeconds < 0 {
+		opts.MaxNoProgressSeconds = 0
+	}
+	if opts.HoneypotMode == "" {
+		opts.HoneypotMode = "off"
+	}
+	scopeEnforce := opts.HoneypotMode != "off"
+	if opts.ScopeEnforce != nil {
+		scopeEnforce = *opts.ScopeEnforce
+	}
+	sandboxEnabled := opts.HoneypotMode != "off"
+	if opts.SandboxEnabled != nil {
+		sandboxEnabled = *opts.SandboxEnabled
+	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
 	var categoryName string
@@ -287,13 +332,15 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled, AutoReport: opts.AutoReport,
+		CoverageEnabled: coverageEnabled, AutoReport: opts.AutoReport, ScopeEnforce: scopeEnforce,
+		HoneypotMode: opts.HoneypotMode, SandboxEnabled: sandboxEnabled, MaxIntents: opts.MaxIntents, MaxTotalTokens: opts.MaxTotalTokens,
+		MaxTargetRequests: opts.MaxTargetRequests, MaxNoProgressSeconds: opts.MaxNoProgressSeconds,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(project_id, name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_report, reader_visible)
+INSERT INTO tasks(project_id, name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_report, reader_visible, scope_enforce, honeypot_mode, sandbox_enabled, max_intents, max_input_tokens, max_target_requests, max_no_progress_seconds)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,
-        COALESCE((SELECT reader_visible FROM projects WHERE id=$1), false))
-RETURNING id, status, paused, created_at, reader_visible`, opts.ProjectID, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AutoReport).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt, &t.ReaderVisible); err != nil {
+        COALESCE((SELECT reader_visible FROM projects WHERE id=$1), false), $12, $13,$14,$15,$16,$17,$18)
+RETURNING id, status, paused, created_at, reader_visible`, opts.ProjectID, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AutoReport, scopeEnforce, opts.HoneypotMode, sandboxEnabled, opts.MaxIntents, opts.MaxTotalTokens, opts.MaxTargetRequests, opts.MaxNoProgressSeconds).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt, &t.ReaderVisible); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -409,11 +456,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, project_id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), COALESCE(reader_visible,false), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), COALESCE(reader_visible,false), first_run_at, deadline_at, COALESCE(scope_enforce, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(honeypot_mode,'off'), COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(max_intents,0), COALESCE(max_input_tokens,0), COALESCE(max_target_requests,0), COALESCE(max_no_progress_seconds,0), COALESCE(budget_exhausted_reason,''), COALESCE(budget_exempt,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.ReaderVisible, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.ReaderVisible, &t.FirstRunAt, &t.DeadlineAt, &t.ScopeEnforce, &t.HoneypotMode, &t.SandboxEnabled, &t.MaxIntents, &t.MaxTotalTokens, &t.MaxTargetRequests, &t.MaxNoProgressSeconds, &t.BudgetExhaustedReason, &t.BudgetExempt); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil

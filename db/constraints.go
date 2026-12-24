@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -38,7 +40,10 @@ ORDER BY (kind='deny'), id`, s.expID)
 	return out, rows.Err()
 }
 
-// AddConstraint inserts one constraint (kind must be allow|deny) and returns its id.
+// AddConstraint inserts one constraint (kind must be allow|deny) and returns its
+// id. Duplicate (kind,text) in the same task is idempotent: the existing row's
+// id is returned instead of stacking another copy (project/template/human
+// copies of the same boundary must stay a single line in prompts and UI).
 func (s *ExplorationStore) AddConstraint(kind, text, origin string) (int64, error) {
 	if kind != "allow" && kind != "deny" {
 		return 0, fmt.Errorf("kind 必须是 allow 或 deny")
@@ -49,7 +54,15 @@ func (s *ExplorationStore) AddConstraint(kind, text, origin string) (int64, erro
 	var id int64
 	err := s.db.QueryRow(`
 INSERT INTO task_constraints(exploration_id, kind, text, origin)
-VALUES ($1, $2, $3, $4) RETURNING id`, s.expID, kind, text, origin).Scan(&id)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (exploration_id, kind, text) DO NOTHING
+RETURNING id`, s.expID, kind, text, origin).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRow(`
+SELECT id FROM task_constraints
+WHERE exploration_id=$1 AND kind=$2 AND text=$3
+LIMIT 1`, s.expID, kind, text).Scan(&id)
+	}
 	return id, err
 }
 

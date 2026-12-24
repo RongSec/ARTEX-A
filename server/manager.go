@@ -66,12 +66,22 @@ type Task struct {
 	// ReaderVisible 是任务级【阅读者可视性】（V16-VIS）：其它任务的阅读者
 	// 能不能把本任务当候选。跟 lifecycle 锁走（与 Name/PinnedAt 同一套快照），
 	// 因为 taskDTO 读的是快照而不是裸字段。
-	ReaderVisible bool                   `json:"reader_visible"`
-	Store         *pgdb.ExplorationStore `json:"-"`
-	Guard         *guard.Guard           `json:"-"`
-	notify        chan struct{}
-	lifecycleMu   sync.RWMutex
-	llmMu         sync.RWMutex
+	ReaderVisible bool `json:"reader_visible"`
+	// 蜜罐对抗模式与硬预算（v0.4.48）。
+	ScopeEnforce          bool                   `json:"scope_enforce"`
+	HoneypotMode          string                 `json:"honeypot_mode"`
+	SandboxEnabled        bool                   `json:"sandbox_enabled"`
+	MaxIntents            int                    `json:"max_intents"`
+	MaxTotalTokens        int64                  `json:"max_total_tokens"`
+	MaxTargetRequests     int                    `json:"max_target_requests"`
+	MaxNoProgressSeconds  int                    `json:"max_no_progress_seconds"`
+	BudgetExhaustedReason string                 `json:"budget_exhausted_reason,omitempty"`
+	BudgetExempt          bool                   `json:"budget_exempt,omitempty"`
+	Store                 *pgdb.ExplorationStore `json:"-"`
+	Guard                 *guard.Guard           `json:"-"`
+	notify                chan struct{}
+	lifecycleMu           sync.RWMutex
+	llmMu                 sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -85,21 +95,31 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
-	Name          string
-	PinnedAt      int64
-	Status        string
-	Paused        bool
-	Queued        bool
-	QueuedAt      int64
-	QueueMode     string
-	CompletedAt   int64
-	FirstRunAt    int64
-	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
-	ReaderVisible bool
+	Name                  string
+	PinnedAt              int64
+	Status                string
+	Paused                bool
+	Queued                bool
+	QueuedAt              int64
+	QueueMode             string
+	CompletedAt           int64
+	FirstRunAt            int64
+	DeadlineAt            int64
+	SourceTaskIDs         []int64
+	CompanyIDs            []int64
+	CategoryID            *int64
+	CategoryName          string
+	ReaderVisible         bool
+	TimeoutSeconds        int
+	ScopeEnforce          bool
+	HoneypotMode          string
+	SandboxEnabled        bool
+	MaxIntents            int
+	MaxTotalTokens        int64
+	MaxTargetRequests     int
+	MaxNoProgressSeconds  int
+	BudgetExhaustedReason string
+	BudgetExempt          bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -113,21 +133,27 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:          t.Name,
-		PinnedAt:      t.PinnedAt,
-		Status:        t.Status,
-		Paused:        t.Paused,
-		Queued:        t.Queued,
-		QueuedAt:      t.QueuedAt,
-		QueueMode:     t.QueueMode,
-		CompletedAt:   t.CompletedAt,
-		FirstRunAt:    t.FirstRunAt,
-		DeadlineAt:    t.DeadlineAt,
-		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
-		ReaderVisible: t.ReaderVisible,
+		Name:           t.Name,
+		PinnedAt:       t.PinnedAt,
+		Status:         t.Status,
+		Paused:         t.Paused,
+		Queued:         t.Queued,
+		QueuedAt:       t.QueuedAt,
+		QueueMode:      t.QueueMode,
+		CompletedAt:    t.CompletedAt,
+		FirstRunAt:     t.FirstRunAt,
+		DeadlineAt:     t.DeadlineAt,
+		SourceTaskIDs:  append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:     append([]int64(nil), t.CompanyIDs...),
+		CategoryID:     cloneInt64Ptr(t.CategoryID),
+		CategoryName:   t.CategoryName,
+		ReaderVisible:  t.ReaderVisible,
+		TimeoutSeconds: t.TimeoutSeconds,
+		ScopeEnforce:   t.ScopeEnforce,
+		HoneypotMode:   t.HoneypotMode, SandboxEnabled: t.SandboxEnabled, MaxIntents: t.MaxIntents, MaxTotalTokens: t.MaxTotalTokens,
+		MaxTargetRequests: t.MaxTargetRequests, MaxNoProgressSeconds: t.MaxNoProgressSeconds,
+		BudgetExhaustedReason: t.BudgetExhaustedReason,
+		BudgetExempt:          t.BudgetExempt,
 	}
 }
 
@@ -153,7 +179,66 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
 	t.ReaderVisible = state.ReaderVisible
+	t.TimeoutSeconds = state.TimeoutSeconds
+	t.ScopeEnforce = state.ScopeEnforce
+	t.HoneypotMode = state.HoneypotMode
+	t.SandboxEnabled = state.SandboxEnabled
+	t.MaxIntents = state.MaxIntents
+	t.MaxTotalTokens = state.MaxTotalTokens
+	t.MaxTargetRequests = state.MaxTargetRequests
+	t.MaxNoProgressSeconds = state.MaxNoProgressSeconds
+	t.BudgetExhaustedReason = state.BudgetExhaustedReason
+	t.BudgetExempt = state.BudgetExempt
 	t.lifecycleMu.Unlock()
+}
+
+// MarkTaskBudgetExhausted mirrors a watchdog hard-stop reason into the live task
+// snapshot so task lists show it without requiring a restart.
+func (m *Manager) MarkTaskBudgetExhausted(taskID, reason string) {
+	t, ok := m.Task(taskID)
+	if !ok || t == nil {
+		return
+	}
+	t.updateLifecycle(func(state *taskLifecycleState) {
+		state.BudgetExhaustedReason = reason
+	})
+}
+
+// ApplyTaskBudgetPatch updates a task's honeypot/budget fields in memory after
+// the DB write. The DB row is the source of truth across restarts; this keeps
+// list/detail DTOs fresh without reloading the whole project.
+func (m *Manager) ApplyTaskBudgetPatch(taskID string, patch pgdb.TaskBudgetPatch) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	m.mu.RLock()
+	t := m.tasks[taskID]
+	m.mu.RUnlock()
+	if t == nil {
+		return
+	}
+	t.updateLifecycle(func(state *taskLifecycleState) {
+		if patch.ScopeEnforce != nil {
+			state.ScopeEnforce = *patch.ScopeEnforce
+		}
+		if patch.HoneypotMode != nil {
+			state.HoneypotMode = *patch.HoneypotMode
+		}
+		if patch.SandboxEnabled != nil {
+			state.SandboxEnabled = *patch.SandboxEnabled
+		}
+		if patch.TimeoutSeconds != nil {
+			state.TimeoutSeconds = *patch.TimeoutSeconds
+		}
+		if patch.MaxTotalTokens != nil {
+			state.MaxTotalTokens = *patch.MaxTotalTokens
+		}
+		if patch.BudgetExempt != nil {
+			state.BudgetExempt = *patch.BudgetExempt
+		}
+		if patch.ClearExhausted {
+			state.BudgetExhaustedReason = ""
+		}
+	})
 }
 
 type taskLLMState struct {
@@ -204,34 +289,36 @@ func (t *Task) setLLMState(profileID, activeID *int64, profileIDs []int64, revis
 // DeleteTaskOptions controls cleanup of data stored outside the task's own
 // exploration graph. All options default to false for backward compatibility.
 type DeleteTaskOptions struct {
-	DeleteAssets       bool `json:"delete_assets"`
-	DeleteTraffic      bool `json:"delete_traffic"`
-	DeleteFiles        bool `json:"delete_files"`
-	DeleteFindings     bool `json:"delete_findings"`
-	DeleteLLMRecords   bool `json:"delete_llm_records"`
-	DeleteIntel        bool `json:"delete_intel"`         // 情报表 + 阅读者勾连/下钻记录
-	DeleteProjectGraph bool `json:"delete_project_graph"` // 项目图谱投影 + 图事件
-	DeleteReports      bool `json:"delete_reports"`       // 报告记录 + data/reports 下的产物
-	DeleteEvidence     bool `json:"delete_evidence"`      // 证据截图目录 report_assets/evidence/<fid>
+	DeleteAssets           bool `json:"delete_assets"`
+	DeleteTraffic          bool `json:"delete_traffic"`
+	DeleteFiles            bool `json:"delete_files"`
+	DeleteSandboxSnapshots bool `json:"delete_sandbox_snapshots"` // data/audit/sandbox/task-<id> 快照目录
+	DeleteFindings         bool `json:"delete_findings"`
+	DeleteLLMRecords       bool `json:"delete_llm_records"`
+	DeleteIntel            bool `json:"delete_intel"`         // 情报表 + 阅读者勾连/下钻记录
+	DeleteProjectGraph     bool `json:"delete_project_graph"` // 项目图谱投影 + 图事件
+	DeleteReports          bool `json:"delete_reports"`       // 报告记录 + data/reports 下的产物
+	DeleteEvidence         bool `json:"delete_evidence"`      // 证据截图目录 report_assets/evidence/<fid>
 }
 
 // DeleteTaskResult makes destructive cleanup auditable to API callers.
 type DeleteTaskResult struct {
-	Deleted            string `json:"deleted"`
-	AssetsDeleted      int64  `json:"assets_deleted"`
-	AssetsDetached     int64  `json:"assets_detached"`
-	TrafficDeleted     int64  `json:"traffic_deleted"`
-	FilesDeleted       bool   `json:"files_deleted"`
-	FindingsDeleted    int64  `json:"findings_deleted"`
-	LLMRecordsDeleted  int64  `json:"llm_records_deleted"`
-	IntelDeleted       int64  `json:"intel_deleted"`
-	DrillsDeleted      int64  `json:"drills_deleted"`
-	GraphIndexDeleted  int64  `json:"graph_index_deleted"`
-	GraphEventsDeleted int64  `json:"graph_events_deleted"`
-	SnapshotsDeleted   int64  `json:"snapshots_deleted"`
-	ReportsDeleted     int64  `json:"reports_deleted"`
-	EvidenceDeleted    int64  `json:"evidence_deleted"`
-	CleanupWarning     string `json:"cleanup_warning,omitempty"`
+	Deleted                    string `json:"deleted"`
+	AssetsDeleted              int64  `json:"assets_deleted"`
+	AssetsDetached             int64  `json:"assets_detached"`
+	TrafficDeleted             int64  `json:"traffic_deleted"`
+	FilesDeleted               bool   `json:"files_deleted"`
+	FindingsDeleted            int64  `json:"findings_deleted"`
+	LLMRecordsDeleted          int64  `json:"llm_records_deleted"`
+	IntelDeleted               int64  `json:"intel_deleted"`
+	DrillsDeleted              int64  `json:"drills_deleted"`
+	GraphIndexDeleted          int64  `json:"graph_index_deleted"`
+	GraphEventsDeleted         int64  `json:"graph_events_deleted"`
+	SnapshotsDeleted           int64  `json:"snapshots_deleted"`
+	SandboxSnapshotDirsDeleted int    `json:"sandbox_snapshot_dirs_deleted"`
+	ReportsDeleted             int64  `json:"reports_deleted"`
+	EvidenceDeleted            int64  `json:"evidence_deleted"`
+	CleanupWarning             string `json:"cleanup_warning,omitempty"`
 }
 
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
@@ -1059,7 +1146,12 @@ func taskFromPG(m *Manager, pt *pgdb.Task, store *pgdb.ExplorationStore, ic *int
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
 		ReaderVisible:   pt.ReaderVisible,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		ScopeEnforce:    pt.ScopeEnforce,
+		HoneypotMode:    pt.HoneypotMode, SandboxEnabled: pt.SandboxEnabled, MaxIntents: pt.MaxIntents, MaxTotalTokens: pt.MaxTotalTokens,
+		MaxTargetRequests: pt.MaxTargetRequests, MaxNoProgressSeconds: pt.MaxNoProgressSeconds,
+		BudgetExhaustedReason: pt.BudgetExhaustedReason,
+		BudgetExempt:          pt.BudgetExempt,
+		FirstRunAt:            unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guardForManager(m, ic), notify: make(chan struct{}, 1),
 	}
 }
@@ -1520,12 +1612,13 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	if err != nil {
 		return err
 	}
-	var mode string
+	var mode, newStatus string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL
+		SET paused=true, queued=false, queued_at=NULL,
+		    status=CASE WHEN status='running' THEN 'created' ELSE status END
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
+		RETURNING COALESCE(queue_mode,''), status`, n).Scan(&mode, &newStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}
@@ -1539,6 +1632,9 @@ func (m *Manager) ApplyTaskPause(id string) error {
 			state.Queued = false
 			state.QueuedAt = 0
 			state.QueueMode = mode
+			// 状态归一化（2026-12-24）：暂停任务不再保留持久化的 running，
+			// 与 #83/#90/#106 的 created+paused 约定一致，消除 running+paused 矛盾行。
+			state.Status = newStatus
 		})
 	}
 	m.mu.Unlock()
@@ -1787,6 +1883,15 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 				}
 			}
 		}
+		if opts.DeleteSandboxSnapshots {
+			snapDir := filepath.Join(m.dir, "audit", "sandbox", "task-"+id)
+			if _, statErr := os.Lstat(snapDir); statErr == nil {
+				result.SandboxSnapshotDirsDeleted = countSandboxSnapshotDirs(snapDir)
+				if rmErr := os.RemoveAll(snapDir); rmErr != nil {
+					log.Printf("[task-delete] task %s 行已不存在，清理沙箱快照失败: %v", id, rmErr)
+				}
+			}
+		}
 		log.Printf("[task-delete] task %s 不存在（可能已被删除）；options=%+v 未做级联清理", id, opts)
 		m.forgetTask(id, n)
 		return result, nil
@@ -1794,12 +1899,24 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	tFileStage := time.Now()
 	var fileStage *taskFileDeleteStage
-	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+	if opts.DeleteFiles || opts.DeleteSandboxSnapshots {
+		var extraPaths []string
+		if opts.DeleteSandboxSnapshots {
+			snapDir := filepath.Join(m.dir, "audit", "sandbox", "task-"+id)
+			if _, statErr := os.Lstat(snapDir); statErr == nil {
+				result.SandboxSnapshotDirsDeleted = countSandboxSnapshotDirs(snapDir)
+				extraPaths = append(extraPaths, snapDir)
+			}
+		}
+		fileStage, err = stageTaskFilesExt(m.dir, id, registered.ExplorationID, opts.DeleteFiles, extraPaths)
 		if err != nil {
 			return result, err
 		}
-		result.FilesDeleted = fileStage.deleted
+		result.FilesDeleted = fileStage.deleted && opts.DeleteFiles
+		// 即使只勾了「沙箱快照」，暂存/后台清理阶段也复用 fileStage。
+		if opts.DeleteSandboxSnapshots {
+			result.FilesDeleted = result.FilesDeleted || fileStage.deleted
+		}
 	}
 
 	log.Printf("[task-delete] task %s 暂存工作区耗时 %s", id, time.Since(tFileStage).Round(time.Millisecond))
@@ -1971,14 +2088,49 @@ type taskFileDeleteStage struct {
 // stageTaskFiles atomically renames the task workspace and owned transcripts to
 // a same-filesystem staging directory. The trailing dash in the transcript
 // prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+func stageTaskFiles(dataDir, taskID string, explorationID int64, extraPaths ...string) (*taskFileDeleteStage, error) {
+	return stageTaskFilesExt(dataDir, taskID, explorationID, true, extraPaths)
+}
+
+// countSandboxSnapshotDirs counts timestamp snapshot directories under a
+// task's audit/sandbox/task-<id> tree (best effort, for deletion reporting).
+func countSandboxSnapshotDirs(taskSnapDir string) int {
+	count := 0
+	_ = filepath.WalkDir(taskSnapDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if path == taskSnapDir {
+			return nil
+		}
+		if _, statErr := os.Stat(filepath.Join(path, "manifest.json")); statErr == nil {
+			count++
+		}
+		return nil
+	})
+	return count
+}
+
+func stageTaskFilesExt(dataDir, taskID string, explorationID int64, includeWorkspace bool, extraPaths []string) (*taskFileDeleteStage, error) {
 	stage := &taskFileDeleteStage{}
 	var targets []string
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
-	if _, err := os.Lstat(taskDir); err == nil {
-		targets = append(targets, taskDir)
-	} else if !os.IsNotExist(err) {
-		return nil, err
+	if includeWorkspace {
+		taskDir := filepath.Join(dataDir, "tasks", taskID)
+		if _, err := os.Lstat(taskDir); err == nil {
+			targets = append(targets, taskDir)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	for _, extra := range extraPaths {
+		if extra == "" {
+			continue
+		}
+		if _, err := os.Lstat(extra); err == nil {
+			targets = append(targets, extra)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 
 	transcriptDir := filepath.Join(dataDir, "transcripts")
@@ -2229,6 +2381,15 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	t.Notify()
 }
 
+// NotifyPolicySync records a realtime target/constraint sync change and wakes the
+// planner so the next round explicitly sees the updated policy snapshot.
+func (t *Task) NotifyPolicySync(detail string) {
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "policy_sync", Detail: strings.TrimSpace(detail)})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // NotifyCancelled records that the human deleted intentID (reason = 删除原因), then
 // wakes the planner so the next round spells out which intent was removed and why.
 // summary is the intent's text captured before deletion — needed for hard delete,
@@ -2257,6 +2418,7 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 // 只有「还没起跑」的任务才允许换 goal：goal 决定 goal 节点与整轮规划，跑到一半
 // 换等于目标与图对不上账。描述/分类是元信息，任何时候都可以跟模板走。
 // 内存里的 t.Goal 由引擎每轮规划时直接读，这里只在任务未运行时写，避免竞态。
+// 运行时目标同步走 SetTaskGoalLive（项目同步/目标实时更新）。
 func (m *Manager) ApplyTaskTemplate(taskID, description, goal string, categoryID *int64, applyGoal bool) error {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
@@ -2274,6 +2436,38 @@ func (m *Manager) ApplyTaskTemplate(taskID, description, goal string, categoryID
 	m.mu.Lock()
 	task.Description = description
 	if applyGoal {
+		task.Goal = goal
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// TaskGoalValue reads the task's current top-level goal text under Manager.mu.
+func (m *Manager) TaskGoalValue(taskID string) string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t := m.tasks[taskID]; t != nil {
+		return t.Goal
+	}
+	return ""
+}
+
+// SetTaskGoalLive updates a task's top-level goal in DB + memory. Unlike
+// ApplyTaskTemplate this is explicitly for runtime goal sync (project sync /
+// started tasks); callers also broadcast the latest goal/constraint snapshot.
+func (m *Manager) SetTaskGoalLive(taskID, goal string) error {
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	if err := m.pg.ApplyTaskTemplateToTask(id, "", goal, nil, true); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if task := m.tasks[taskID]; task != nil {
 		task.Goal = goal
 	}
 	m.mu.Unlock()

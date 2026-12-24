@@ -1,5 +1,18 @@
 package guard
 
+// 范围硬边界已按产品决定移除：不再在 guard 层扫描 Bash/shell 命令文本里的
+// host/URL 去拦截“越界访问”，任务网络的唯一出口边界是沙箱 egress 代理（网络层
+// 按真实连接目标 host:port 校验 allowlist 并 exact 记账）。
+//
+// 本文件仅保留两件仍需宿主侧处理的事情：
+//  1. ScopeAllowlist 数据结构及匹配函数（egress 代理和 WebFetch 宿主机目标校验
+//     共用同一套 host/root-domain/CIDR/resolved-IP/port 口径）；
+//  2. WebFetch 窄校验：WebFetch 在宿主侧执行、不经过 bwrap/egress 网络命名空间，
+//     因此继续校验其目标是否在任务 allowlist（蜜罐任务/复测启用时），否则可能
+//     被用于内网 SSRF。公网 http(s):80/443 详情页可走原有的 web_research 情报
+//     通道并记审计。WebFetch 拦截不写 scope_violations、不触发任务暂停、不改变
+//     命令文本工具的放行语义。
+
 import (
 	"context"
 	"encoding/json"
@@ -13,284 +26,257 @@ import (
 	"github.com/Autumn-27/norma/hook"
 )
 
-// V9-SCOPE 内置规则：阅读者把「被勾连任务的资产」以经验 hint 暴露给发起方
-// 规划者后，规划者可能顺着 hint 直接打对方的资产（越权到别的任务/项目）。
-//
-// 三道防线里这一道是【执行层】：
-//  1. 数据：adopt 时把被勾连任务情报表里的资产 host 写入 task_foreign_assets；
-//  2. 提示：hint 标 reference_only + foreign_hosts，planner 系统提示写明禁止；
-//  3. 本规则：工具调用里提取 host，命中外部资产且不在本任务 assets 里 → deny。
-//
-// 它刻意【不进 DB 规则表】：DB 规则可被持 JWT 者一键 toggle/删除，而这条规则
-// 保护的是「跨任务授权边界」，必须无法在运行期关掉。判定顺序在 applyIntercept
-// 最前面（先于短路表与 DB 规则），命中 deny 后不再送判官。
-
-// foreignScopeRuleName 定义在 builtin_rules.go（内置规则目录与判定共用同一
-// 常量）。前缀 [代码内置] 是 db.interceptSource 识别
-// decision_source=builtin_foreign_scope 的约定标记，勿改。
-const (
-	// foreignScopeDenyMessage 是给模型看的固定文案（不含 host，避免把扫描目标
-	// 写进历史时被误当成「可用地址」）。
-	foreignScopeDenyMessage = "该地址来自其它任务的经验参考，不在本任务授权范围；如确需测试，请先在本任务登记该资产并由人工确认"
-)
-
-// ScopeResolver 提供内置规则需要的两组 host：
-//   - ForeignHosts：task_foreign_assets 里记录的、属于其它任务的 host；
-//   - OwnHosts：本任务 assets 的 host（命中这些一律放行，保证不误伤）。
-//
-// 由 server 注入（生产实现查 PG）；nil 时规则整体不生效 —— 无库环境（单元
-// 测试 / 嵌入）保持原行为，不引入新的假阳性。
-type ScopeResolver interface {
-	ForeignHosts(ctx context.Context, taskID int64) ([]string, error)
-	OwnHosts(ctx context.Context, taskID int64) ([]string, error)
+// ScopeAllowlist 是 fail-closed 授权范围白名单：hosts 精确匹配，
+// RootDomains 匹配自身及子域，CIDRs 匹配 IP/CIDR；ResolvedIPs 是批准 host 的
+// 解析产物（允许直接访问目标自身解析出的 IP）；HostPorts 对指定 host 施加端口
+// 限制（只有列出的端口允许访问，用于避免同主机管理端口被扫到）。
+type ScopeAllowlist struct {
+	Hosts       []string
+	RootDomains []string
+	CIDRs       []string
+	ResolvedIPs []string
+	HostPorts   map[string][]int
 }
 
-// SetScopeResolver installs the DB-backed host scope lookup. Safe to call before
-// the guard is handed to a session; nil disables the builtin foreign-scope rule.
-func (g *Guard) SetScopeResolver(r ScopeResolver) { g.scope = r }
-
-// SetScopeOnly 让该 Guard 只执行内置外部资产范围规则，跳过短路表 / DB 规则 /
-// 判官。用于规划者：它此前完全不挂 hooks，只补这一条跨任务边界，避免把写意图
-// 正文里的危险命令样例误拦（见 applyIntercept 注释）。
-func (g *Guard) SetScopeOnly(v bool) { g.scopeOnly = v }
-
-// scopeRegistrationTools 是「把 host 登记成本任务资产」的工具。它们是本规则的
-// 合法出口（deny 文案要求「先在本任务登记该资产」），因此不能因为参数里出现
-// 外部 host 就把登记动作本身拦掉。
-var scopeRegistrationTools = map[string]bool{
-	"add_task_scope":    true,
-	"add_company_scope": true,
-	"insert_assets":     true,
+// AllowlistResolver 提供任务已批准范围（egress 代理与 WebFetch 宿主侧校验共用）。
+type AllowlistResolver interface {
+	AllowedScope(ctx context.Context, taskID int64) (ScopeAllowlist, error)
 }
 
-// checkForeignScope 是内置规则本体。返回非 nil 表示已 deny（调用方直接返回）。
-//
-// 宁可漏也不误伤：
-//   - 解析不出 host / 没有 host → 放行；
-//   - 查询失败 → 放行（不能因 DB 抖动把正常测试全停掉）；
-//   - host 在本任务 assets 里 → 放行（即使它同时出现在别人的任务里）。
-func (g *Guard) checkForeignScope(ctx context.Context, ev hook.Event) *hook.Result {
-	if g.scope == nil {
-		return nil
-	}
-	if scopeRegistrationTools[ev.ToolName] {
+// ScopeEnforcementGate 可选扩展：声明当前任务是否启用宿主侧 WebFetch 目标校验。
+// 只对 honeypot_mode != off 的任务/复测生效，普通扫描任务保持原行为。
+type ScopeEnforcementGate interface {
+	ScopeEnforced(ctx context.Context, taskID int64) (bool, error)
+}
+
+// SetScopeResolver 安装宿主侧 WebFetch 目标校验（及 egress 共用 allowlist 读取）的
+// 数据源。Bash/命令文本不再受它影响。
+func (g *Guard) SetScopeResolver(r AllowlistResolver) { g.scope = r }
+
+// SetBypassIntercept 让该 Guard 跳过 DB 拦截规则与判官（规划者专用：规划者在
+// 旧实现中不挂规则/判官 hooks，避免 add_intent 正文里的命令样例被误拦）。
+// 蜜罐命令硬拦截仍由 applyHoneypot 独立执行，不受此开关影响。
+func (g *Guard) SetBypassIntercept(v bool) { g.bypassIntercept = v }
+
+type scopeEndpoint struct {
+	Host string
+	Port int
+}
+
+// checkWebFetch 是宿主侧 WebFetch 的窄目标校验：仅校验 WebFetch 的 URL 参数，
+// 不扫描任何命令文本/其它工具参数。公网情报通道优先放行并记审计；其余目标
+// 在蜜罐任务/复测启用时按任务 allowlist 校验，避免宿主侧 SSRF。拦截只产生普通
+// block 记录，不写 scope_violations、不触发暂停。
+func (g *Guard) checkWebFetch(ctx context.Context, ev hook.Event) *hook.Result {
+	if ev.ToolName != "WebFetch" || g.scope == nil {
 		return nil
 	}
 	taskID, err := strconv.ParseInt(intercept.TaskIDFromContext(ctx), 10, 64)
 	if err != nil || taskID <= 0 {
 		return nil
 	}
-	hosts := hostsInToolInput(ev.ToolName, ev.Input)
-	if len(hosts) == 0 {
+	if g.allowPublicWebResearch(ctx, taskID, ev.ToolName, ev.Input) {
 		return nil
 	}
-	foreign, err := g.scope.ForeignHosts(ctx, taskID)
-	if err != nil || len(foreign) == 0 {
+	resolver, ok := g.scope.(AllowlistResolver)
+	if !ok {
 		return nil
 	}
-	own, err := g.scope.OwnHosts(ctx, taskID)
+	enforce := true
+	if gate, ok := g.scope.(ScopeEnforcementGate); ok {
+		enabled, gerr := gate.ScopeEnforced(ctx, taskID)
+		if gerr != nil {
+			return g.denyWebFetch(ev, "WebFetch 目标范围查询失败，已按 fail-closed 拒绝执行")
+		}
+		enforce = enabled
+	}
+	if !enforce {
+		return nil
+	}
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(ev.Input, &in); err != nil || strings.TrimSpace(in.URL) == "" {
+		return g.denyWebFetch(ev, "WebFetch 缺少合法目标 URL")
+	}
+	ep, ok := endpointFromURL(in.URL)
+	if !ok {
+		return g.denyWebFetch(ev, "WebFetch 仅允许访问已批准的 http(s) 目标")
+	}
+	allow, err := resolver.AllowedScope(ctx, taskID)
 	if err != nil {
-		return nil
+		return g.denyWebFetch(ev, "授权范围查询失败，已按 fail-closed 拒绝执行")
 	}
-	ownSet := normalizeHostSet(own)
-	set := normalizeHostSet(foreign)
-	for _, h := range hosts {
-		h = normalizeHost(h)
-		if h == "" {
-			continue
+	if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 {
+		return g.denyWebFetch(ev, "当前任务没有已批准测试范围，已按 fail-closed 拒绝执行")
+	}
+	if !hostAllowedByScope(ep.Host, allow) {
+		return g.denyWebFetch(ev, "WebFetch 目标 host 不在本任务已批准范围内： "+ep.Host)
+	}
+	if ep.Port > 0 {
+		if ports, restricted := allowedPortsForHost(ep.Host, allow.HostPorts); restricted && !portInList(ep.Port, ports) {
+			return g.denyWebFetch(ev, "WebFetch 目标端口不在本任务已批准范围内："+ep.Host+":"+strconv.Itoa(ep.Port))
 		}
-		if _, ok := ownSet[h]; ok {
-			continue
-		}
-		if _, ok := set[h]; !ok {
-			continue
-		}
-		dec := intercept.Decision{
-			Action:   "deny",
-			RuleName: builtinForeignScopeRuleName,
-			Message:  foreignScopeDenyMessage,
-		}
-		if g.interceptor != nil {
-			logCtx := intercept.WithCall(ctx, ev.ToolName, ev.Input)
-			g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), dec, ev.ToolName, ev.Input, "denied")
-		}
-		g.record(ev.ToolName, "block", dec.Message, "")
-		res := g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
-		return &res
 	}
 	return nil
 }
 
-func normalizeHostSet(in []string) map[string]struct{} {
-	out := make(map[string]struct{}, len(in))
-	for _, h := range in {
-		if h = normalizeHost(h); h != "" {
-			out[h] = struct{}{}
-		}
-	}
-	return out
+func (g *Guard) denyWebFetch(ev hook.Event, msg string) *hook.Result {
+	g.record(ev.ToolName, "block", msg, "")
+	res := g.block(ev.ToolName, systemBlockMessage(msg), "")
+	return &res
 }
 
-// ---------------------------------------------------------------------------
-// host 提取与归一化
-// ---------------------------------------------------------------------------
-
-// hostLikeKeys 是「值一定是地址」的参数名（HTTP 工具的 url、MCP 的 target/
-// address 等）。只看这些键，避免把任意文本里的 IP 误当扫描目标。
-var hostLikeKeys = map[string]bool{
-	"url": true, "uri": true, "endpoint": true, "host": true, "hostname": true,
-	"target": true, "target_url": true, "targeturl": true, "address": true, "addr": true,
-	"domain": true, "base_url": true, "baseurl": true, "ip": true, "server": true,
-	// 复数/列表参数（MCP 常见的 targets/hosts/urls）。
-	"targets": true, "hosts": true, "urls": true, "ips": true, "addresses": true, "endpoints": true,
-}
-
-// tokenTrim 去掉 shell 引号与常见分隔符，保留 : / [ ] . 等地址字符。
-var tokenTrim = `"'` + "`" + `,;()<>|&`
-
-// hostsInToolInput 从工具入参里提取 host（可能多个）。覆盖：
-//   - Bash / shell_open 的 command、shell_send 的 text 里的 URL、host:port、裸 IP；
-//   - 任意 JSON 对象中键名像地址的字段（url / host / target / address …）；
-//   - 值为带 scheme 的 URL（即使键名不认识）。
-//
-// 解析不出就返回空 —— 调用方据此放行（宁漏不误伤）。
-func hostsInToolInput(tool string, input []byte) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	add := func(h string) {
-		h = normalizeHost(h)
-		if h == "" {
-			return
+func hostAllowedByScope(host string, allow ScopeAllowlist) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return true
+	}
+	bare := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		bare = strings.ToLower(strings.Trim(h, "[]"))
+	} else {
+		bare = strings.Trim(bare, "[]")
+	}
+	for _, h := range allow.Hosts {
+		hh := normalizeHost(h)
+		if hh == "" {
+			continue
 		}
-		if _, ok := seen[h]; ok {
-			return
-		}
-		seen[h] = struct{}{}
-		out = append(out, h)
-	}
-
-	switch tool {
-	case "Bash", "shell_open":
-		var in struct {
-			Command string `json:"command"`
-		}
-		if json.Unmarshal(input, &in) == nil {
-			for _, h := range hostsInText(in.Command) {
-				add(h)
-			}
-		}
-	case "shell_send":
-		var in struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(input, &in) == nil {
-			for _, h := range hostsInText(in.Text) {
-				add(h)
-			}
-		}
-	}
-
-	var v any
-	if json.Unmarshal(input, &v) == nil {
-		walkHostFields(v, add)
-	}
-	return out
-}
-
-func walkHostFields(v any, add func(string)) {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, child := range t {
-			key := strings.ToLower(strings.TrimSpace(k))
-			if hostLikeKeys[key] {
-				switch cv := child.(type) {
-				case string:
-					for _, h := range hostsInValue(cv) {
-						add(h)
-					}
-				case []any:
-					for _, el := range cv {
-						if s, ok := el.(string); ok {
-							for _, h := range hostsInValue(s) {
-								add(h)
-							}
-						}
-					}
-				}
-				continue
-			}
-			// 不再扫「任意字符串里的 URL」：add_intent / add_hint 的 summary/text
-			// 常引用地址，按内容匹配会把「写意图」误拦。只认键名像地址的字段
-			//（宁漏不误伤），Bash 的命令串单独解析。
-			walkHostFields(child, add)
-		}
-	case []any:
-		for _, child := range t {
-			walkHostFields(child, add)
-		}
-	}
-}
-
-// hostsInValue 处理「键名已确认是地址」的值：裸域名也接受（这里不存在把
-// 普通单词当域名的风险，因为只看 url/host/target 这类键）。
-func hostsInValue(s string) []string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	if h := hostFromURL(s); h != "" {
-		return []string{h}
-	}
-	// 可能是 host:port 或裸 host/IP（含 IPv6）。
-	s = strings.Trim(s, tokenTrim+"[]")
-	if h := hostFromHostPort(s); h != "" {
-		return []string{h}
-	}
-	if looksLikeHostname(s) || strings.EqualFold(s, "localhost") {
-		return []string{s}
-	}
-	return nil
-}
-
-// hostsInText 从一段 shell 命令里提取地址。只认三类，降低误伤：
-// 带 scheme 的 URL、host:port、裸 IP（IPv4/IPv6）。
-func hostsInText(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	fields := strings.FieldsFunc(s, func(r rune) bool {
-		switch r {
-		case ' ', '\t', '\n', '\r', '"', '\'', '`', ';', '|', '&', '(', ')', '<', '>', ',':
+		if hh == bare || hh == host {
 			return true
 		}
-		return false
-	})
-	out := make([]string, 0, len(fields))
-	for _, f := range fields {
-		f = strings.Trim(f, tokenTrim)
-		if f == "" {
+	}
+	for _, root := range allow.RootDomains {
+		r := strings.ToLower(strings.Trim(strings.TrimSpace(root), "."))
+		if r == "" {
 			continue
 		}
-		if h := hostFromURL(f); h != "" {
-			out = append(out, h)
-			continue
-		}
-		// curl 10.0.0.9/x / //host:port → 截掉路径后再判断。
-		hp := f
-		if strings.HasPrefix(hp, "//") {
-			hp = hp[2:]
-		}
-		if i := strings.IndexByte(hp, '/'); i >= 0 {
-			hp = hp[:i]
-		}
-		if h := hostFromHostPort(hp); h != "" {
-			out = append(out, h)
+		if bare == r || strings.HasSuffix(bare, "."+r) {
+			return true
 		}
 	}
-	return out
+	if ip := net.ParseIP(bare); ip != nil {
+		for _, c := range allow.CIDRs {
+			_, n, err := net.ParseCIDR(c)
+			if err == nil && n.Contains(ip) {
+				return true
+			}
+		}
+		for _, rip := range allow.ResolvedIPs {
+			if normalizeHost(rip) == bare {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// hostFromURL 解析带 scheme 的 URL（含 http://[::1]:80/x）。
+func allowedPortsForHost(host string, hostPorts map[string][]int) ([]int, bool) {
+	if len(hostPorts) == 0 {
+		return nil, false
+	}
+	for k, ports := range hostPorts {
+		if normalizeHost(k) == host {
+			return ports, true
+		}
+	}
+	return nil, false
+}
+
+// PermitsHostPort 是网络层 egress 代理的核心判定：按真实连接目标 host:port
+// 回答是否在已批准范围内（不再信任命令文本）。
+func (a ScopeAllowlist) PermitsHostPort(host string, port int) bool {
+	h := normalizeHost(host)
+	if h == "" {
+		return false
+	}
+	if !hostAllowedByScope(h, a) {
+		return false
+	}
+	if port > 0 {
+		if ports, restricted := allowedPortsForHost(h, a.HostPorts); restricted && !portInList(port, ports) {
+			return false
+		}
+	}
+	return true
+}
+
+func portInList(port int, ports []int) bool {
+	for _, p := range ports {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeHost 把各种写法收敛成可比较的 host：小写、去端口、去括号、
+// IPv6 压缩形式；解析失败返回空串。egress 代理、资产登记与 WebFetch 校验
+// 共用这一口径。
+func NormalizeHost(raw string) string { return normalizeHost(raw) }
+
+func normalizeHost(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, tokenTrim))
+	if s == "" {
+		return ""
+	}
+	if h := hostFromURL(s); h != "" {
+		return h
+	}
+	if i := strings.LastIndexByte(s, '@'); i >= 0 {
+		s = s[i+1:]
+	}
+	if h := hostFromHostPort(s); h != "" {
+		return h
+	}
+	s = strings.ToLower(strings.Trim(s, "[]"))
+	s = strings.TrimSuffix(s, ".")
+	if ip := net.ParseIP(s); ip != nil {
+		// 未指定地址（:: / 0.0.0.0）是监听占位/脚本分隔符，不是可访问目标。
+		if ip.IsUnspecified() {
+			return ""
+		}
+		return ip.String()
+	}
+	if looksLikeHostname(s) || s == "localhost" {
+		return s
+	}
+	return ""
+}
+
+func endpointFromURL(raw string) (scopeEndpoint, bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		return scopeEndpoint{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return scopeEndpoint{}, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return scopeEndpoint{}, false
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return scopeEndpoint{}, false
+	}
+	port := 0
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n <= 0 || n > 65535 {
+			return scopeEndpoint{}, false
+		}
+		port = n
+	} else if scheme == "https" {
+		port = 443
+	} else {
+		port = 80
+	}
+	return scopeEndpoint{Host: host, Port: port}, true
+}
+
 func hostFromURL(s string) string {
 	if !strings.Contains(s, "://") {
 		return ""
@@ -302,8 +288,6 @@ func hostFromURL(s string) string {
 	return normalizeHost(u.Hostname())
 }
 
-// hostFromHostPort 处理 host:port / 裸 IP / 括号 IPv6。
-// 不带端口的域名不在这里接受（shell 里裸域名无法与文件名区分）。
 func hostFromHostPort(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -312,60 +296,25 @@ func hostFromHostPort(s string) string {
 	if host, _, err := net.SplitHostPort(s); err == nil {
 		return normalizeHost(host)
 	}
-	// 括号 IPv6 无端口：[::1]
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 		return normalizeHost(s[1 : len(s)-1])
 	}
 	if ip := net.ParseIP(s); ip != nil {
-		return ip.String()
-	}
-	// IPv6 带端口但无括号：::1:8080 无法可靠切分，直接当 IP 试一次。
-	if ip := net.ParseIP(s); ip != nil {
+		if ip.IsUnspecified() {
+			return ""
+		}
 		return ip.String()
 	}
 	return ""
 }
 
+const tokenTrim = "\"'\x60,;()<>|&"
+
 var hostnameRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 
-// looksLikeHostname 只用于「键名已确认是地址」的值，避免把单词当域名。
 func looksLikeHostname(s string) bool {
 	if len(s) > 253 {
 		return false
 	}
 	return hostnameRe.MatchString(s)
-}
-
-// NormalizeHost 把各种写法收敛成可比较的 host：小写、去端口、去括号、
-// IPv6 压缩形式。解析失败返回空串（调用方据此跳过，不误伤）。
-//
-// 这是 adopt 落库与执行期匹配共用的唯一口径 —— 两边必须一致，否则
-// task_foreign_assets 里存 10.0.0.9:8080 而命令里是 10.0.0.9 就漏拦。
-func NormalizeHost(raw string) string { return normalizeHost(raw) }
-
-func normalizeHost(raw string) string {
-	s := strings.TrimSpace(strings.Trim(raw, tokenTrim))
-	if s == "" {
-		return ""
-	}
-	if h := hostFromURL(s); h != "" {
-		return h
-	}
-	// 去 userinfo（user:pass@host）后重试。
-	if i := strings.LastIndexByte(s, '@'); i >= 0 {
-		s = s[i+1:]
-	}
-	if h := hostFromHostPort(s); h != "" {
-		return h
-	}
-	s = strings.ToLower(strings.Trim(s, "[]"))
-	s = strings.TrimSuffix(s, ".")
-	if ip := net.ParseIP(s); ip != nil {
-		return ip.String()
-	}
-	// 非 IP：只接受看起来像域名的串；其余（路径/单词/乱码）视为解析失败。
-	if looksLikeHostname(s) || s == "localhost" {
-		return s
-	}
-	return ""
 }

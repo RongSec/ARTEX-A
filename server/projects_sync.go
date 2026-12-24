@@ -24,6 +24,10 @@ type projectSyncReq struct {
 	ObserverEnabled  bool                 `json:"observer_enabled"`
 	ReaderEnabled    bool                 `json:"reader_enabled"`
 	ReaderVisible    bool                 `json:"reader_visible"`
+	ScopeEnforce     bool                 `json:"scope_enforce"`
+	SandboxEnabled   *bool                `json:"sandbox_enabled"`
+	HoneypotMode     string               `json:"honeypot_mode"`
+	WallClockEnabled *bool                `json:"wall_clock_enabled"`
 	AutoReport       bool                 `json:"auto_report"`
 	AutoReportTasks  bool                 `json:"auto_report_tasks"`
 	ReportTemplateID *int64               `json:"report_template_id"`
@@ -117,6 +121,23 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[project-sync] project %d 差异执行耗时 %s（+%d -%d 失败 %d）",
 		pid, time.Since(tDiff).Round(time.Millisecond), len(added), len(removed), len(failedDeletes))
 
+	sandboxEnabled := old.SandboxEnabled
+	if req.SandboxEnabled != nil {
+		sandboxEnabled = *req.SandboxEnabled
+	}
+	wallClockEnabled := old.WallClockEnabled
+	if req.WallClockEnabled != nil {
+		wallClockEnabled = *req.WallClockEnabled
+	}
+	projectHoneypotMode := strings.ToLower(strings.TrimSpace(req.HoneypotMode))
+	if projectHoneypotMode == "" {
+		// 兼容旧前端/旧请求：省略 honeypot_mode 时保持项目原值，避免同步把蜜罐静默关掉。
+		projectHoneypotMode = old.HoneypotMode
+	}
+	if projectHoneypotMode != "off" && projectHoneypotMode != "standard" && projectHoneypotMode != "strict" {
+		writeErr(w, 400, "honeypot_mode 仅支持 off/standard/strict")
+		return
+	}
 	patch := db.UpdateProjectPatch{
 		Name:                &req.Name,
 		Description:         &req.Description,
@@ -125,6 +146,10 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		ObserverEnabled:     &req.ObserverEnabled,
 		ReaderEnabled:       &req.ReaderEnabled,
 		ReaderVisible:       &req.ReaderVisible,
+		ScopeEnforce:        &req.ScopeEnforce,
+		SandboxEnabled:      &sandboxEnabled,
+		HoneypotMode:        &projectHoneypotMode,
+		WallClockEnabled:    &wallClockEnabled,
 		AutoReport:          &req.AutoReport,
 		AutoReportTasks:     &req.AutoReportTasks,
 		ReportTemplateID:    req.ReportTemplateID,
@@ -151,7 +176,8 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	}
 	// 约束只在真的变了才整段替换：ReplaceProjectConstraints 会对旗下每个任务
 	// 各发两条 SQL，1020 个任务的项目里就算没改约束也要跑 2000 条，白等。
-	if constraintsChanged(s.m.PG(), pid, req.Constraints) {
+	cChanged := constraintsChanged(s.m.PG(), pid, req.Constraints)
+	if cChanged {
 		if _, err := s.m.PG().ReplaceProjectConstraints(pid, req.Constraints); err != nil {
 			log.Printf("[project-sync] 项目 %d 约束保存失败: %v", pid, err)
 		}
@@ -178,49 +204,76 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	}
 	resp["synced_tasks"] = synced
 
+	// 蜜罐对抗开关（沙箱 / 墙钟 / 范围硬边界）以项目设置为准下发到旗下所有未删除任务：
+	// 之前 projectsSync 只把开关写进项目行，已有任务的 honeypot_mode/timeout_seconds/
+	// scope_enforce 保持旧值，导致同步后任务详情「蜜罐对抗」页仍是旧配置。任务级仍可在
+	// 同步之后单独覆盖，直到下一次项目同步重新按项目开关下发。
+	if hpSynced, hpErr := s.syncProjectHoneypotToTasks(pid, req.ScopeEnforce, sandboxEnabled, projectHoneypotMode, wallClockEnabled); hpErr != nil {
+		log.Printf("[project-sync] project %d 蜜罐对抗设置同步失败: %v", pid, hpErr)
+	} else if hpSynced > 0 {
+		resp["honeypot_synced"] = hpSynced
+		log.Printf("[project-sync] project %d 蜜罐对抗设置已同步到 %d 个任务", pid, hpSynced)
+	}
+
 	// 重新选了任务模板 → 把模板内容写进项目下每个未终态任务。
 	// 这是用户口径「模板改了只有重新选一遍才覆盖」的落点：不同步的话，任务永远
 	// 停在创建时复制下来的那一版。
-	if strings.TrimSpace(projNow.PlannerGoal) != "" {
-		// 项目目标套用到「未开跑」任务：goal 文本替换 + goal 节点重建（幂等）。
-		// 已开跑的不动目标（图已按旧目标建好），只更新描述/约束/可见性等元数据。
-		var expIDs []int64
-		var candidates []*Task
-		for _, task := range s.m.List() {
-			if task.ProjectID == nil || *task.ProjectID != pid {
-				continue
-			}
-			if isTerminalStatus(task.lifecycleSnapshot().Status) {
-				continue
-			}
-			candidates = append(candidates, task)
-			expIDs = append(expIDs, task.ExpID)
+	notifyReasons := map[string]string{}
+	projectTasks := make([]*Task, 0)
+	for _, task := range s.m.List() {
+		if task.ProjectID == nil || *task.ProjectID != pid {
+			continue
 		}
-		started, _ := s.m.PG().StartedExplorationIDs(expIDs)
+		if isTerminalStatus(task.lifecycleSnapshot().Status) {
+			continue
+		}
+		projectTasks = append(projectTasks, task)
+	}
+	if strings.TrimSpace(projNow.PlannerGoal) != "" || len(projNow.Goals) > 0 {
+		// 项目目标实时同步：未开跑任务正常套用；已开跑任务不再跳过——按目标文本
+		// + goal 节点增量对齐（保留 human 目标和已达成状态），并唤醒 planner +
+		// 广播给运行中 worker。
 		reapplied := 0
-		for _, task := range candidates {
-			if started[task.ExpID] {
-				continue
-			}
+		for _, task := range projectTasks {
 			target := strings.TrimSpace(task.Name)
 			if target == "" {
 				target = task.ID
 			}
 			goalText := strings.TrimSpace(strings.ReplaceAll(projNow.PlannerGoal, "{target}", target))
-			// 重建 goal 节点：先删 kind=goal，再种项目条目
-			if _, err := s.m.PG().DeleteExplorationNodesByKind(task.ExpID, db.KindGoal); err != nil {
-				log.Printf("[project-sync] task %s 清旧目标节点失败: %v", task.ID, err)
+			added, removed, syncErr := syncTaskProjectGoalNodes(task.Store, projNow.Goals, target)
+			if syncErr != nil {
+				log.Printf("[project-sync] task %s 目标节点同步失败: %v", task.ID, syncErr)
 			}
-			seedGoalSpecs(task, projNow.Goals, target, "project")
-			if err := s.m.ApplyTaskTemplate(task.ID, task.Description, goalText, nil, true); err != nil {
-				log.Printf("[project-sync] task %s 目标套用失败: %v", task.ID, err)
-				continue
+			goalTextChanged := false
+			if goalText != "" && s.m.TaskGoalValue(task.ID) != goalText {
+				if err := s.m.SetTaskGoalLive(task.ID, goalText); err != nil {
+					log.Printf("[project-sync] task %s 目标文本同步失败: %v", task.ID, err)
+					continue
+				}
+				goalTextChanged = true
 			}
-			reapplied++
+			if added > 0 || removed > 0 || goalTextChanged {
+				reapplied++
+				notifyReasons[task.ID] = "项目目标已同步"
+			}
 		}
 		if reapplied > 0 {
-			log.Printf("[project-sync] project %d 项目目标已重新套用到 %d 个未开跑任务", pid, reapplied)
+			log.Printf("[project-sync] project %d 项目目标已同步到 %d 个任务（含已开跑任务）", pid, reapplied)
 			resp["goal_reapplied"] = reapplied
+		}
+	}
+	if cChanged {
+		for _, task := range projectTasks {
+			if prev := notifyReasons[task.ID]; prev != "" {
+				notifyReasons[task.ID] = prev + "；项目约束已更新"
+			} else {
+				notifyReasons[task.ID] = "项目约束已更新"
+			}
+		}
+	}
+	for _, task := range projectTasks {
+		if reason := notifyReasons[task.ID]; reason != "" {
+			s.notifyTaskPolicyLive(task, reason)
 		}
 	}
 
@@ -254,8 +307,13 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[project-sync] task %s 应用模板失败: %v", task.ID, err)
 				continue
 			}
-			if err := s.m.PG().ReplaceTaskTemplateConstraints(task.ExpID, tpl.Constraints); err != nil {
-				log.Printf("[project-sync] task %s 模板约束写入失败: %v", task.ID, err)
+			if !cChanged {
+				// 项目约束本次变了：ReplaceProjectConstraints 已把任务里旧 project 副本及
+				// 与旧项目约束同文的 template 副本清理并换成新清单。这里再写模板约束会把
+				// 模板里的旧约束重新叠回去（r28 前重复约束的直接来源）。
+				if err := s.m.PG().ReplaceTaskTemplateConstraints(task.ExpID, tpl.Constraints); err != nil {
+					log.Printf("[project-sync] task %s 模板约束写入失败: %v", task.ID, err)
+				}
 			}
 			applied++
 		}
@@ -266,6 +324,82 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[project-sync] project %d：新增任务 %d、删除任务 %d、同步任务 %d（资产 %d→%d）",
 		pid, len(created), len(deleted), synced, len(oldSet), len(newSet))
 	writeJSON(w, 200, resp)
+}
+
+// syncProjectHoneypotToTasks 把项目级蜜罐对抗/沙箱/墙钟开关分别下发到项目下所有未删除任务
+// （r37 解耦后三项各管各的，不再用沙箱开关推导 honeypot_mode）：
+//   - 蜜罐模式：直接按项目 honeypot_mode（off/standard/strict）覆盖；
+//   - 沙箱：直接按项目 sandbox_enabled 覆盖任务 sandbox_enabled；
+//   - 墙钟：项目关 → timeout_seconds=0；项目开 → 原有自定义秒数保留，原 0 的任务
+//     补全局默认墙钟预算（全局总开关/墙钟策略关闭或默认值<=0 时保持 0）；
+//   - 范围硬边界：项目 scope_enforce 直接覆盖任务 scope_enforce（历史字段，不参与 egress 判定）。
+//
+// 只更新有变化的行，并同步 Manager 内存快照。
+func (s *Server) syncProjectHoneypotToTasks(pid int64, scopeEnforce, sandboxEnabled bool, honeypotMode string, wallClockEnabled bool) (int, error) {
+	rows, err := s.m.PG().Query(`
+SELECT id, COALESCE(honeypot_mode,'off'), COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(scope_enforce,false), COALESCE(timeout_seconds,0)
+FROM tasks WHERE project_id=$1 AND deleted_at IS NULL`, pid)
+	if err != nil {
+		return 0, err
+	}
+	type row struct {
+		id      int64
+		mode    string
+		sandbox bool
+		scope   bool
+		timeout int
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.mode, &r.sandbox, &r.scope, &r.timeout); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	policy := s.loadHoneypotPolicy()
+	defaultWall := 0
+	if policy.Enabled && policy.WallClockEnabled && policy.Budget.TimeoutSeconds > 0 {
+		defaultWall = policy.Budget.TimeoutSeconds
+	}
+	updated := 0
+	for _, old := range list {
+		newMode := strings.ToLower(strings.TrimSpace(honeypotMode))
+		if newMode != "off" && newMode != "standard" && newMode != "strict" {
+			newMode = "off"
+		}
+		newSandbox := sandboxEnabled
+		newTimeout := old.timeout
+		if !wallClockEnabled {
+			newTimeout = 0
+		} else if newTimeout == 0 && defaultWall > 0 {
+			newTimeout = defaultWall
+		}
+		if newMode == old.mode && newSandbox == old.sandbox && newTimeout == old.timeout && scopeEnforce == old.scope {
+			continue
+		}
+		modeVal, sandboxVal, timeoutVal, scopeVal := newMode, newSandbox, newTimeout, scopeEnforce
+		patch := db.TaskBudgetPatch{
+			HoneypotMode:   &modeVal,
+			SandboxEnabled: &sandboxVal,
+			TimeoutSeconds: &timeoutVal,
+			ScopeEnforce:   &scopeVal,
+		}
+		if _, err := s.m.PG().UpdateTaskBudget(old.id, patch); err != nil {
+			log.Printf("[project-sync] task %d 蜜罐设置同步失败: %v", old.id, err)
+			continue
+		}
+		s.m.ApplyTaskBudgetPatch(strconv.FormatInt(old.id, 10), patch)
+		updated++
+	}
+	return updated, nil
 }
 
 // syncProjectTaskSet 按资产差异增删任务。added 逐个建任务并入队；removed 找到
@@ -298,6 +432,20 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 	if descTmpl == "" {
 		descTmpl = "目标：{target}"
 	}
+	sandboxEnabled := proj.SandboxEnabled
+	if req.SandboxEnabled != nil {
+		sandboxEnabled = *req.SandboxEnabled
+	}
+	wallClockEnabled := proj.WallClockEnabled
+	if req.WallClockEnabled != nil {
+		wallClockEnabled = *req.WallClockEnabled
+	}
+	honeypotMode := strings.ToLower(strings.TrimSpace(req.HoneypotMode))
+	if honeypotMode == "" {
+		honeypotMode = proj.HoneypotMode
+	}
+	hp := s.loadHoneypotPolicy()
+	mode, sandboxInherited, timeout := resolveTaskSecuritySettings(hp, honeypotMode, &sandboxEnabled, &wallClockEnabled, 0)
 	for _, target := range added {
 		if existing[strings.ToLower(target)] {
 			continue
@@ -320,6 +468,10 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 			ProjectID:       &pid,
 			CategoryID:      tplCategory(tpl),
 			CoverageEnabled: boolPtr(true),
+			ScopeEnforce:    boolPtr(req.ScopeEnforce),
+			HoneypotMode:    mode,
+			SandboxEnabled:  &sandboxInherited,
+			TimeoutSeconds:  timeout,
 		})
 		if err != nil {
 			log.Printf("[project-sync] project %d 新增任务 %q 失败: %v", pid, target, err)
@@ -394,7 +546,7 @@ func (s *Server) projectTaskIDsForTarget(pid int64, target string) []int64 {
 // fullDeleteOptions 是「完整删除」：资产/流量/文件/漏洞/证据/报告/LLM/情报/图谱全清。
 func fullDeleteOptions() DeleteTaskOptions {
 	return DeleteTaskOptions{
-		DeleteAssets: true, DeleteTraffic: true, DeleteFiles: true, DeleteFindings: true,
+		DeleteAssets: true, DeleteTraffic: true, DeleteFiles: true, DeleteSandboxSnapshots: true, DeleteFindings: true,
 		DeleteLLMRecords: true, DeleteIntel: true, DeleteProjectGraph: true,
 		DeleteReports: true, DeleteEvidence: true,
 	}
@@ -459,7 +611,8 @@ func (s *Server) deleteTasksParallelCtx(ctx context.Context, ids []int64, opts D
 	return deleted, failed
 }
 
-// constraintsChanged 判断请求里的约束与库里现有的是否不同（按 kind+text 集合比）。
+// constraintsChanged 判断请求里的约束与库里现有的是否不同（按 kind+text 集合比，
+// 与 ReplaceProjectConstraints 同口径先 trim + lower，避免空白/大小写触发无谓同步）。
 func constraintsChanged(pg *db.DB, pid int64, next []db.ConstraintInput) bool {
 	cur, err := pg.ListProjectConstraints(pid)
 	if err != nil {
@@ -467,7 +620,12 @@ func constraintsChanged(pg *db.DB, pid int64, next []db.ConstraintInput) bool {
 	}
 	want := map[string]bool{}
 	for _, c := range next {
-		want[c.Kind+"\x00"+c.Text] = true
+		kind := strings.ToLower(strings.TrimSpace(c.Kind))
+		text := strings.TrimSpace(c.Text)
+		if kind == "" || text == "" {
+			continue
+		}
+		want[kind+"\x00"+text] = true
 	}
 	have := map[string]bool{}
 	for _, c := range cur {

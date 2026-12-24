@@ -132,15 +132,20 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+// ScopeAutoApproveForTask 由 server 注入全局范围扩张审批策略（all/covered/off）；
+// 默认 all。add_task_scope 按该策略决定 approved 或 pending，
+// 由 egress/覆盖度只采信 state=approved 的行。
+var ScopeAutoApproveForTask = func(taskID int64) string { return db.ScopeAutoApproveAll }
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
 		"insert_assets",
 		"批量登记新发现的资产，一次可混合多种类型（type 见枚举）。\n"+
-			"★登记只进资产清单（情报/交接），【不改变授权范围】：新发现的主机不在测试范围里，要测它必须由规划者调用 add_task_scope 显式登记（写明依据）。\n"+
+			"★范围规则（r37）：已声明基线内的资产（同 root domain 的主机、基线 IP/CIDR 内的地址）会自动登记为已批准范围（精确 host / URL / IP，source=auto），无需再调 add_task_scope；超出基线的资产只进资产清单，不扩大授权范围，要测试它必须由规划者调用 add_task_scope 走策略审批（写明依据）。\n"+
 			"各类型必填字段：root_domain→domain；ip→ip（须为 IPv4/IPv6，非主机名）；subdomain→domain；app→app_name；service(HTTP)→url；service(非HTTP)→service_name+port（ip/domain 至少填一个）；endpoint→url+method。其余字段含义见各自说明。\n"+
 			"auth/technologies/params 为追加合并(append)，不覆盖原值。\n"+
-			"返回：{results:[{index,id,type}], errors:[{index,error}]}",
+			"返回：{results:[{index,id,type,scope_state}], errors:[{index,error}]}；scope_state=approved 表示已自动纳入已批准范围，out_of_baseline 表示超出基线需规划者审批，not_scope_asset 表示接口/应用不单独扩范围。",
 		obj(map[string]any{
 			// task_id 不暴露给模型：worker 归属哪个 task 由程序经 SetTaskID 权威赋值(见 handler)。
 			"assets": map[string]any{
@@ -230,9 +235,10 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			taskID := t.taskID
 
 			type result struct {
-				Index int    `json:"index"`
-				ID    int64  `json:"id"`
-				Type  string `json:"type"`
+				Index      int    `json:"index"`
+				ID         int64  `json:"id"`
+				Type       string `json:"type"`
+				ScopeState string `json:"scope_state,omitempty"`
 			}
 			type errEntry struct {
 				Index int    `json:"index"`
@@ -395,9 +401,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					errs = append(errs, errEntry{Index: i, Error: err.Error()})
 					continue
 				}
-				results = append(results, result{Index: i, ID: id, Type: typ})
 				t.writes.Assets++
 				t.anchorOwner(id)
+				scopeState := ""
 				if taskID > 0 {
 					var sourceNodeID *int64
 					if t.ownerNode > 0 {
@@ -409,11 +415,27 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						summary = fmt.Sprintf("Worker 意图 #%d 通过 insert_assets 登记", t.ownerNode)
 					}
 					_ = t.as.SetTaskAssetSource(taskID, id, "agent", summary, sourceNodeID)
+					// r37：基线内自动扩精确范围（同 root domain / 基线 IP/CIDR），
+					// 超基线不写 task_scope，由 planner 调 add_task_scope 走策略审批。
+					if !t.coverageDisabled {
+						scopeAssetType := typ
+						scopeDomain := item.Domain
+						scopeURL := item.URL
+						scopeIP := item.IP
+						if typ == "service" && scopeURL == "" {
+							// 非 HTTP 服务没有完整 URL，不自动扩端口范围。
+							scopeAssetType = "endpoint"
+						}
+						if _, added, state, aerr := t.as.AddAutoScopeIfBaseline(taskID, scopeAssetType, scopeDomain, scopeURL, scopeIP); aerr == nil {
+							if added {
+								scopeState = state
+							} else if state != "not_scope_asset" && state != "unsupported" && state != "empty" {
+								scopeState = state
+							}
+						}
+					}
 				}
-				// 发现≠授权（V13-SCOPE）：insert_assets 不再自动写 task_scope——worker
-				// 扫到/连到的新主机只进资产清单，授权边界不跟着长。要测新发现主机，
-				// 必须由规划者显式调 add_task_scope（写 reason，可审计）。
-				// 覆盖度分母因此只含「创建时明确给出 + 规划者显式登记」的范围。
+				results = append(results, result{Index: i, ID: id, Type: typ, ScopeState: scopeState})
 			}
 
 			return jsonResult(map[string]any{
@@ -485,7 +507,8 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 		"把测试范围加入【本任务】——这是本任务的授权边界，也是资产测试覆盖度的分母。\n"+
 			"kind 支持：service(一个具体 URL) / company(整个公司名下资产) / root_domain(整个根域，含所有子域) / subdomain(单个精确子域) / ip / cidr / icp / keyword。\n"+
 			"★最小范围：目标/描述给的是 URL（带 http(s):// 或端口/路径）时，必须用 service 传【完整 URL】，不要降级成 ip 或 subdomain——降级＝把「这个站点的这个入口」放大成「这个 IP/域名的所有端口所有路径」。\n"+
-			"说明：worker 发现的新主机【不会】自动进范围（发现≠授权）；要测范围外的新主机，必须用本工具显式登记并在 reason 写明依据（来自目标哪句话/同属已授权根域）。\n"+
+			"★基线自动扩 + 超基线审批（r37）：worker 发现的基线内资产（同 root domain 主机、基线已声明 IP/CIDR 内地址）已自动登记为已批准范围，无需重复添加；只有确实需要【超出基线】扩张（新根域、同 C 段但基线只有单个 IP、整公司等）才调用本工具并写明依据。\n"+
+			"按全局策略处理：all=所有合法 Agent 申请直接 approved；covered=仅基线覆盖自动批准，超基线转 pending；off=Agent 申请一律 pending 等待人工审批。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。\n"+
 			"value：company 传公司名或 id(公司须已存在)；service 传完整 URL；root_domain/subdomain 传域名；ip/cidr 传 IP 或网段；icp/keyword 传备案号或企业关键词。\n"+
 			"务必给 reason 说明依据(可审计)。多条用 entries 数组。",
 		obj(map[string]any{
@@ -515,17 +538,32 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
 			}
+			source := t.scopeSource
+			if source == "" {
+				source = "agent"
+			}
+			policy := db.ScopeAutoApproveAll
+			if source == "agent" && ScopeAutoApproveForTask != nil {
+				policy = ScopeAutoApproveForTask(t.taskID)
+			}
 			var added []map[string]any
 			errs := map[string]string{}
 			for i, e := range items {
-				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
+				ts, err := t.as.AddAgentScopeWithPolicy(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, source, policy)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
-				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+				added = append(added, map[string]any{
+					"id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net,
+					"value": ts.Value, "company_id": ts.CompanyID,
+					"state": ts.State, "approval_pending": ts.State == db.ScopeStatePending,
+				})
 			}
-			out := map[string]any{"added": added}
+			out := map[string]any{"added": added, "policy": policy}
+			if source == "agent" {
+				out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母；pending 需人工在任务范围卡片批准。"
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

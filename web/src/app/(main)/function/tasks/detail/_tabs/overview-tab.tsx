@@ -25,6 +25,7 @@ import {
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -32,15 +33,16 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { EgressScopeCard } from "./assets-tab";
 import type {
   Asset,
   AssetInterceptKind,
   AssetInterceptRule,
-  Finding,
   ModelTokenStat,
   Stats,
   Task,
   TaskConstraint,
+  TaskEgressScope,
   TaskGoal,
   TaskNode,
   TaskScopeRow,
@@ -72,6 +74,7 @@ const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
   company: "公司",
   root_domain: "根域名",
   subdomain: "子域名",
+  service: "URL",
   ip: "IP",
   cidr: "网段",
   icp: "ICP",
@@ -82,6 +85,12 @@ const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   auto: "自动",
   agent: "Agent",
   manual: "手动",
+};
+
+const SCOPE_STATE_LABELS: Record<string, string> = {
+  approved: "已批准",
+  pending: "待审批",
+  rejected: "已拒绝",
 };
 
 function StatCard({
@@ -111,8 +120,13 @@ function StatCard({
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
-  const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [intentCounts, setIntentCounts] = React.useState({ total: 0, open: 0, running: 0, blocked: 0 });
+  const [runningIntents, setRunningIntents] = React.useState<TaskNode[]>([]);
+  const [blockedIntents, setBlockedIntents] = React.useState<TaskNode[]>([]);
+  const [findingTotal, setFindingTotal] = React.useState(0);
+  const [recentFindings, setRecentFindings] = React.useState<
+    { id: string | number; name: string; vulnclass: string; severity: string; summary: string; created_at: string }[]
+  >([]);
   const [coverage, setCoverage] = React.useState<{
     enabled: boolean;
     scope_rows: number;
@@ -318,6 +332,21 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  // 人工审批超基线 pending 范围：approve/reject 后刷新列表（egress 30s 内自动生效）。
+  const reviewScope = async (row: TaskScopeRow, state: "approved" | "rejected") => {
+    setScopeBusy(true);
+    setScopeErr("");
+    try {
+      if (state === "approved") await api.approveTaskScope(taskId, row.id);
+      else await api.rejectTaskScope(taskId, row.id);
+      await loadScope();
+    } catch (e) {
+      setScopeErr(e instanceof Error ? e.message : "审批失败");
+    } finally {
+      setScopeBusy(false);
+    }
+  };
+
   const markRerun = (key: string, on: boolean) =>
     setRerunning((prev) => {
       const next = new Set(prev);
@@ -331,7 +360,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     markRerun(id, true);
     try {
       await api.rerunIntent(taskId, id);
-      setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
+      setBlockedIntents((prev) => prev.filter((i) => i.id !== id));
+      setIntentCounts((prev) => ({ ...prev, blocked: Math.max(0, prev.blocked - 1), open: prev.open + 1 }));
     } catch {
       // 失败忽略：下次轮询仍显示 blocked，用户可再点
     } finally {
@@ -344,7 +374,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     markRerun("__all__", true);
     try {
       await api.rerunBlocked(taskId);
-      setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
+      setBlockedIntents([]);
+      setIntentCounts((prev) => ({ ...prev, open: prev.open + prev.blocked, blocked: 0 }));
     } catch {
       // ignore
     } finally {
@@ -357,14 +388,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     let loading = false;
 
     const load = async () => {
-      if (loading) return;
+      if (loading || document.hidden) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
+        const [taskResp, statsResp, overviewResp] = await Promise.all([
           api.task(taskId),
           api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
+          api.taskOverview(taskId),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -381,8 +411,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             : taskResp,
         );
         setStats(statsResp);
-        setIntents(intentsResp);
-        setFindings(findingsResp);
+        setIntentCounts(overviewResp.intents);
+        setRunningIntents(overviewResp.intents.running_items ?? []);
+        setBlockedIntents(overviewResp.intents.blocked_items ?? []);
+        setFindingTotal(overviewResp.findings.total ?? 0);
+        setRecentFindings(overviewResp.findings.recent ?? []);
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -407,20 +440,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadConstraints();
     const timer = setInterval(() => {
       void load();
+      if (document.hidden) return;
       void loadTokens();
       void loadGoals();
       void loadConstraints();
-    }, 3000);
+    }, 5000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
 
-  const running = intents.filter((i) => i.state === "running");
-  const open = intents.filter((i) => i.state === "open");
-  const blocked = intents.filter((i) => i.state === "blocked");
-  const taskFindings = findings.filter((f) => f.task_id === taskId);
+  const running = runningIntents;
+  const blocked = blockedIntents;
+  const openCount = intentCounts.open;
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
@@ -706,6 +739,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskTestAssetsCard taskId={taskId} />
+      <TaskEgressScopeCard taskId={taskId} />
       <TaskInterceptRulesCard taskId={taskId} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
@@ -831,6 +865,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               <NativeSelectOption value="root_domain">根域名</NativeSelectOption>
               <NativeSelectOption value="subdomain">子域名</NativeSelectOption>
+              <NativeSelectOption value="service">URL</NativeSelectOption>
               <NativeSelectOption value="ip">IP</NativeSelectOption>
               <NativeSelectOption value="cidr">网段</NativeSelectOption>
               <NativeSelectOption value="icp">ICP</NativeSelectOption>
@@ -842,13 +877,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               placeholder={
                 scopeKind === "company"
                   ? "公司名或 id"
-                  : scopeKind === "ip" || scopeKind === "cidr"
-                    ? "如 10.0.0.1 或 10.0.0.0/24"
-                    : scopeKind === "icp"
-                      ? "如 京ICP备12345678号-1"
-                      : scopeKind === "keyword"
-                        ? "如 企业名称关键词"
-                        : "如 example.com"
+                  : scopeKind === "service"
+                    ? "如 https://host:8443/path"
+                    : scopeKind === "ip" || scopeKind === "cidr"
+                      ? "如 10.0.0.1 或 10.0.0.0/24"
+                      : scopeKind === "icp"
+                        ? "如 京ICP备12345678号-1"
+                        : scopeKind === "keyword"
+                          ? "如 企业名称关键词"
+                          : "如 example.com"
               }
               value={scopeValueInput}
               onChange={(e) => setScopeValueInput(e.target.value)}
@@ -877,6 +914,40 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
                   <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                  <Badge
+                    variant="outline"
+                    className={
+                      row.state === "pending"
+                        ? "shrink-0 border-amber-300 text-amber-700"
+                        : row.state === "rejected"
+                          ? "shrink-0 border-red-300 text-red-600"
+                          : "shrink-0 border-emerald-300 text-emerald-700"
+                    }
+                  >
+                    {SCOPE_STATE_LABELS[row.state ?? "approved"] ?? row.state}
+                  </Badge>
+                  {row.state === "pending" && row.task_id.toString() === taskId ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-6 shrink-0 px-1.5 text-xs"
+                        disabled={scopeBusy}
+                        onClick={() => void reviewScope(row, "approved")}
+                      >
+                        批准
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5 text-xs text-red-600"
+                        disabled={scopeBusy}
+                        onClick={() => void reviewScope(row, "rejected")}
+                      >
+                        拒绝
+                      </Button>
+                    </>
+                  ) : null}
                   {row.task_id.toString() === taskId ? (
                     <Button
                       size="sm"
@@ -916,7 +987,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">运行中 Worker</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
+            <div className="mt-1 text-lg font-semibold tabular-nums">{intentCounts.running}</div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">最近活动</div>
@@ -970,19 +1041,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-red-600">{findingTotal}</div>
               <div className="text-xs text-muted-foreground">确认漏洞</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-blue-600">{intentCounts.running}</div>
               <div className="text-xs text-muted-foreground">执行中</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
+              <div className="text-2xl font-semibold tabular-nums">{openCount}</div>
               <div className="text-xs text-muted-foreground">frontier 待领</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-red-600">{intentCounts.blocked}</div>
               <div className="text-xs text-muted-foreground">被拦意图</div>
             </div>
           </CardContent>
@@ -995,25 +1066,25 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            {taskFindings.slice(0, 6).map((f) => (
+            {recentFindings.map((f) => (
               <div key={f.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="severity" value={f.severity} dot />
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">暂无发现</p>}
+            {findingTotal === 0 && <p className="text-sm text-muted-foreground">暂无发现</p>}
           </CardContent>
         </Card>
       </div>
 
       {/* Blocked intents — 出错/被拦(如 LLM 网络问题)的意图，可一键重跑：置回 open，
           worker 会重新认领、从头再跑（已写回图谱的数据保留）；任务若已终态/暂停会自动复活。 */}
-      {blocked.length > 0 && (
+      {intentCounts.blocked > 0 && (
         <Card className="border-red-500/30">
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-sm">
               <AlertTriangleIcon className="size-4 text-red-500" /> 被拦/出错意图
-              <span className="text-xs font-normal text-muted-foreground">（共 {blocked.length} 条，可重跑）</span>
+              <span className="text-xs font-normal text-muted-foreground">（共 {intentCounts.blocked} 条，可重跑）</span>
             </CardTitle>
             <Button size="sm" variant="outline" disabled={rerunning.has("__all__")} onClick={() => void rerunAll()}>
               <RefreshCwIcon className={`size-3.5 ${rerunning.has("__all__") ? "animate-spin" : ""}`} />
@@ -1021,7 +1092,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </Button>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            {blocked.slice(0, 20).map((i) => (
+            {blocked.map((i) => (
               <div key={i.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="intent" value={i.state} />
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
@@ -1037,9 +1108,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 </Button>
               </div>
             ))}
-            {blocked.length > 20 && (
+            {intentCounts.blocked > 20 && (
               <p className="text-xs text-muted-foreground">
-                仅显示前 20 条，点「全部重跑」处理剩余 {blocked.length - 20} 条。
+                仅显示前 20 条，点「全部重跑」处理剩余 {intentCounts.blocked - 20} 条。
               </p>
             )}
           </CardContent>
@@ -1048,9 +1119,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label="待领意图" value={open.length} icon={ShieldCheckIcon} sub="frontier 开放" />
-        <StatCard label="确认发现" value={taskFindings.length} icon={BugIcon} sub="本任务" />
-        <StatCard label="意图总数" value={intents.length} icon={AlertTriangleIcon} sub="本任务全部意图" />
+        <StatCard label="待领意图" value={openCount} icon={ShieldCheckIcon} sub="frontier 开放" />
+        <StatCard label="确认发现" value={findingTotal} icon={BugIcon} sub="本任务" />
+        <StatCard label="意图总数" value={intentCounts.total} icon={AlertTriangleIcon} sub="本任务全部意图" />
       </div>
     </div>
   );
@@ -1151,6 +1222,30 @@ function assetPayloadFor(target: string): Record<string, unknown> {
 //   - 同一资产多套账号密码：多行共用同一个 assetId / target，保存时整段替换 auth；
 //   - 已有资产：整段替换 auth（改密码要顶掉旧条目，Upsert 会合并）；
 //   - 新行：按目标类型 Upsert 并挂到本任务。
+// 总览页直接展示「允许请求范围」（与测试资产 tab 共用同一卡片），打开任务即可
+// 核对当前任务锁定的 egress 白名单（当前环境 DNS + 公网 DNS 双解析结果）。
+function TaskEgressScopeCard({ taskId }: { taskId: string }) {
+  const [data, setData] = React.useState<TaskEgressScope | null>(null);
+  React.useEffect(() => {
+    let alive = true;
+    const load = () => {
+      api
+        .taskEgressScope(taskId)
+        .then((d) => {
+          if (alive) setData(d);
+        })
+        .catch(() => {});
+    };
+    load();
+    const t = setInterval(load, 10_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [taskId]);
+  return <EgressScopeCard data={data} />;
+}
+
 function TaskTestAssetsCard({ taskId }: { taskId: string }) {
   const [rows, setRows] = React.useState<TaskAssetRow[]>([]);
   const [initialAssetIds, setInitialAssetIds] = React.useState<number[]>([]);

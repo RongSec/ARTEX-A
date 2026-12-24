@@ -583,7 +583,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		return s.readerDrillAnswer(ctx, readerRuntime, req)
 	})
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
-	pl.SetGuard(s.newPlannerGuard()) // V9-SCOPE：hint 里的外部资产对规划者自己的探测同样拦截（只跑范围规则）
+	pl.SetGuard(s.newPlannerGuard()) // 规划者跳过 DB 规则/判官，保留蜜罐硬拦截与 WebFetch 窄校验
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetReproEnricher(s.reproEnricherFor()) // T14(2/2): 同 worker
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -614,6 +614,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	main.SetPolicySyncNotifier(func(taskID int64, summary string) {
+		s.broadcastTaskPolicyByID(taskID, summary)
+	})
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,

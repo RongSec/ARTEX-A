@@ -102,6 +102,8 @@ function fmtBytes(n: number): string {
 //     so refresh / tab-switch / sleep / reconnect never drop the newest records.
 
 const PAGE = 200; // history page size
+const INTENT_FIRST_PAGE = 30; // worker session list: only recent page on first paint (huge tasks used to render 300+ rows)
+const INTENT_OLDER_PAGE = 100; // load older worker sessions on demand
 const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
 const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
@@ -1445,7 +1447,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setOlderIntentsHasMore(false);
     const load = () =>
       api
-        .intentsPage(taskId, 0, 300)
+        .intentsPage(taskId, 0, INTENT_FIRST_PAGE)
         .then((r) => {
           if (!active) return;
           const freshIds = new Set(r.items.map((item) => item.id));
@@ -1482,7 +1484,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (!Number.isFinite(minId)) return;
     setLoadingOlderIntents(true);
     api
-      .intentsPage(taskId, minId, 300)
+      .intentsPage(taskId, minId, INTENT_OLDER_PAGE)
       .then((r) => {
         setOlderIntents((prev) => {
           const seen = new Set([...intents, ...prev].map((n) => n.id));

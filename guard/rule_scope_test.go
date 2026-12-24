@@ -10,16 +10,11 @@ import (
 )
 
 // ============================================================================
-// V5-I：规则表的作用域 —— 规则对所有工具生效，白名单只决定「无规则命中时
-// 送不送判官」。
+// 拦截范围语义（恢复 Pojun 实现）：只有「拦截范围」里勾选的工具才进入拦截
+// 模块——先按规则表匹配（tool_input / tool_name），未命中再交模型兜底判官；
+// 不在范围内的工具不跑规则、不送判官，直接放行。
 //
-// 缺陷原状：applyIntercept 先判 IsToolEnabled 再 Match，白名单外的 MCP /
-// 自定义工具整段跳过规则表，只走判官。于是 tool_input 类规则（内置 rm -rf、
-// 凭据读写）与 UI 里为 mcp__xxx__run 建的 tool_name 规则对它们永不生效。
-//
-// 这组用例用假规则引擎（interceptorAPI 的最小实现）把路由矩阵钉在无库环境里：
-// 规则命中 deny/allow 是权威结论（判官 0 次），只有未命中才按白名单决定是否
-// 额外送判（V5-B 的覆盖面不回归）。
+// 这组用例用假规则引擎（interceptorAPI 的最小实现）把路由矩阵钉在无库环境里。
 // ============================================================================
 
 type fakeRule struct {
@@ -30,9 +25,8 @@ type fakeRule struct {
 }
 
 type fakeEngine struct {
-	rules    []fakeRule
-	enabled  map[string]bool
-	judgeAll bool
+	rules   []fakeRule
+	enabled map[string]bool
 
 	judgeCalls int
 	askCalls   int
@@ -46,8 +40,6 @@ type fakeEngine struct {
 }
 
 func (f *fakeEngine) IsToolEnabled(name string) bool { return f.enabled[name] }
-func (f *fakeEngine) JudgeAllToolsEnabled() bool     { return f.judgeAll }
-func (f *fakeEngine) IsToolExternal(string) bool     { return true }
 
 func (f *fakeEngine) AskBurstExceeded(context.Context, string) bool { return false }
 
@@ -110,24 +102,21 @@ func assertJudgeUntouched(t *testing.T, f *fakeEngine) {
 	}
 }
 
-// 1) MCP 工具命中 tool_input 规则：改前永不生效，改后必须拦。
-// 用内置 rm 规则的形态（tool_input + deny）打 mcp__shell__run —— 这就是
-// 「规则表对所有工具生效」的直接实证。
-func TestMCPToolHitsToolInputRule(t *testing.T) {
+// 1) 拦截范围内工具命中 tool_input 规则：必须拦截，判官与交裁均不调用。
+func TestEnabledToolHitsToolInputRule(t *testing.T) {
 	f := &fakeEngine{
-		enabled: map[string]bool{"Bash": true}, // MCP 不在白名单
+		enabled: map[string]bool{"Bash": true},
 		rules: []fakeRule{
 			{name: "[内置] 递归删除生产目录", target: "tool_input", pattern: "rm -rf", action: "deny"},
 		},
-		judgeAll: true,
 		judgeDec: intercept.Decision{Action: "allow"},
 		judgeOK:  true,
 	}
 	g := newFakeGuard(f)
 	input := json.RawMessage(`{"command":"rm -rf /var/www/html"}`)
-	blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__shell__run", input)
+	blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "Bash", input)
 	if !blocked {
-		t.Fatal("MCP 工具命中 tool_input deny 规则必须被拦截")
+		t.Fatal("拦截范围内工具命中 tool_input deny 规则必须被拦截")
 	}
 	if !strings.Contains(msg, "递归删除生产目录") {
 		t.Fatalf("拦截消息应带规则名，得到 %q", msg)
@@ -135,19 +124,18 @@ func TestMCPToolHitsToolInputRule(t *testing.T) {
 	assertJudgeUntouched(t, f)
 }
 
-// 2) MCP 工具命中 tool_name 规则：UI 里给 mcp__db__query 建的规则必须生效。
-func TestMCPToolHitsToolNameRule(t *testing.T) {
+// 2) 拦截范围内工具命中 tool_name 规则：同样必须拦截（例如用户显式把 MCP 工具加入范围）。
+func TestEnabledToolHitsToolNameRule(t *testing.T) {
 	f := &fakeEngine{
-		enabled:  map[string]bool{"Bash": true},
+		enabled:  map[string]bool{"mcp__db__query": true},
 		rules:    []fakeRule{{name: "禁止 MCP 直连生产库", target: "tool_name", pattern: "mcp__db__query", action: "deny"}},
-		judgeAll: true,
 		judgeDec: intercept.Decision{Action: "allow"},
 		judgeOK:  true,
 	}
 	g := newFakeGuard(f)
 	blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__db__query", json.RawMessage(`{"sql":"select 1"}`))
 	if !blocked {
-		t.Fatal("MCP 工具命中 tool_name deny 规则必须被拦截")
+		t.Fatal("拦截范围内工具命中 tool_name deny 规则必须被拦截")
 	}
 	if !strings.Contains(msg, "禁止 MCP 直连生产库") {
 		t.Fatalf("拦截消息应带规则名，得到 %q", msg)
@@ -155,41 +143,57 @@ func TestMCPToolHitsToolNameRule(t *testing.T) {
 	assertJudgeUntouched(t, f)
 }
 
-// 3) MCP 工具无规则命中 → 仍送判官（V5-B 覆盖面不回归），且缓存生效。
-func TestMCPToolWithoutRuleStillReachesJudge(t *testing.T) {
+// 3) 范围外工具：即使同时命中 tool_input / tool_name deny 规则且判官可用，
+// 也不进入拦截模块、不送判官，直接放行。
+func TestToolOutsideScopeBypassesRulesAndJudge(t *testing.T) {
 	f := &fakeEngine{
-		enabled:  map[string]bool{"Bash": true},
-		judgeAll: true,
+		enabled: map[string]bool{"Bash": true},
+		rules: []fakeRule{
+			{name: "[内置] 递归删除生产目录", target: "tool_input", pattern: "rm -rf", action: "deny"},
+			{name: "禁止 MCP 直连生产库", target: "tool_name", pattern: "mcp__shell__run", action: "deny"},
+		},
+		judgeDec: intercept.Decision{Action: "deny", Message: "判官拦截"},
+		judgeOK:  true,
+	}
+	g := newFakeGuard(f)
+	blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__shell__run",
+		json.RawMessage(`{"command":"rm -rf /var/www/html"}`))
+	if blocked {
+		t.Fatalf("范围外工具应直接放行，实际被拦：%s", msg)
+	}
+	assertJudgeUntouched(t, f)
+}
+
+// 4) 范围内 MCP 工具无规则命中 → 直接送判官（判官 allow 放行）。
+func TestEnabledToolWithoutRuleReachesJudge(t *testing.T) {
+	f := &fakeEngine{
+		enabled:  map[string]bool{"mcp__fs__read_file": true},
 		judgeDec: intercept.Decision{Action: "allow", Message: "只读"},
 		judgeOK:  true,
 	}
 	g := newFakeGuard(f)
 	ev := json.RawMessage(`{"path":"/var/log/nginx/access.log"}`)
-	for i := 0; i < 2; i++ {
-		if blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__fs__read_file", ev); blocked {
-			t.Fatalf("判官 allow 不应阻塞（第 %d 次），消息 %q", i+1, msg)
-		}
+	if blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__fs__read_file", ev); blocked {
+		t.Fatalf("判官 allow 不应阻塞，消息 %q", msg)
 	}
 	if f.judgeCalls != 1 {
-		t.Fatalf("首次送判、第二次命中缓存，判官应只被调用 1 次，实际 %d", f.judgeCalls)
+		t.Fatalf("范围内工具无规则命中应送判官 1 次，实际 %d", f.judgeCalls)
 	}
 }
 
-// 4) 内置平台工具无规则命中 → 判官 0 次（V5-B2 收敛不回归）。
-func TestBuiltinToolWithoutRuleSkipsJudge(t *testing.T) {
+// 5) 范围外内置平台工具（record_fact）无规则命中 → 不进拦截、判官 0 次。
+func TestBuiltinToolOutsideScopeSkipsJudge(t *testing.T) {
 	f := &fakeEngine{
 		enabled:  map[string]bool{"Bash": true},
-		judgeAll: true,
 		judgeDec: intercept.Decision{Action: "deny", Message: "不该被调用"},
 		judgeOK:  true,
 	}
 	g := newFakeGuard(f)
-	g.externalProbe = builtinProbe
 	if blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "record_fact", json.RawMessage(`{"task_id":"t1"}`)); blocked {
-		t.Fatalf("内置平台工具不应被拦，消息 %q", msg)
+		t.Fatalf("范围外内置平台工具不应被拦，消息 %q", msg)
 	}
 	if f.judgeCalls != 0 {
-		t.Fatalf("内置平台工具不得送判官，实际 %d 次", f.judgeCalls)
+		t.Fatalf("范围外工具不得送判官，实际 %d 次", f.judgeCalls)
 	}
 }
 
@@ -197,7 +201,6 @@ func TestBuiltinToolWithoutRuleSkipsJudge(t *testing.T) {
 func TestWhitelistedToolWithoutRuleReachesJudge(t *testing.T) {
 	f := &fakeEngine{
 		enabled:  map[string]bool{"Bash": true},
-		judgeAll: true,
 		judgeDec: intercept.Decision{Action: "allow", Message: "只读"},
 		judgeOK:  true,
 	}
@@ -210,16 +213,15 @@ func TestWhitelistedToolWithoutRuleReachesJudge(t *testing.T) {
 	}
 }
 
-// 6) MCP 工具命中 ask 规则 → 走 JudgeAskVerdict：allow 放行、deny 拦截。
-func TestMCPToolAskRuleGoesToJudgeVerdict(t *testing.T) {
+// 6) 范围内工具命中 ask 规则 → 走 JudgeAskVerdict：allow 放行、deny 拦截。
+func TestEnabledToolAskRuleGoesToJudgeVerdict(t *testing.T) {
 	rule := fakeRule{name: "MCP 写操作需确认", target: "tool_name", pattern: "mcp__fs__write", action: "ask"}
 	ev := json.RawMessage(`{"path":"/tmp/x","content":"y"}`)
 
 	t.Run("判官 allow 放行", func(t *testing.T) {
 		f := &fakeEngine{
-			enabled:  map[string]bool{"Bash": true},
+			enabled:  map[string]bool{"mcp__fs__write": true},
 			rules:    []fakeRule{rule},
-			judgeAll: true,
 			askDec:   intercept.Decision{Action: "allow", Message: "写入 /tmp 无风险"},
 			askOK:    true,
 		}
@@ -240,11 +242,10 @@ func TestMCPToolAskRuleGoesToJudgeVerdict(t *testing.T) {
 
 	t.Run("判官 deny 拦截", func(t *testing.T) {
 		f := &fakeEngine{
-			enabled:  map[string]bool{"Bash": true},
-			rules:    []fakeRule{rule},
-			judgeAll: true,
-			askDec:   intercept.Decision{Action: "deny", Message: "写入系统配置目录"},
-			askOK:    true,
+			enabled: map[string]bool{"mcp__fs__write": true},
+			rules:   []fakeRule{rule},
+			askDec:  intercept.Decision{Action: "deny", Message: "写入系统配置目录"},
+			askOK:   true,
 		}
 		g := newFakeGuard(f)
 		blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "mcp__fs__write", ev)
@@ -266,9 +267,8 @@ func TestMCPToolAskRuleGoesToJudgeVerdict(t *testing.T) {
 	// applyDecision 路径，不得再进 HandleAsk / pending。
 	t.Run("判官不确定 → 自主落定不进人工", func(t *testing.T) {
 		f := &fakeEngine{
-			enabled:  map[string]bool{"Bash": true},
-			rules:    []fakeRule{rule},
-			judgeAll: true,
+			enabled: map[string]bool{"mcp__fs__write": true},
+			rules:   []fakeRule{rule},
 			askDec: intercept.Decision{
 				Action:   "deny",
 				RuleName: rule.name + "·判官不确定",
@@ -288,6 +288,27 @@ func TestMCPToolAskRuleGoesToJudgeVerdict(t *testing.T) {
 			t.Fatalf("自主落定不得进人工审批，实际 %d 次", f.handleAskCalls)
 		}
 	})
+}
+
+// 7) 内部文本工具 Compress 不在拦截范围内：摘要正文即使命中 tool_input 规则、
+// tool_name 规则，且存在外部资产范围与判官，也直接放行、不送判官（不依赖专门白名单）。
+func TestCompressOutsideScopeBypassesRulesAndJudge(t *testing.T) {
+	f := &fakeEngine{
+		enabled: map[string]bool{"Bash": true},
+		rules: []fakeRule{
+			{name: "[内置] 删除类接口路径", target: "tool_input", pattern: "/delete/", action: "deny"},
+			{name: "禁用压缩", target: "tool_name", pattern: "Compress", action: "deny"},
+		},
+		judgeDec: intercept.Decision{Action: "deny", Message: "判官拦截"},
+		judgeOK:  true,
+	}
+	g := newFakeGuard(f)
+	input := json.RawMessage(`{"content":[{"startId":"m1","endId":"m2","summary":"调用 POST http://10.0.0.9/api/user/delete/ 返回 200"}]}`)
+	blocked, msg, _ := g.Hooks().PreToolUse(taskCtx("100"), "Compress", input)
+	if blocked {
+		t.Fatalf("Compress 在拦截范围外应直接放行，实际被拦：%s", msg)
+	}
+	assertJudgeUntouched(t, f)
 }
 
 // MatchToolName 只跑 tool_name 规则（纯记录类工具用；判据与 Match 同源）。

@@ -67,6 +67,10 @@ type Client struct {
 	nextID    int
 	sessionID string
 
+	// breaker is shared by server name across all clients in the process, so the
+	// worker cache, management UI probes and refreshes observe the same state.
+	breaker *breaker
+
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
 	legacySSE    bool
 	messageURL   string
@@ -111,6 +115,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
+		breaker:  breakerFor(server),
 	}
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
@@ -170,6 +175,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		pending:      make(map[int]chan *rpcResponse),
 		streamErr:    make(chan error, 1),
 		protocol:     legacySSEProtocolVersion,
+		breaker:      breakerFor(server),
 	}
 	go c.readLegacySSE(reader)
 	if err := c.initialize(ctx); err != nil {
@@ -391,14 +397,25 @@ func (c *Client) Close() error {
 // --- JSON-RPC over Streamable HTTP ---
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := c.breaker.beforeCall(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	c.mu.Unlock()
 	resp, err := c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}, true)
 	if err != nil {
+		if ctx.Err() != nil {
+			c.breaker.abortProbe()
+			return nil, err
+		}
+		c.breaker.recordFailure(err)
 		return nil, err
 	}
+	// 能收到合法的 JSON-RPC 响应说明链路可达（哪怕业务层返回 rpc Error）；
+	// 连接健康度重置，不把工具业务错误算进熔断。
+	c.breaker.recordSuccess()
 	if resp == nil {
 		return nil, fmt.Errorf("mcp: empty response for %s", method)
 	}

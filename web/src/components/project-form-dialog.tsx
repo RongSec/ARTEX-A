@@ -64,6 +64,10 @@ export function ProjectFormDialog({
   const [visible, setVisible] = React.useState(true);
   const [autoReport, setAutoReport] = React.useState(false);
   const [autoReportTasks, setAutoReportTasks] = React.useState(true);
+  // r37：项目级蜜罐对抗与运行时沙箱/egress 解耦，各管各的；新建/批量/同步新增任务继承。
+  const [honeypotMode, setHoneypotMode] = React.useState<"off" | "standard" | "strict">("off");
+  const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
+  const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
   const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
   // 项目默认任务模板（task_templates.id）：只存引用，批量下发时带出。
   const [taskTemplateID, setTaskTemplateID] = React.useState<number | null>(null);
@@ -94,6 +98,9 @@ export function ProjectFormDialog({
       setVisible(true);
       setAutoReport(false);
       setAutoReportTasks(true);
+      setHoneypotMode("off");
+      setSandboxEnabled(true);
+      setWallClockEnabled(true);
       setTemplateId("");
       setTaskTemplateID(null);
       api
@@ -114,6 +121,9 @@ export function ProjectFormDialog({
     setVisible(project.reader_visible);
     setAutoReport(project.auto_report);
     setAutoReportTasks(project.auto_report_tasks);
+    setHoneypotMode((project.honeypot_mode as "off" | "standard" | "strict") ?? "off");
+    setSandboxEnabled(project.sandbox_enabled ?? true);
+    setWallClockEnabled(project.wall_clock_enabled ?? true);
     setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
     setTaskTemplateID(project.task_template_id ?? null);
     setPlannerGoal(project.planner_goal ?? "");
@@ -172,6 +182,9 @@ export function ProjectFormDialog({
           observer_enabled: observer,
           reader_enabled: reader,
           reader_visible: visible,
+          honeypot_mode: honeypotMode,
+          sandbox_enabled: sandboxEnabled,
+          wall_clock_enabled: wallClockEnabled,
           auto_report: autoReport,
           auto_report_tasks: autoReportTasks,
           report_template_id: templateId ? Number(templateId) : null,
@@ -188,6 +201,7 @@ export function ProjectFormDialog({
         if (r.created?.length) bits.push(`新增任务 ${r.created.length}`);
         if (r.deleted?.length) bits.push(`删除任务 ${r.deleted.length}`);
         if (r.synced_tasks) bits.push(`更新任务 ${r.synced_tasks} 个`);
+        if (r.honeypot_synced) bits.push(`同步蜜罐设置 ${r.honeypot_synced} 个任务`);
         if (r.template_applied) bits.push(`套用模板 ${r.template_applied} 个任务`);
         if (r.failed_deletes?.length) bits.push(`${r.failed_deletes.length} 个任务删除失败`);
         toast.success(bits.join("，"));
@@ -210,6 +224,9 @@ export function ProjectFormDialog({
         auto_report_tasks: autoReportTasks,
         reader_enabled: reader,
         reader_visible: visible,
+        honeypot_mode: honeypotMode,
+        sandbox_enabled: sandboxEnabled,
+        wall_clock_enabled: wallClockEnabled,
         task_template_id: taskTemplateID,
         // 项目默认测试资产：随项目保存，批量下发时作为默认值带出。
         targets: targetList.join("\n"),
@@ -427,6 +444,31 @@ export function ProjectFormDialog({
           </div>
           {/* 初始资产 + 凭据已在上面按行式录入，这里不再重复。 */}
           <div className="grid gap-3 rounded-lg border p-3">
+            <div className="grid gap-2">
+              <Label htmlFor="p-honeypot-mode">蜜罐对抗模式（命令层 guard，与沙箱独立）</Label>
+              <NativeSelect id="p-honeypot-mode" value={honeypotMode} onChange={(e) => setHoneypotMode(e.target.value as "off" | "standard" | "strict")}>
+                <NativeSelectOption value="off">关闭（不启用蜜罐命令对抗）</NativeSelectOption>
+                <NativeSelectOption value="standard">标准（蜜罐 guard + 墙钟/Token 硬预算）</NativeSelectOption>
+                <NativeSelectOption value="strict">严格（蜜罐 guard 最严匹配）</NativeSelectOption>
+              </NativeSelect>
+              <p className="text-muted-foreground text-xs">
+                作为本项目新建/批量/同步新增任务的默认值，并在保存同步时下发到项目下已有任务。只控制命令层蜜罐对抗/honeyguard 与硬预算，与下面的沙箱、egress 各自独立（可「关蜜罐 + 开沙箱」）。
+              </p>
+            </div>
+            <label className="flex items-center justify-between gap-3 text-sm">
+              <span>默认开启运行时沙箱 + egress（任务级可覆盖）</span>
+              <Switch checked={sandboxEnabled} onCheckedChange={setSandboxEnabled} />
+            </label>
+            <p className="text-muted-foreground text-xs">
+              独立开关：作为本项目新建/批量/同步新增任务的默认值，并在保存同步时下发到项目下已有任务。开启后按全局沙箱配置启用运行时隔离沙箱与出站强制代理（egress 白名单，只允许已批准范围与全局外网白名单）；关闭后同步为不启用沙箱/egress。
+            </p>
+            <label className="flex items-center justify-between gap-3 text-sm">
+              <span>默认开启墙钟硬上限（任务级可覆盖）</span>
+              <Switch checked={wallClockEnabled} onCheckedChange={setWallClockEnabled} />
+            </label>
+            <p className="text-muted-foreground text-xs">
+              作为本项目新建/批量/同步新增任务的默认值，并在保存同步时下发到项目下已有任务：开启后跟随蜜罐对抗全局墙钟预算（已有任务保留自定义分钟，原未设置的任务补全局默认）；关闭后同步为不设墙钟超时。已有任务同步后仍可在任务「蜜罐对抗」页单独覆盖。
+            </p>
             <label className="flex items-center justify-between gap-3 text-sm">
               <span>跨任务阅读者（项目内）</span>
               <Switch checked={observer} onCheckedChange={setObserver} />

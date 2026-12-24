@@ -131,7 +131,8 @@ func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 }
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's
-// kill_work tool can stop a single running worker.
+// kill_work tool can stop a single running worker. Queued/paused intents are
+// marked stopped directly by the tool via the exploration store.
 func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 
 // SetReaderAnswer wires the reader-role drill-down summarizer (ask_reader).
@@ -173,6 +174,7 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	            single call (Goals = 本次新增的目标文本，1+ 条；set_goals 支持批量).
 //	"goal_deleted" — the human deleted a goal from 总览的目标管理 (Detail = 被删目标文本).
 //	"goal_edited"  — the human edited a goal from 总览的目标管理 (OldGoal→NewGoal 文本).
+//	"policy_sync"  — 项目同步或约束管理变更后，任务目标/约束已实时同步 (Detail = 变更摘要).
 //	"cancelled" — the human deleted intent IntentID (Detail = 删除原因). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 type TriggerEvent struct {
@@ -214,6 +216,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 人删除了该目标：%s —— 该目标已移除，请据此重判剩余目标/方向（不必再为它派意图）。", ev.Detail))
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
+		case "policy_sync":
+			b.WriteString(fmt.Sprintf("\n- 任务目标/操作约束已实时同步：%s —— 最新目标与约束已生效；请立即按最新内容重判方向，停止或调整不符合新约束的意图。", ev.Detail))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
@@ -364,7 +368,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + plannerLinkGuidance + untrustedInputSpec() + plannerSurfaceRouting()
+	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting()
 }
 
 // plannerLinkGuidance 是 V11-WORKER-READER 的固定指引（代码所有，不可在 prompt 页编辑）：
@@ -391,6 +395,11 @@ const plannerLinkGuidance = "\n\n**相关任务经验（方向 vs 细节）**：
 // for time/heartbeat wakes). They are spelled out at the top of the prompt so the
 // planner looks first at the actual change (which intent, its output/finding).
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, err error) {
+	// 暂停/取消可能在 planner 被唤醒与 Plan 之间发生：先检查 ctx，避免继续创建
+	// 轮次工作区/沙箱（2026-12-24 暂停竞态修复）。
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
@@ -404,11 +413,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
-	tsx.SetShellGate(shellGateFor(ts))               // prove_goal 的 shell 目标校验（T03，查库抖动宁放过）
-	tsx.killWork = p.killWork                        // enable kill_work tool (nil = unavailable)
-	tsx.readerAnswer = p.readerAnswer                // ask_reader → 阅读者总结（nil = 只回脱敏证据）
-	tsx.SetReaderTaskContext(goal, "")               // 下钻时告诉阅读者“当前任务目标”，便于裁剪经验
-	tsx.steerWork = p.steerWork                      // enable steer_work tool (nil = unavailable)
+	tsx.SetShellGate(shellGateFor(ts)) // prove_goal 的 shell 目标校验（T03，查库抖动宁放过）
+	tsx.killWork = p.killWork          // enable kill_work tool (nil = unavailable)
+	tsx.readerAnswer = p.readerAnswer  // ask_reader → 阅读者总结（nil = 只回脱敏证据）
+	tsx.SetReaderTaskContext(goal, "") // 下钻时告诉阅读者“当前任务目标”，便于裁剪经验
+	tsx.steerWork = p.steerWork        // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -434,8 +443,46 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	// 蜜罐任务启用运行时沙箱时，规划者按“每轮一次性工作区 + 可信检查点”运行：
+	// 轮前备份当前可信工作区，轮末快照到 audit/sandbox；本轮若命中污染信号
+	// （不可信输出/硬拦截/越界）则回滚到上一可信检查点，不让污染延续到后续轮次。
+	sandboxCfg := SandboxRuntimeConfig{}
+	if SandboxConfigForTask != nil {
+		sandboxCfg = SandboxConfigForTask(taskID)
+	}
+	var round *plannerRound
+	var taint *RoundTaint
+	if sandboxCfg.Enabled {
+		ctx, taint = WithRoundTaint(ctx)
+		var rerr error
+		round, rerr = beginPlannerRound(p.workDir, taskID, "planner", taskDir)
+		if rerr != nil {
+			return false, "", rerr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		if round != nil {
+			abortPlannerRound(round)
+		}
+		return false, "", err
+	}
+	runSandbox, cfg, sbErr := newRunSandbox(taskID, 0, p.workDir, taskDir, proxyEnv(p.proxyAddr, p.proxyCACert))
+	if sbErr != nil {
+		if round != nil {
+			abortPlannerRound(round)
+		}
+		return false, "", sbErr
+	}
+	if round != nil {
+		defer finishPlannerRound(p.workDir, taskID, "planner", taskDir, round, runSandbox, cfg, taint)
+	} else if runSandbox != nil {
+		defer runSandbox.Close()
+	}
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	if g := honeypotGuidanceForTask(taskID); g != "" {
+		sysBody += g
+	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -470,7 +517,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		WebSearchSearxngURL:   p.webSearch.SearxngURL,
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
+		Sandbox:               runSandbox,
+		WorkingDir:            taskDir, // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余

@@ -72,8 +72,9 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 		return "", err
 	}
 	// 无响应超时（idleSecs）与整体超时（外层 ctx deadline）同时生效：
-	// 任意一方到点都会中止本次模型判定。
-	return streamCollectTextIdle(ctx, prov, prompt, string(user), 1024, false, idleSecs)
+	// 任意一方到点都会中止本次模型判定。1024 输出预算在 JSON 解释较长时容易
+	// 截断成「模型裁决格式无效」，放到 2048（仍远小于整体 300s 预算）。
+	return streamCollectTextIdle(ctx, prov, prompt, string(user), 2048, false, idleSecs)
 }
 
 // streamCollectText runs a single non-streaming-style completion (thinking off,

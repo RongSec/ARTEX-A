@@ -971,59 +971,175 @@ def _decode_body(raw, content_type):
     return raw.decode("utf-8", "replace")
 
 
+_TARGET_RETRY_LOCK = threading.Lock()
+_TARGET_RETRY_CACHE = {"path": None, "mtime": None, "cfg": None}
+_HOST_COOLDOWN_UNTIL = {}
+
+
+def _target_retry_cfg():
+    """读取蜜罐页写入的 target_retry 策略（Pojun 0.4.133 对等项，目标侧）。
+    默认完全不重试（max_retries=0）；仅 GET/HEAD、429/503/504、Retry-After<=上限才等待。"""
+    default = {
+        "enabled": True,
+        "max_retries": 0,
+        "retry_after_cap_seconds": 8,
+        "methods": ["GET", "HEAD"],
+        "host_cooldown_seconds": 600,
+    }
+    data_dir = (os.environ.get("ARTEX_DATA_DIR") or "").strip() or "./data"
+    path = os.path.join(data_dir, "honeypot_policy.json")
+    try:
+        mtime = os.path.getmtime(path)
+        with _TARGET_RETRY_LOCK:
+            if _TARGET_RETRY_CACHE["path"] == path and _TARGET_RETRY_CACHE["mtime"] == mtime and _TARGET_RETRY_CACHE["cfg"]:
+                return _TARGET_RETRY_CACHE["cfg"]
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            cfg = raw.get("target_retry") if isinstance(raw, dict) else None
+            if not isinstance(cfg, dict):
+                cfg = {}
+            merged = dict(default)
+            merged.update({k: v for k, v in cfg.items() if v is not None})
+            try:
+                merged["max_retries"] = max(0, min(2, int(merged.get("max_retries") or 0)))
+            except Exception:
+                merged["max_retries"] = 0
+            try:
+                merged["retry_after_cap_seconds"] = max(1, int(merged.get("retry_after_cap_seconds") or 8))
+            except Exception:
+                merged["retry_after_cap_seconds"] = 8
+            _TARGET_RETRY_CACHE.update({"path": path, "mtime": mtime, "cfg": merged})
+            return merged
+    except Exception:
+        return default
+
+
+def _host_key(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _retry_after_seconds(headers):
+    """解析 Retry-After 秒数；HTTP-date 形式不猜测，返回 None。"""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return int(raw)
+    return None
+
+
 def _probe_one(url, deadline):
-    """探测单个 URL，返回结构化字典（不抛异常）。"""
+    """探测单个 URL，返回结构化字典（不抛异常）。
+    目标侧重试：只对 429/503/504 且方法属 GET/HEAD、Retry-After 不超过上限时等待；
+    超过上限则把该主机放入进程内冷却（host_cooldown_seconds），避免打爆蜜罐。
+    """
     out = {"url": url, "status": None, "title": "", "server": "", "length": None, "err": None}
     remaining = deadline - time.time()
     if remaining <= 0.5:
         out["err"] = "timeout"
         return out
-    req = urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-        "Accept-Encoding": "identity",  # 不请求压缩，简化长度/标题解析
-        "Connection": "close",
-    })
-    try:
-        resp = _OPENER.open(req, timeout=min(remaining, 20))
+    cfg = _target_retry_cfg()
+    host_key = _host_key(url) or url
+    cooldown_until = _HOST_COOLDOWN_UNTIL.get(host_key, 0)
+    if cooldown_until > time.time():
+        out["err"] = "host_cooldown(%ds)" % max(1, int(cooldown_until - time.time()))
+        return out
+    max_retries = 0
+    if cfg.get("enabled") and "GET" in [str(m).upper() for m in (cfg.get("methods") or [])]:
+        max_retries = int(cfg.get("max_retries") or 0)
+    cap = int(cfg.get("retry_after_cap_seconds") or 8)
+    cooldown_secs = int(cfg.get("host_cooldown_seconds") or 600)
+    attempt = 0
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0.5:
+            out["err"] = "timeout"
+            return out
+        req = urllib.request.Request(url, headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Encoding": "identity",  # 不请求压缩，简化长度/标题解析
+            "Connection": "close",
+        })
+        retry_wait = None
         try:
-            body = resp.read(BODY_LIMIT)
-        except Exception:
-            body = b""
-        headers = resp.headers
-        out["status"] = getattr(resp, "status", None) or resp.getcode()
-        out["server"] = (headers.get("Server") or "").strip()
-        out["title"] = _extract_title(body, headers.get("Content-Type"))
-        cl = headers.get("Content-Length")
-        if cl and cl.strip().isdigit():
-            out["length"] = int(cl.strip())
-        else:
-            # 头部没给长度：给出已读取字节数，超过阈值标记为 >=
-            out["length"] = len(body) if len(body) < BODY_LIMIT else None
-            if out["length"] is None:
-                out["length"] = ">=%d" % BODY_LIMIT
-        try:
-            resp.close()
-        except Exception:
-            pass
-    except urllib.error.HTTPError as e:
-        # 4xx/5xx 也是有效响应，继续取信息
-        try:
-            body = e.read(BODY_LIMIT) or b""
-        except Exception:
-            body = b""
-        out["status"] = e.code
-        out["server"] = (e.headers.get("Server") or "").strip() if e.headers else ""
-        out["title"] = _extract_title(body, e.headers.get("Content-Type") if e.headers else None)
-        cl = e.headers.get("Content-Length") if e.headers else None
-        out["length"] = int(cl) if (cl and cl.strip().isdigit()) else len(body)
-    except urllib.error.URLError as e:
-        out["err"] = brief("URLError: %s" % getattr(e, "reason", e), 160)
-    except socket.timeout:
-        out["err"] = "timeout"
-    except Exception as e:
-        out["err"] = brief("%s: %s" % (type(e).__name__, e), 160)
-    return out
+            resp = _OPENER.open(req, timeout=min(remaining, 20))
+            try:
+                body = resp.read(BODY_LIMIT)
+            except Exception:
+                body = b""
+            headers = resp.headers
+            out["status"] = getattr(resp, "status", None) or resp.getcode()
+            out["server"] = (headers.get("Server") or "").strip()
+            out["title"] = _extract_title(body, headers.get("Content-Type"))
+            cl = headers.get("Content-Length")
+            if cl and cl.strip().isdigit():
+                out["length"] = int(cl.strip())
+            else:
+                # 头部没给长度：给出已读取字节数，超过阈值标记为 >=
+                out["length"] = len(body) if len(body) < BODY_LIMIT else None
+                if out["length"] is None:
+                    out["length"] = ">=%d" % BODY_LIMIT
+            try:
+                resp.close()
+            except Exception:
+                pass
+            out["err"] = None
+            return out
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx 也是有效响应，继续取信息
+            try:
+                body = e.read(BODY_LIMIT) or b""
+            except Exception:
+                body = b""
+            out["status"] = e.code
+            out["server"] = (e.headers.get("Server") or "").strip() if e.headers else ""
+            out["title"] = _extract_title(body, e.headers.get("Content-Type") if e.headers else None)
+            cl = e.headers.get("Content-Length") if e.headers else None
+            out["length"] = int(cl) if (cl and cl.strip().isdigit()) else len(body)
+            out["err"] = None
+            if e.code in (429, 503, 504) and attempt < max_retries:
+                ra = _retry_after_seconds(e.headers)
+                if ra is not None and ra > cap:
+                    _HOST_COOLDOWN_UNTIL[host_key] = time.time() + cooldown_secs
+                    out["err"] = "rate_limited(host_cooldown=%ds, retry_after=%ds)" % (cooldown_secs, ra)
+                    return out
+                wait = ra if ra is not None else min(cap, 0.5 * (2 ** attempt))
+                if time.time() + wait < deadline - 0.5:
+                    retry_wait = wait
+                else:
+                    if ra is not None and ra > 0:
+                        _HOST_COOLDOWN_UNTIL[host_key] = time.time() + cooldown_secs
+                        out["err"] = "rate_limited(host_cooldown=%ds, retry_after=%ds)" % (cooldown_secs, ra)
+                    return out
+            else:
+                if e.code == 429:
+                    ra = _retry_after_seconds(e.headers)
+                    if ra is not None and ra > cap:
+                        _HOST_COOLDOWN_UNTIL[host_key] = time.time() + cooldown_secs
+                        out["err"] = "rate_limited(host_cooldown=%ds, retry_after=%ds)" % (cooldown_secs, ra)
+                return out
+        except urllib.error.URLError as e:
+            out["err"] = brief("URLError: %s" % getattr(e, "reason", e), 160)
+            return out
+        except socket.timeout:
+            out["err"] = "timeout"
+            return out
+        except Exception as e:
+            out["err"] = brief("%s: %s" % (type(e).__name__, e), 160)
+            return out
+        if retry_wait is not None:
+            attempt += 1
+            time.sleep(max(0.0, retry_wait))
+            continue
+        return out
 
 
 def _extract_title(raw, content_type):

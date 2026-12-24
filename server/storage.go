@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -45,6 +46,10 @@ var storageTables = []storageTable{
 	// data/traffic/_shards/YYYYMMDD/index.sqlite + _blobs（每片自带索引与正文）。
 	// 2026-12-10 修：以前写 Table:"traffic" 指向一张不存在的表，界面永远 0。
 	{Key: "traffic", Name: "流量记录", Dir: "traffic"},
+	// 运行时沙箱销毁前的只读隔离快照（data/audit/sandbox/task-<id>/...）。
+	// 与任务工作区分离保存；删除任务/项目时可勾选一并清理，这里提供按保留
+	// 天数的存储统计与清理入口。
+	{Key: "snapshots", Name: "沙箱快照", Dir: "audit/sandbox"},
 }
 
 // dirStats 统计 data/<dir> 的磁盘占用与索引行数。
@@ -68,16 +73,88 @@ func (s *Server) dirStats(dir string) (size, rows, last24 int64) {
 	return size, rows, last24
 }
 
+const storageStatsCacheTTL = 15 * time.Minute
+
+func (s *Server) storageStatsWarmer() {
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-time.After(20 * time.Second):
+	}
+	for {
+		s.refreshStorageStatsCache()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(10 * time.Minute):
+		}
+	}
+}
+
+func (s *Server) invalidateStorageStatsCache() {
+	s.storageStatsMu.Lock()
+	s.storageStatsBody = nil
+	s.storageStatsAt = time.Time{}
+	s.storageStatsMu.Unlock()
+}
+
+func (s *Server) refreshStorageStatsCache() {
+	s.storageStatsMu.Lock()
+	defer s.storageStatsMu.Unlock()
+	if len(s.storageStatsBody) > 0 && time.Since(s.storageStatsAt) < storageStatsCacheTTL {
+		return
+	}
+	body, err := json.Marshal(s.collectStorageStats())
+	if err != nil {
+		log.Printf("[storage] stats 序列化失败: %v", err)
+		return
+	}
+	s.storageStatsBody = body
+	s.storageStatsAt = time.Now()
+}
+
 // GET /api/storage/stats
 func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
+	s.storageStatsMu.Lock()
+	if len(s.storageStatsBody) > 0 && time.Since(s.storageStatsAt) < storageStatsCacheTTL {
+		body := s.storageStatsBody
+		s.storageStatsMu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(body)
+		return
+	}
+	// 缓存未命中时同一时刻只允许一个遍历，其余请求等锁后命中缓存。
+	body, err := json.Marshal(s.collectStorageStats())
+	if err != nil {
+		s.storageStatsMu.Unlock()
+		writeErr(w, 500, "统计失败: "+err.Error())
+		return
+	}
+	s.storageStatsBody = body
+	s.storageStatsAt = time.Now()
+	s.storageStatsMu.Unlock()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(body)
+}
+
+func (s *Server) collectStorageStats() map[string]any {
 	out := map[string]any{}
 	items := []map[string]any{}
 	for _, t := range storageTables {
 		var size, rows, last24 int64
 		if t.Dir != "" {
+			keep := s.storageKeepDays(t.Key)
+			if t.Key == "snapshots" {
+				size, rows, last24, last24Bytes := s.snapshotStats()
+				items = append(items, map[string]any{
+					"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows,
+					"last24h_rows": last24, "last24h_bytes": last24Bytes, "keep_days": keep,
+					"dir": t.Dir,
+				})
+				continue
+			}
 			// 目录型数据集（流量）：大小取目录内文件总和，行数取 SQLite 索引的行数。
 			size, rows, last24 = s.dirStats(t.Dir)
-			keep := s.storageKeepDays(t.Key)
 			var last24Bytes int64
 			if rows > 0 && last24 > 0 {
 				last24Bytes = size * last24 / rows
@@ -121,11 +198,12 @@ func (s *Server) storageStats(w http.ResponseWriter, r *http.Request) {
 	if du, err := dirSize(s.m.dir); err == nil {
 		out["data_dir_bytes"] = du
 	}
-	writeJSON(w, 200, out)
+	return out
 }
 
 // POST /api/storage/cleanup {kind, keep_days}
 func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
+	defer s.invalidateStorageStatsCache()
 	var body struct {
 		Kind     string `json:"kind"`
 		KeepDays int    `json:"keep_days"`
@@ -160,6 +238,16 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	// 删除，不走 SQL 逐行删）。保留天数与存储管理「流量记录」同一份
 	// （storage_keep_days_traffic）；0=全清（删除全部分片目录）。
 	if target.Dir != "" {
+		if target.Key == "snapshots" {
+			n, freed, err := s.cleanupSandboxSnapshots(ctx, keep)
+			if err != nil {
+				writeErr(w, 500, "清理沙箱快照失败: "+err.Error())
+				return
+			}
+			s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 个快照，释放 "+strconv.FormatInt(freed, 10)+" 字节")
+			writeJSON(w, 200, map[string]any{"ok": true, "deleted": n, "freed_bytes": freed})
+			return
+		}
 		tr := s.m.Traffic()
 		if tr == nil {
 			writeErr(w, 400, "流量记录：流量捕获未启用，无法清理")
@@ -283,6 +371,229 @@ func (s *Server) storageKeepDays(kind string) int {
 	return 7
 }
 
+// snapshotDirStats walks data/audit/sandbox and returns total bytes + snapshot
+// count (a timestamp directory containing manifest.json counts as one snapshot).
+func (s *Server) snapshotStats() (size, rows, last24, last24Bytes int64) {
+	base := filepath.Join(s.m.dir, "audit", "sandbox")
+	cutoff := time.Now().Add(-24 * time.Hour)
+	_ = filepath.Walk(base, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.IsDir() {
+			if info.Name() == "files" {
+				return filepath.SkipDir
+			}
+			if _, statErr := os.Stat(filepath.Join(path, "manifest.json")); statErr == nil {
+				rows++
+				created := info.ModTime()
+				if raw, rerr := os.ReadFile(filepath.Join(path, "manifest.json")); rerr == nil {
+					var m struct {
+						CreatedAt string `json:"created_at"`
+					}
+					if json.Unmarshal(raw, &m) == nil {
+						if t, perr := time.Parse(time.RFC3339, m.CreatedAt); perr == nil {
+							created = t
+						}
+					}
+				}
+				if created.After(cutoff) {
+					last24++
+				}
+				var dirBytes int64
+				_ = filepath.Walk(filepath.Join(path, "files"), func(p string, fi os.FileInfo, e error) error {
+					if e == nil && fi != nil && !fi.IsDir() {
+						dirBytes += fi.Size()
+					}
+					return nil
+				})
+				size += dirBytes
+				if created.After(cutoff) {
+					last24Bytes += dirBytes
+				}
+			}
+			return nil
+		}
+		return nil
+	})
+	return size, rows, last24, last24Bytes
+}
+
+// cleanupSandboxSnapshots removes sandbox snapshot timestamp dirs older than
+// keep days (keep==0 removes all task snapshot trees under audit/sandbox). It
+// never follows symlinks and only touches task-* directories under audit/sandbox.
+func (s *Server) cleanupSandboxSnapshots(ctx context.Context, keep int) (deleted, freed int64, err error) {
+	base := filepath.Join(s.m.dir, "audit", "sandbox")
+	absBase, aerr := filepath.Abs(base)
+	if aerr != nil {
+		return 0, 0, aerr
+	}
+	entries, rerr := os.ReadDir(absBase)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return 0, 0, nil
+		}
+		return 0, 0, rerr
+	}
+	cutoff := time.Now().AddDate(0, 0, -keep)
+	removeTree := func(path string) (int64, int64) {
+		var b int64
+		_ = filepath.Walk(path, func(p string, fi os.FileInfo, e error) error {
+			if e == nil && fi != nil && !fi.IsDir() {
+				b += fi.Size()
+			}
+			return nil
+		})
+		if rmErr := os.RemoveAll(path); rmErr != nil {
+			log.Printf("[storage] 删除沙箱快照 %s 失败: %v", path, rmErr)
+			return 0, 0
+		}
+		return 1, b
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return deleted, freed, ctx.Err()
+		}
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "task-") {
+			continue
+		}
+		taskPath := filepath.Join(absBase, e.Name())
+		taskID, _ := strconv.ParseInt(strings.TrimPrefix(e.Name(), "task-"), 10, 64)
+		if keep == 0 {
+			cnt := int64(countSandboxSnapshotDirs(taskPath))
+			if cnt <= 0 {
+				cnt = 1
+			}
+			_, b := removeTree(taskPath)
+			deleted += cnt
+			freed += b
+			if taskID > 0 {
+				cleanupDanglingSandboxSymlinks(s.m.dir, taskID)
+			}
+			continue
+		}
+		intents, ierr := os.ReadDir(taskPath)
+		if ierr != nil {
+			continue
+		}
+		// Collect timestamp dirs: either direct children (task-granularity) or
+		// under intent-* (intent-granularity). A dir counts as a snapshot when it
+		// has manifest.json.
+		var tsDirs []string
+		for _, ie := range intents {
+			if !ie.IsDir() {
+				continue
+			}
+			p := filepath.Join(taskPath, ie.Name())
+			if strings.HasPrefix(ie.Name(), "intent-") {
+				times, terr := os.ReadDir(p)
+				if terr != nil {
+					continue
+				}
+				for _, te := range times {
+					if te.IsDir() {
+						tsDirs = append(tsDirs, filepath.Join(p, te.Name()))
+					}
+				}
+			} else if _, serr := os.Stat(filepath.Join(p, "manifest.json")); serr == nil {
+				tsDirs = append(tsDirs, p)
+			}
+		}
+		for _, tsPath := range tsDirs {
+			if ctx.Err() != nil {
+				return deleted, freed, ctx.Err()
+			}
+			if _, serr := os.Stat(filepath.Join(tsPath, "manifest.json")); serr != nil {
+				continue
+			}
+			created := time.Now()
+			if raw, rerr := os.ReadFile(filepath.Join(tsPath, "manifest.json")); rerr == nil {
+				var m struct {
+					CreatedAt string `json:"created_at"`
+				}
+				if json.Unmarshal(raw, &m) == nil {
+					if t, perr := time.Parse(time.RFC3339, m.CreatedAt); perr == nil {
+						created = t
+					}
+				}
+			} else if fi, sterr := os.Stat(tsPath); sterr == nil {
+				created = fi.ModTime()
+			}
+			if created.Before(cutoff) {
+				n, b := removeTree(tsPath)
+				deleted += n
+				freed += b
+			}
+		}
+		// Remove now-empty intent/task dirs (best effort).
+		removeEmptyDirs(taskPath)
+		if taskID > 0 {
+			cleanupDanglingSandboxSymlinks(s.m.dir, taskID)
+		}
+	}
+	return deleted, freed, nil
+}
+
+// cleanupDanglingSandboxSymlinks removes only the read-only入口 symlinks that
+// point into data/audit/sandbox/task-<id>/... and whose snapshot target has been
+// deleted. It never follows or removes symlinks pointing outside that tree, so
+// user files/external links are untouched. Returns the number removed.
+func cleanupDanglingSandboxSymlinks(dataDir string, taskID int64) int {
+	if dataDir == "" || taskID <= 0 {
+		return 0
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return 0
+	}
+	taskDir := filepath.Join(absData, "tasks", strconv.FormatInt(taskID, 10))
+	snapBase := filepath.Join(absData, "audit", "sandbox", "task-"+strconv.FormatInt(taskID, 10))
+	removed := 0
+	_ = filepath.Walk(taskDir, func(p string, info os.FileInfo, werr error) error {
+		if werr != nil || info == nil {
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return nil
+		}
+		target, rerr := os.Readlink(p)
+		if rerr != nil {
+			return nil
+		}
+		resolved := target
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(filepath.Dir(p), target)
+		}
+		absResolved, aerr := filepath.Abs(resolved)
+		if aerr != nil {
+			return nil
+		}
+		if absResolved != snapBase && !strings.HasPrefix(absResolved, snapBase+string(os.PathSeparator)) {
+			return nil // external/user symlink: never touch
+		}
+		if _, serr := os.Stat(p); os.IsNotExist(serr) {
+			if os.Remove(p) == nil {
+				removed++
+			}
+		}
+		return nil
+	})
+	return removed
+}
+
+func removeEmptyDirs(root string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			removeEmptyDirs(filepath.Join(root, e.Name()))
+		}
+	}
+	_ = os.Remove(root) // fails (kept) unless empty
+}
+
 // dirSize 估算目录占用（只看文件，不递归符号链接）。
 func dirSize(root string) (int64, error) {
 	var total int64
@@ -400,21 +711,31 @@ func (s *Server) storageConfigSet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// autoCleanupIfNeeded 由 diskguard 的检查循环调用：磁盘水位达到阈值就按保留天数
-// 自动清理最占空间的数据集（LLM 录制优先），把水位压回去。受 enabled 开关控制。
-func (s *Server) autoCleanupIfNeeded(ctx context.Context) {
-	if v, ok, err := s.m.pg.GetSetting(settingStorageAutoCleanup); err == nil && ok {
-		if v != "1" && !strings.EqualFold(v, "true") {
-			return
-		}
+// autoCleanupIfNeeded 由 diskguard 的检查循环调用：磁盘水位达到阈值时先按各
+// 数据集保留天数清过期数据（与按天保留共同作用），仍不足再按当前占用从大到小
+// 依次清理每类约 50%。受「可用空间低于阈值时自动清理」开关控制。
+func (s *Server) autoCleanupIfNeeded(ctx context.Context) diskStatus {
+	minFree := s.settingFloat("disk_guard_min_free_gb", diskGuardMinFreeDef)
+	st := diskUsage(s.m.dir, minFree)
+	if !s.settingBool(settingStorageAutoCleanup, true) {
+		return st
 	}
-	st := s.diskGuardStatus()
-	// 2026-12-16：唯一的触发条件是 diskguard 的 Alarm（可用空间 < disk_guard_min_free_gb）。
-	// 原来还有「或 used_pct ≥ storage_cleanup_threshold_pct」——已随阈值设置一起去掉。
 	if !st.Alarm {
-		return
+		return st
 	}
 	s.cleanupByKeepDays(ctx, "水位触发")
+	st = diskUsage(s.m.dir, minFree)
+	if !st.Alarm {
+		s.appendRunLog("存储", fmt.Sprintf("水位触发：按保留天数清理后已恢复（可用 %.1fG ≥ 阈值 %.1fG）", st.FreeGB, minFree))
+		return st
+	}
+	st = s.cleanupHalfBySize(ctx, minFree)
+	if st.Alarm {
+		s.appendRunLog("存储", fmt.Sprintf("水位半量清理一轮后仍低于阈值（可用 %.1fG < %.1fG），等待下一轮", st.FreeGB, minFree))
+	} else {
+		s.appendRunLog("存储", fmt.Sprintf("水位半量清理后已恢复（可用 %.1fG ≥ 阈值 %.1fG）", st.FreeGB, minFree))
+	}
+	return st
 }
 
 // cleanupByKeepDays 按各数据集自己的保留天数（keep_days）清一遍全部数据集。
@@ -427,6 +748,17 @@ func (s *Server) cleanupByKeepDays(ctx context.Context, trigger string) {
 			continue
 		}
 		if tbl.Dir != "" {
+			if tbl.Key == "snapshots" {
+				n, freed, err := s.cleanupSandboxSnapshots(ctx, keep)
+				if err != nil {
+					log.Printf("[storage] 自动清理 %s 失败: %v", tbl.Key, err)
+					continue
+				}
+				if n > 0 {
+					s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 个快照（"+trigger+"，释放 "+strconv.FormatInt(freed, 10)+" 字节）")
+				}
+				continue
+			}
 			tr := s.m.Traffic()
 			if tr == nil {
 				continue

@@ -135,6 +135,7 @@ import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dia
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { isTaskContained, taskDisplayStatus, taskStatusOrder } from "@/lib/task-order";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -252,15 +253,17 @@ function fmtDateTime(unix?: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
+const STATUS_OPTIONS: { value: TaskStatus | "contained"; label: string }[] = [
   { value: "created", label: "已创建" },
   { value: "queued", label: "排队中" },
   { value: "running", label: "运行中" },
+  { value: "contained", label: "已遏制" },
   { value: "paused", label: "已暂停" },
   { value: "done", label: "已完成" },
   { value: "failed", label: "失败" },
   { value: "timeout", label: "已超时" },
 ];
+type TaskStatusFilter = TaskStatus | "contained" | "all";
 
 // Select 不接受空字符串 value,所以「无分类」在筛选器、新建表单和批量移动里
 // 统一用这个哨兵值,提交时再翻译成后端的 null。
@@ -281,10 +284,9 @@ function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
 type TaskSortField = "id" | "created" | "duration" | "status";
 
 const TASK_SORT_FIELDS: readonly TaskSortField[] = ["id", "created", "duration", "status"];
-const TASK_SORT_PREFERENCE_KEY = "artex_task_list_sort";
+// v2：默认改为按统一生命周期顺序（运行中 → 已遏制 → 已暂停 → 排队/待发车 → 失败/超时 → 完成）。
+const TASK_SORT_PREFERENCE_KEY = "artex_task_list_sort_v2";
 const TASK_FILTER_PREFERENCE_KEY = "artex_task_list_filters";
-
-const TASK_STATUS_RANK = new Map(STATUS_OPTIONS.map((option, index) => [option.value, index]));
 
 function taskIsPinned(task: Task): boolean {
   return task.pinned ?? Boolean(task.pinned_at);
@@ -317,7 +319,7 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
       compared = taskDuration(left, nowSec) - taskDuration(right, nowSec);
       break;
     case "status":
-      compared = (TASK_STATUS_RANK.get(left.status) ?? 0) - (TASK_STATUS_RANK.get(right.status) ?? 0);
+      compared = taskStatusOrder(left) - taskStatusOrder(right);
       break;
     default:
       compared = compareTaskIDs(left.id, right.id);
@@ -349,14 +351,14 @@ export default function TasksPage() {
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [query, setQuery] = React.useState("");
-  const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
+  const [statusFilter, setStatusFilter] = React.useState<TaskStatusFilter>("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
     TASK_SORT_FIELDS,
-    "id",
-    "desc",
+    "status",
+    "asc",
   );
   const { field: sortField, direction: sortDirection } = sortPreference;
   const [page, setPage] = React.useState(1);
@@ -371,7 +373,7 @@ export default function TasksPage() {
       try {
         const parsed = JSON.parse(raw) as { status?: unknown; category?: unknown; query?: unknown; page?: unknown };
         if (parsed.status === "all" || STATUS_OPTIONS.some((option) => option.value === parsed.status)) {
-          setStatusFilter(parsed.status as TaskStatus | "all");
+          setStatusFilter(parsed.status as TaskStatusFilter);
         }
         if (
           typeof parsed.category === "string" &&
@@ -400,7 +402,11 @@ export default function TasksPage() {
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
+      if (statusFilter === "contained") {
+        if (!isTaskContained(t)) return false;
+      } else if (statusFilter !== "all") {
+        if (t.status !== statusFilter || (statusFilter === "paused" && isTaskContained(t))) return false;
+      }
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
         categoryFilter !== "all" &&
@@ -427,7 +433,7 @@ export default function TasksPage() {
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
       setSortPreference((current) => {
-        if (current.field !== field) return { field, direction: "desc" };
+        if (current.field !== field) return { field, direction: field === "status" ? "asc" : "desc" };
         return { field, direction: current.direction === "asc" ? "desc" : "asc" };
       });
     },
@@ -861,7 +867,7 @@ export default function TasksPage() {
                   </button>
                 )}
               </div>
-              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
+              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatusFilter)}>
                 <SelectTrigger className="w-36">
                   <SelectValue placeholder="状态" />
                 </SelectTrigger>
@@ -1183,7 +1189,7 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <StatusBadge domain="task" value={taskDisplayStatus(task)} dot />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -2269,7 +2275,7 @@ function SourceTaskPicker({
                     </p>
                     {task?.goal && <p className="text-muted-foreground truncate text-xs">{task.goal}</p>}
                   </div>
-                  {task && <StatusBadge domain="task" value={task.status} />}
+                  {task && <StatusBadge domain="task" value={taskDisplayStatus(task)} />}
                 </div>
               </ComboboxItem>
             );
@@ -2562,7 +2568,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
         </ItemDescription>
       </ItemContent>
       <ItemActions>
-        <StatusBadge domain="task" value={task.status} />
+        <StatusBadge domain="task" value={taskDisplayStatus(task)} />
       </ItemActions>
     </Item>
   );
@@ -2958,6 +2964,10 @@ export function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [autoReport, setAutoReport] = React.useState(false); // R5: 完成后自动生成任务级报告;默认关
+  // r37：蜜罐命令对抗与运行时沙箱/egress 解耦，各管各的；三项默认值与项目继承。
+  const [honeypotMode, setHoneypotMode] = React.useState<"off" | "standard" | "strict">("off");
+  const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
+  const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 目标资产（行式，每行带凭据）。凭据落库到目标资产 auth，执行者用 list_assets 读取。
   const [targetRaw, setTargetRaw] = React.useState("");
@@ -3038,7 +3048,8 @@ export function CreateTaskSheet({
     setTargetRaw(template.targets ?? "");
     setTargetRows(rowsFromTargets(template.targets ?? ""));
     setTargetInvalid([]);
-    setGoal(template.goal);
+    setGoal(template.planner_goal?.trim() || template.goal || "");
+    setGoalRows((template.goals ?? []).map((g) => ({ text: g.text, vulnclass: g.vulnclass ?? "" })));
     setCategoryID(template.category_id ?? undefined);
     setInterceptRules(template.intercept_rules ?? []);
     setConstraintItems((template.constraints ?? []).map((c) => ({ kind: c.kind, text: c.text })));
@@ -3052,8 +3063,16 @@ export function CreateTaskSheet({
   async function selectProject(raw: string) {
     const id = raw === UNCATEGORIZED_PROJECT_VALUE ? undefined : Number(raw);
     setProjectID(id);
-    if (id === undefined) return;
+    if (id === undefined) {
+      setHoneypotMode("off");
+      setSandboxEnabled(true);
+      setWallClockEnabled(true);
+      return;
+    }
     const p = projects.find((x) => x.id === id);
+    setHoneypotMode((p?.honeypot_mode as "off" | "standard" | "strict") ?? "off");
+    setSandboxEnabled(p?.sandbox_enabled ?? true);
+    setWallClockEnabled(p?.wall_clock_enabled ?? true);
     const tmplID = p?.task_template_id ?? null;
     if (!tmplID) return;
     setSelectedTemplateID(tmplID);
@@ -3114,7 +3133,7 @@ export function CreateTaskSheet({
     }
     setCreating(true);
     try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
+      const timeoutSec = wallClockEnabled ? Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60 : 0;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
       await api.createTask({
         name: name.trim(),
@@ -3134,6 +3153,9 @@ export function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         autoReport,
+        honeypotMode,
+        sandboxEnabled,
+        wallClockEnabled,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3163,6 +3185,8 @@ export function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setAutoReport(false);
+      setSandboxEnabled(true);
+      setWallClockEnabled(true);
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3432,6 +3456,39 @@ export function CreateTaskSheet({
               <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
             </Field>
 
+            <div className="grid gap-3 rounded-lg border p-3">
+              <div className="grid gap-2">
+                <Label className="text-sm">蜜罐对抗（命令层 guard）</Label>
+                <Select value={honeypotMode} onValueChange={(v) => setHoneypotMode(v as "off" | "standard" | "strict")}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off">关闭（不启用蜜罐命令对抗）</SelectItem>
+                    <SelectItem value="standard">标准（蜜罐 guard + 墙钟/Token 硬预算）</SelectItem>
+                    <SelectItem value="strict">严格（蜜罐 guard 最严匹配）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-muted-foreground text-xs">
+                  只控制命令层蜜罐对抗 / honeyguard 与硬预算，与下面的沙箱、egress 各自独立、互不联动（可「关蜜罐 + 开沙箱」）。
+                </p>
+              </div>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>运行时沙箱 + egress</span>
+                <Switch checked={sandboxEnabled} onCheckedChange={setSandboxEnabled} />
+              </label>
+              <p className="text-muted-foreground text-xs">
+                独立开关：按全局沙箱配置启用运行时隔离沙箱与出站强制代理（egress 白名单）。开启后只允许已批准范围（基线内自动扩 + 人工审批）与全局外网白名单；关闭后本任务不启用沙箱/egress。
+              </p>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>墙钟硬上限</span>
+                <Switch checked={wallClockEnabled} onCheckedChange={setWallClockEnabled} />
+              </label>
+              <p className="text-muted-foreground text-xs">
+                默认开启：跟随蜜罐对抗全局墙钟预算；可在「高级设置」里填写自定义分钟覆盖。关闭后本任务不设墙钟超时。
+              </p>
+            </div>
+
             {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}
             <Collapsible>
               <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
@@ -3441,18 +3498,21 @@ export function CreateTaskSheet({
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
                 <div className="grid gap-2">
-                  <Label htmlFor="timeout-min">任务超时（分钟，可选）</Label>
+                  <Label htmlFor="timeout-min">自定义墙钟（分钟，可选）</Label>
                   <Input
                     id="timeout-min"
                     type="number"
                     min={0}
                     className="w-40"
-                    placeholder="留空 = 不限时"
+                    placeholder={wallClockEnabled ? "留空 = 跟随蜜罐对抗预算" : "墙钟已关闭"}
                     value={timeoutMin}
                     onChange={(e) => setTimeoutMin(e.target.value)}
+                    disabled={!wallClockEnabled}
                   />
                   <p className="text-muted-foreground text-xs">
-                    到点后触发优雅收尾（各 agent 写回 + planner 终局判定），任务进入 timeout 终态。
+                    {wallClockEnabled
+                      ? "留空跟随蜜罐对抗全局墙钟预算（分钟）；填写后按自定义时长生效。到点后触发优雅收尾，任务进入 timeout 终态。"
+                      : "墙钟开关已关闭，本任务不设墙钟硬上限；重新打开后跟随蜜罐对抗全局预算。"}
                   </p>
                 </div>
                 <div className="grid gap-2">

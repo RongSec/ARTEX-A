@@ -121,6 +121,61 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 	}
 }
 
+func TestPrepareResumeAdmissionBootstrapsWithoutStartingEmptyEngine(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	defer restoreConcurrencySetting(t, m)()
+	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh, err := m.CreateTask("queued departure", "first run must bootstrap goals", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume, err := m.CreateTask("paused after goals", "already has goal graph", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = m.DeleteTask(fresh.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(resume.ID, DeleteTaskOptions{})
+	}()
+	if _, err := resume.Store.AddNode(db.KindGoal, map[string]any{"text": "already decomposed"}, 0, "open", "system", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplyTaskPause(fresh.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplyTaskPause(resume.ID); err != nil {
+		t.Fatal(err)
+	}
+	s := newAdmissionTestServer(m, nil)
+
+	if mode := s.prepareResumeAdmission(fresh); mode != "bootstrap" {
+		t.Fatalf("fresh paused task mode=%q, want bootstrap", mode)
+	}
+	if s.engine.Started(fresh.ID) {
+		t.Fatal("fresh paused task started Engine.Run before bootstrap admission (empty graph would terminalize as done)")
+	}
+	result, err := s.applyTaskControl(fresh, "resume")
+	if err != nil {
+		t.Fatalf("applyTaskControl resume fresh task: %v", err)
+	}
+	if result.Status != "running" || fresh.Status == "done" || s.engine.Started(fresh.ID) {
+		t.Fatalf("fresh resume did not stay in bootstrap admission: result=%+v status=%s engineStarted=%v", result, fresh.Status, s.engine.Started(fresh.ID))
+	}
+	if mode := s.prepareResumeAdmission(resume); mode != "resume" {
+		t.Fatalf("task with goals mode=%q, want resume", mode)
+	}
+	if !s.engine.Started(resume.ID) {
+		t.Fatal("existing paused task did not warm up engine sessions before admission")
+	}
+}
+
 func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

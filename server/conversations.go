@@ -511,6 +511,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"
+	var retestFindingID, retestTaskID int64
 	if c.AgentKey == db.FindingRetestAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
@@ -522,6 +523,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 				log.Printf("[conv %d] seal retest: %v", c.ID, err)
 			}
 			return
+		}
+		if r != nil {
+			retestFindingID = r.FindingID
+			if f, ferr := s.m.pg.GetFinding(r.FindingID); ferr == nil && f != nil && f.TaskID != nil {
+				retestTaskID = *f.TaskID
+			}
 		}
 		if r != nil && r.Status == "pending" {
 			defer func() {
@@ -567,7 +574,16 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
 	// step, so skip the raw-error entry — only surface genuine failures.
-	if _, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
+	chatCtx := ctx
+	if c.AgentKey == db.FindingRetestAgentKey && retestFindingID > 0 {
+		chatCtx = agent.WithRetestScope(chatCtx, retestTaskID, retestFindingID)
+		if retestTaskID > 0 {
+			// 给复测会话注入原任务上下文：guard 范围 allowlist、审计、事件都按原
+			// 任务关联；配合 guard.WithHoneypotGuard 强制启用对抗硬约束。
+			chatCtx = intercept.WithTaskContext(chatCtx, strconv.FormatInt(retestTaskID, 10), c.AgentKey, emit)
+		}
+	}
+	if _, err := ca.Chat(chatCtx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
 		finishReason = err.Error()
 		if ctx.Err() == nil {
 			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,

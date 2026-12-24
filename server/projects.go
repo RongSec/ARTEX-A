@@ -133,6 +133,13 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		AutoReportTasks  bool   `json:"auto_report_tasks"`
 		ReaderEnabled    bool   `json:"reader_enabled"`
 		ReaderVisible    bool   `json:"reader_visible"`
+		ScopeEnforce     bool   `json:"scope_enforce"`
+		// SandboxEnabled/WallClockEnabled 为项目默认沙箱/墙钟开关；省略默认开启，
+		// 跟随蜜罐对抗全局参数。
+		SandboxEnabled *bool `json:"sandbox_enabled"`
+		// HoneypotMode 项目级蜜罐命令对抗开关（off/standard/strict），与沙箱独立。
+		HoneypotMode     string `json:"honeypot_mode"`
+		WallClockEnabled *bool  `json:"wall_clock_enabled"`
 		// TaskTemplateID 项目默认任务模板；0/null=不预设。校验存在性后落库。
 		TaskTemplateID *int64 `json:"task_template_id"`
 		// Targets/Credentials 项目默认测试资产（原始文本）与凭据行；批量下发
@@ -185,6 +192,10 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		AutoReportTasks:  req.AutoReportTasks,
 		ReaderEnabled:    req.ReaderEnabled,
 		ReaderVisible:    req.ReaderVisible,
+		ScopeEnforce:     req.ScopeEnforce,
+		SandboxEnabled:   req.SandboxEnabled,
+		HoneypotMode:     req.HoneypotMode,
+		WallClockEnabled: req.WallClockEnabled,
 		TaskTemplateID:   req.TaskTemplateID,
 		Targets:          req.Targets,
 		Credentials:      req.Credentials,
@@ -366,15 +377,21 @@ func (s *Server) projectsGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, 16)
 	agg := db.ProjectStats{TaskCount: 0, QueuedTask: 0, Findings: map[string]int{}}
 	pStr := strconv.FormatInt(pid, 10)
+	projectTasks := make([]*Task, 0, 16)
+	expIDs := make([]int64, 0, 16)
 	for _, t := range s.m.List() {
 		if t.ProjectID == nil || strconv.FormatInt(*t.ProjectID, 10) != pStr {
 			continue
 		}
+		projectTasks = append(projectTasks, t)
+		expIDs = append(expIDs, t.ExpID)
+	}
+	metrics, _ := s.m.PG().TaskListMetricsByExplorationIDs(expIDs)
+	for _, t := range projectTasks {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		m := metrics[t.ExpID]
@@ -536,6 +553,43 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.ReaderVisible = &b
+	}
+	if v, has := raw["scope_enforce"]; has {
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			writeErr(w, 400, "scope_enforce 须为布尔")
+			return
+		}
+		patch.ScopeEnforce = &b
+	}
+	if v, has := raw["sandbox_enabled"]; has {
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			writeErr(w, 400, "sandbox_enabled 须为布尔")
+			return
+		}
+		patch.SandboxEnabled = &b
+	}
+	if v, has := raw["honeypot_mode"]; has {
+		var mode string
+		if err := json.Unmarshal(v, &mode); err != nil {
+			writeErr(w, 400, "honeypot_mode 须为字符串")
+			return
+		}
+		mode = strings.ToLower(strings.TrimSpace(mode))
+		if mode != "off" && mode != "standard" && mode != "strict" {
+			writeErr(w, 400, "honeypot_mode 仅支持 off/standard/strict")
+			return
+		}
+		patch.HoneypotMode = &mode
+	}
+	if v, has := raw["wall_clock_enabled"]; has {
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			writeErr(w, 400, "wall_clock_enabled 须为布尔")
+			return
+		}
+		patch.WallClockEnabled = &b
 	}
 	// 项目默认任务模板：null/0=清除，>0=绑定（校验存在性，与创建同款）。
 	if v, has := raw["task_template_id"]; has {
@@ -786,13 +840,15 @@ func (s *Server) syncProjectTargets(pid int64, oldText, newText string, creds []
 			s.seedTargetAsset(task, raw, targetAuth(creds, raw))
 			// 范围（覆盖度分母）也要跟上：只挂资产不登记范围，覆盖度会漏掉新目标。
 			if kind, value := classifyTarget(raw); kind != "" {
+				// 项目同步新增的目标是用户人工声明的任务范围：按 manual 写入（approved 并进入基线），
+				// 不再只写 source=auto（auto 不进基线、后续不能按同根域自动扩）。
 				switch kind {
 				case "service":
-					_ = as.AddAutoScope(taskID, "service", "", value, "")
+					_, _ = as.AddAgentScopeWithPolicy(taskID, "service", value, "项目同步新增目标", "manual", "")
 				case "ip":
-					_ = as.AddAutoScope(taskID, "ip", "", "", value)
+					_, _ = as.AddAgentScopeWithPolicy(taskID, "ip", value, "项目同步新增目标", "manual", "")
 				default:
-					_ = as.AddAutoScope(taskID, kind, value, "", "")
+					_, _ = as.AddAgentScopeWithPolicy(taskID, kind, value, "项目同步新增目标", "manual", "")
 				}
 			}
 			touched++
@@ -919,7 +975,9 @@ func (s *Server) resumeProjectBacklog(pid int64) int {
 // pauseProjectTasks 把项目下「在跑/等待」的任务逐个暂停并打项目暂停标记。
 // 幂等：Queued/Paused/终态跳过；项目已 paused 时再调一次也能压住后来启动的任务。
 func (s *Server) pauseProjectTasks(pid int64) (int, error) {
-	rows, err := s.m.PG().ProjectTasks(pid)
+	// 轻量查询：只取未终态任务的 id/status/paused/queued，不再 hydrate 每个任务
+	// 的完整上下文（以前项目任务一多，暂停项目要等数秒）。
+	briefs, err := s.m.PG().ProjectTasksPauseBrief(pid)
 	if err != nil {
 		return 0, err
 	}
@@ -937,16 +995,9 @@ func (s *Server) pauseProjectTasks(pid int64) (int, error) {
 		log.Printf("[project-pause] project %d 内存同步 %d 个排队任务为暂停态", pid, n)
 	}
 
-	for _, row := range rows {
-		if isTerminalStatus(row.Status) || row.Queued {
-			continue // 终态跳过；排队任务已在上面批量处理
-		}
+	for _, row := range briefs {
 		if row.Paused {
-			// 已暂停：只补项目标记（幂等），保证恢复时 ProjectPausedTaskIDs 能查到
-			if err := s.m.PG().MarkTaskPausedByProject(row.ID); err != nil {
-				log.Printf("[project-pause] task %d 补标记失败: %v", row.ID, err)
-			}
-			continue
+			continue // 已暂停：稍后一条批量 UPDATE 统一补项目标记
 		}
 		t, ok := s.m.Task(strconv.FormatInt(row.ID, 10))
 		if !ok {
@@ -956,10 +1007,14 @@ func (s *Server) pauseProjectTasks(pid int64) (int, error) {
 			log.Printf("[project-pause] task %d 暂停失败: %v", row.ID, err)
 			continue
 		}
-		if err := s.m.PG().MarkTaskPausedByProject(row.ID); err != nil {
-			log.Printf("[project-pause] task %d 标记失败: %v", row.ID, err)
-		}
 		paused++
+	}
+	// 一条 UPDATE 给全部已暂停的非终态任务补 paused_by_project 标记，
+	// 替代之前逐任务 N 次 UPDATE（项目任务多时是暂停延迟的主要来源）。
+	if n, err := s.m.PG().MarkProjectPausedTasksByProject(pid); err != nil {
+		log.Printf("[project-pause] project %d 批量补暂停标记失败: %v", pid, err)
+	} else if n > 0 {
+		log.Printf("[project-pause] project %d 批量标记 %d 个任务 paused_by_project", pid, n)
 	}
 	return paused, nil
 }

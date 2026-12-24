@@ -294,6 +294,35 @@ CREATE TABLE IF NOT EXISTS task_constraints (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_constraints_exp ON task_constraints(exploration_id);
+-- 同一任务内约束按 (kind,text) 唯一：project / template / human 多来源只保留一条。
+-- 一次性历史去重（保留优先级 human > project > template > goals > system，同优先级留最早），
+-- 然后建立唯一索引，让所有 INSERT ... ON CONFLICT DO NOTHING 真正生效。
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = current_schema() AND indexname = 'uq_task_constraints_exp_kind_text'
+    ) THEN
+        DELETE FROM task_constraints WHERE id IN (
+            SELECT id FROM (
+                SELECT id,
+                       row_number() OVER (
+                           PARTITION BY exploration_id, kind, text
+                           ORDER BY CASE origin
+                               WHEN 'human' THEN 0
+                               WHEN 'project' THEN 1
+                               WHEN 'template' THEN 2
+                               WHEN 'goals' THEN 3
+                               ELSE 4
+                           END, id
+                       ) AS rn
+                FROM task_constraints
+            ) dedup
+            WHERE rn > 1
+        );
+        EXECUTE 'CREATE UNIQUE INDEX uq_task_constraints_exp_kind_text ON task_constraints(exploration_id, kind, text)';
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS activity (
     id                 BIGSERIAL PRIMARY KEY,
@@ -562,6 +591,45 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+-- 蜜罐对抗（v0.4.48）：任务级硬预算与冻结原因。timeout_seconds 复用为墙钟硬上限；
+-- 0 表示未设置（蜜罐模式下由蜜罐政策默认值下发，不会留在 0）。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS honeypot_mode TEXT NOT NULL DEFAULT 'off';
+-- 范围硬边界任务级开关：NULL=旧数据（按 honeypot_mode != off 兼容），true/false=显式开关。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_enforce BOOLEAN;
+-- r37：运行时沙箱/egress 开关从 honeypot_mode 解耦，任务级独立保存。
+-- 旧任务按原语义回填（honeypot_mode != off 即启用沙箱）；新任务由创建路径显式写入。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sandbox_enabled BOOLEAN;
+UPDATE tasks SET sandbox_enabled = (COALESCE(honeypot_mode,'off') <> 'off') WHERE sandbox_enabled IS NULL;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_intents INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_input_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_target_requests INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_no_progress_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_exhausted_reason TEXT NOT NULL DEFAULT '';
+-- 预算豁免：true=该任务不受硬预算自动暂停约束（总 Token/墙钟仍可查看，但不触发暂停）。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_exempt BOOLEAN NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS honeypot_events (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    kind       TEXT NOT NULL,
+    message    TEXT NOT NULL DEFAULT '',
+    metadata   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_honeypot_events_created ON honeypot_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_honeypot_events_task ON honeypot_events(task_id, created_at DESC);
+
+-- 越界工具调用台账（v0.4.48，P1-4 初版）：guard 层 allowlist fail-closed 拒绝后落库。
+CREATE TABLE IF NOT EXISTS scope_violations (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host       TEXT NOT NULL DEFAULT '',
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_scope_violations_task ON scope_violations(task_id, created_at DESC);
+-- v0.4.48：任务列表指标按 exploration_id 聚合 activity/latest_activity 的支撑索引（如有同名索引会跳过）。
+CREATE INDEX IF NOT EXISTS idx_activity_exploration_kind_tool ON activity(exploration_id, kind, tool);
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
@@ -768,6 +836,13 @@ ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword','service'));
+-- r37：范围审批状态。approved 才进入 egress allowlist 与覆盖度分母；pending/rejected 仅展示。
+-- 存量行默认 approved，保持升级前后行为一致。
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'approved';
+ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_state_check;
+ALTER TABLE task_scope ADD CONSTRAINT task_scope_state_check
+    CHECK (state IN ('approved','pending','rejected'));
+CREATE INDEX IF NOT EXISTS idx_task_scope_state ON task_scope(task_id, state);
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等）。
 DROP INDEX IF EXISTS uq_task_scope;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
@@ -861,6 +936,9 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     url         TEXT,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: 跳过 TLS 证书校验(自签证书场景, issue #108)
+    breaker_enabled          BOOLEAN NOT NULL DEFAULT true,
+    breaker_threshold        INTEGER NOT NULL DEFAULT 2,
+    breaker_cooldown_seconds INTEGER NOT NULL DEFAULT 300,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -871,6 +949,9 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS breaker_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS breaker_threshold INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS breaker_cooldown_seconds INTEGER NOT NULL DEFAULT 300;
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1464,6 +1545,20 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 -- V12-TARGET：项目默认任务模板（存量库补列，幂等）。
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS task_template_id BIGINT;
+-- 项目默认：新建/批量下发的任务是否开启范围硬边界（任务级仍可单独覆盖）。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS scope_enforce BOOLEAN NOT NULL DEFAULT false;
+-- 项目默认：新建/批量下发/同步新增的任务是否启用沙箱执行环境与墙钟硬上限。
+-- 默认开启，开启后跟随蜜罐对抗全局参数（沙箱运行时/粒度/销毁、墙钟预算）。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS sandbox_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS wall_clock_enabled BOOLEAN NOT NULL DEFAULT true;
+-- r37：项目级蜜罐对抗开关与沙箱解耦（各管各的）。存量项目按旧语义回填一次：
+-- 原 sandbox_enabled=true 等价于原“沙箱+蜜罐 standard”，false 等价 off。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS honeypot_mode TEXT;
+UPDATE projects SET honeypot_mode = CASE WHEN sandbox_enabled THEN 'standard' ELSE 'off' END WHERE honeypot_mode IS NULL;
+ALTER TABLE projects ALTER COLUMN honeypot_mode SET DEFAULT 'off';
+ALTER TABLE projects ALTER COLUMN honeypot_mode SET NOT NULL;
+ALTER TABLE projects DROP CONSTRAINT IF EXISTS projects_honeypot_mode_check;
+ALTER TABLE projects ADD CONSTRAINT projects_honeypot_mode_check CHECK (honeypot_mode IN ('off','standard','strict'));
 -- V12-TARGET：项目默认测试资产与凭据。targets 是原始资产文本（一行一个），
 -- credentials 是 [{target,type,username,password,...}]；批量下发时作为默认值
 -- 带出，项目详情页可编辑。不建子表：资产是人工录入的少量文本，存文本最直观。
@@ -2069,3 +2164,20 @@ BEGIN
 EXCEPTION WHEN unique_violation THEN
   RAISE NOTICE 'agent_triggers 存在重复 agent_key，跳过唯一约束（需先清理重复行）';
 END $$;
+
+-- 2026-12-22：任务资产的双 DNS 解析记录（允许请求范围）。
+-- 当前环境 DNS + 公网 DNS 分别解析资产域名，记录 IP 供 egress 白名单与页面展示；
+-- 只记录为「允许请求范围」，不把解析 IP 建成独立测试资产（避免域名/IP 重复计数）。
+CREATE TABLE IF NOT EXISTS asset_network_resolutions (
+  id          BIGSERIAL PRIMARY KEY,
+  asset_id    BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  host        TEXT NOT NULL,
+  port        INT NOT NULL DEFAULT 0,
+  ip          TEXT NOT NULL,
+  source      TEXT NOT NULL CHECK (source IN ('local','public')),
+  resolver    TEXT NOT NULL DEFAULT '',
+  resolved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_asset_net_resolutions ON asset_network_resolutions(asset_id, task_id, host, port, ip, source);
+CREATE INDEX IF NOT EXISTS idx_asset_net_resolutions_task ON asset_network_resolutions(task_id);

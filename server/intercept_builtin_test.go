@@ -1,6 +1,6 @@
 package server
 
-// V9-UI：内置规则只读接口。不依赖 PG，直接调 handler。
+// 内置规则只读接口：范围硬边界移除后目录可为空，但接口形态与字段契约保持稳定。
 
 import (
 	"encoding/json"
@@ -24,19 +24,9 @@ func TestInterceptBuiltinRulesEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Rules) == 0 {
-		t.Fatal("内置规则列表不能为空")
-	}
-	keys := map[string]bool{}
 	for _, r := range resp.Rules {
-		if r.Name == "" || r.Description == "" || r.Action != "deny" {
+		if r.Key == "" || r.Name == "" || r.Description == "" || r.Action != "deny" {
 			t.Fatalf("规则字段不完整: %+v", r)
-		}
-		keys[r.Key] = true
-	}
-	for _, want := range []string{"platform_control_plane", "platform_credentials", "foreign_task_assets"} {
-		if !keys[want] {
-			t.Fatalf("缺少内置规则 %s", want)
 		}
 	}
 }

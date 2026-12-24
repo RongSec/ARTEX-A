@@ -34,7 +34,52 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
+	// 解析符号链接后仍须落在工作区根内：允许 tasks/<id>/i<n> 指向
+	// audit/sandbox 的只读历史链接，但拒绝指向 /etc 等宿主路径的链接。
+	if !s.wsPathWithinBase(abs) {
+		return "", false
+	}
 	return abs, true
+}
+
+func (s *Server) wsPathWithinBase(abs string) bool {
+	base := filepath.Clean(s.m.dir)
+	baseReal, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		baseReal = base
+	}
+	target := abs
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		target = resolved
+	} else if parent, perr := filepath.EvalSymlinks(filepath.Dir(abs)); perr == nil {
+		target = filepath.Join(parent, filepath.Base(abs))
+	}
+	rel, err := filepath.Rel(baseReal, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// wsWritablePath 拒绝通过工作区 API 写入/删除 audit/sandbox 只读快照区（含经
+// tasks/<id>/i<n> 符号链接间接解析到快照的情况）。
+func (s *Server) wsWritablePath(abs string) bool {
+	if !s.wsPathWithinBase(abs) {
+		return false
+	}
+	base := filepath.Clean(s.m.dir)
+	if baseReal, err := filepath.EvalSymlinks(base); err == nil {
+		base = baseReal
+	}
+	target := abs
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		target = resolved
+	} else if parent, perr := filepath.EvalSymlinks(filepath.Dir(abs)); perr == nil {
+		target = filepath.Join(parent, filepath.Base(abs))
+	}
+	snap := filepath.Join(base, "audit", "sandbox")
+	rel, err := filepath.Rel(snap, target)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	return true
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
@@ -78,14 +123,17 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
-		info, err := e.Info()
+		// 跟随符号链接取目标信息，确保 tasks/<id>/i<n> 历史快照入口在文件
+		// 管理器中仍显示为可进入的目录；悬空链接跳过。
+		full := filepath.Join(abs, e.Name())
+		info, err := os.Stat(full)
 		if err != nil {
 			continue
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  s.wsRel(filepath.Join(abs, e.Name())),
-			Dir:   e.IsDir(),
+			Path:  s.wsRel(full),
+			Dir:   info.IsDir(),
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
 		})
@@ -148,6 +196,10 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
+	if !s.wsWritablePath(abs) {
+		writeErr(w, 403, "沙箱快照为只读审计区，不能写入")
+		return
+	}
 	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
 		writeErr(w, 400, "目标是目录")
 		return
@@ -177,6 +229,10 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
+	if !s.wsWritablePath(abs) {
+		writeErr(w, 403, "沙箱快照为只读审计区，不能创建目录")
+		return
+	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -194,6 +250,10 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if abs == filepath.Clean(s.m.dir) {
 		writeErr(w, 400, "不能删除工作区根目录")
+		return
+	}
+	if !s.wsWritablePath(abs) {
+		writeErr(w, 403, "沙箱快照为只读审计区，不能删除")
 		return
 	}
 	if _, err := os.Stat(abs); err != nil {
@@ -234,6 +294,10 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if fi, err := os.Stat(dirAbs); err != nil || !fi.IsDir() {
 		writeErr(w, 400, "目标目录不存在")
+		return
+	}
+	if !s.wsWritablePath(dirAbs) {
+		writeErr(w, 403, "沙箱快照为只读审计区，不能上传")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkspaceUpload)

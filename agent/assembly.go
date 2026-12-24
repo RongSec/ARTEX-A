@@ -92,7 +92,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	for i, t := range out {
-		out[i] = guardPanic(t)
+		// 内层 panic 兜底，外层给外部回显加不可信边界（Pojun P2-5 对等）。
+		// 顺序不能反：panic 也要先变成普通 tool_result，再进入隔离层。
+		out[i] = &untrustedTool{CoreTool: guardPanic(t)}
 	}
 	return out, def, cleanup
 }

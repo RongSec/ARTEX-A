@@ -87,9 +87,33 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 	return "resume"
 }
 
+// prepareResumeAdmission runs the engine warm-up needed by an already-started
+// task before admission (its sessions may have been closed during a long
+// pause). A never-run queued_departure task must NOT enter Engine.Run here:
+// Run starts the planner loop immediately, and with no goals/intents yet the
+// goalless branch would CAS it to done before admission can bootstrap it.
+// Bootstrap tasks are started by startAdmittedTask after goals are created.
+func (s *Server) prepareResumeAdmission(t *Task) string {
+	mode := s.resumeAdmissionMode(t)
+	if mode != "bootstrap" {
+		s.engine.Run(s.ctx, t)
+	}
+	return mode
+}
+
 // applyTaskControl is shared by the single and batch endpoints. Task resume is
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
+func (s *Server) clearTaskExhaustedReason(t *Task) {
+	if s == nil || s.m == nil || t == nil {
+		return
+	}
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 && s.m.PG() != nil {
+		_ = s.m.PG().ClearTaskBudgetExhausted(id)
+	}
+	s.m.ApplyTaskBudgetPatch(t.ID, db.TaskBudgetPatch{ClearExhausted: true})
+}
+
 func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
 	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
 }
@@ -123,6 +147,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, "running", false, mode, false); err != nil {
 			return out, err
 		}
+		s.clearTaskExhaustedReason(t)
 		s.startAdmittedTask(t, mode)
 		out.Status = "running"
 		log.Printf("[control] task %s 强制启动（忽略并发上限）", t.ID)
@@ -174,8 +199,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// 已被关闭（重启、或长时间暂停），此时 admitTaskWhen 里 ReadyFor(t)=false
 		// 会判 shouldQueue=true，把「继续」变成「重新入队」——用户看到任务停在
 		// 排队、且因为并发槽占满再也不启动。先 Run 把 session 建起来再准入。
-		// Run 对已 started 的任务只 Notify，幂等无副作用。
-		s.engine.Run(s.ctx, t)
+		// 但待发车首启（bootstrap）不能先 Run：空图会被 goalless 分支抢先落 done，
+		// 必须由 startTaskEngine 先做第 0 轮目标拆解再启动引擎。
+		s.prepareResumeAdmission(t)
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
@@ -185,6 +211,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
 			_ = s.m.PG().ClearTaskPausedByProject(id)
 		}
+		// 恢复后清掉旧的“预算/越界耗尽”停摆原因，避免 DTO/规划者上下文仍显示
+		// 已遏制原因，造成状态矛盾或 planner 误以为违规计数仍满载。
+		s.clearTaskExhaustedReason(t)
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 	default:

@@ -32,12 +32,22 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
+		mcphttp.ConfigureBreaker(m.Name, mcphttp.BreakerConfig{
+			Enabled:         m.BreakerEnabled,
+			Threshold:       m.BreakerThreshold,
+			CooldownSeconds: m.BreakerCooldownSeconds,
+		})
 		// env map doubles as HTTP headers (e.g. Authorization).
 		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
 		}
+		mcphttp.ConfigureBreaker(m.Name, mcphttp.BreakerConfig{
+			Enabled:         m.BreakerEnabled,
+			Threshold:       m.BreakerThreshold,
+			CooldownSeconds: m.BreakerCooldownSeconds,
+		})
 		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)

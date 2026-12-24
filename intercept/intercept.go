@@ -279,8 +279,8 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	return i.enabledTools[name]
 }
 
-// JudgeAllToolsEnabled 报告白名单外的工具是否也要送判官
-// （setting intercept_judge_all_tools，默认 true）。
+// JudgeAllToolsEnabled 为历史 V5-B 开关的读取方法，仅保留 API 兼容；
+// guard 已恢复拦截范围门控（只有 enabled_tools 进入规则匹配与判官），不再读取此开关。
 //
 // 读不到设置时按 true：漏判的代价是「MCP/自定义工具完全不受审查」这条安全
 // 缺口，多调一次模型的代价只是 token；要省成本必须显式写 false。
@@ -357,11 +357,8 @@ const (
 	settingJudgeAskPolicy        = "intercept_judge_ask_policy"
 )
 
-// SettingJudgeAllTools 是「白名单外工具也送判官」的开关键（默认 true）。
-//
-// 默认开：intercept_enabled_tools 只列了内置的 8 个工具，MCP / 自定义工具
-// 不在名单里 —— 关掉这个开关等于这些工具既不跑规则、也不过模型，两道防线
-// 全部绕开。需要省 token 时才由管理员显式关掉，退回「白名单外直接放行」。
+// SettingJudgeAllTools 是历史 V5-B 的「白名单外工具也送判官」配置键，仅保留兼容；
+// 当前 guard 只让 intercept_enabled_tools 范围内的工具进入规则与判官，不再读取它。
 const SettingJudgeAllTools = "intercept_judge_all_tools"
 
 // Judge default values.

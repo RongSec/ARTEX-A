@@ -440,7 +440,7 @@ export default function SystemSettingsPage() {
               存储管理
             </CardTitle>
             <CardDescription>
-              审批、活动、LLM 录制、流量都写库；磁盘写满会影响数据库。这里看占用并按保留天数清理。流量记录按自然日分片存储，到期清理直接删除整天分片目录（不逐行删库，空间立即释放）。
+              审批、活动、LLM 录制、流量与沙箱快照都占磁盘；磁盘写满会影响数据库。这里看占用并按保留天数清理。可用空间低于阈值时：先按各类保留天数清理过期数据，仍不足则按当前占用从大到小依次对每个类型清理最旧约 50%，每清理一类复测水位，达标即停；当天活跃流量分片和仍被工作区软链引用的快照不会被删。流量记录按自然日分片存储，到期清理直接删除整天分片目录（不逐行删库，空间立即释放）；沙箱快照（data/audit/sandbox/task-&lt;id&gt;/）为运行时沙箱销毁前归档的只读隔离文件，保留 0 天时“清理过期”会清空全部任务快照。
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -505,7 +505,7 @@ export default function SystemSettingsPage() {
                     <th className="px-3 py-2 text-left font-medium">数据集</th>
                     <th className="px-3 py-2 text-left font-medium">占用</th>
                     <th className="px-3 py-2 text-left font-medium">24h 新增</th>
-                    <th className="px-3 py-2 text-left font-medium">行数</th>
+                    <th className="px-3 py-2 text-left font-medium">行数/快照数</th>
                     <th className="px-3 py-2 text-left font-medium">保留</th>
                     <th className="px-3 py-2 text-right font-medium">操作</th>
                   </tr>

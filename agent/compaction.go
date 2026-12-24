@@ -43,6 +43,14 @@ type Compactor struct {
 	mu      sync.Mutex
 	running map[int64]bool
 	lastRun map[int64]time.Time
+	// blockFails prevents a failing block (e.g. gateway truncation) from being
+	// requested again on every planner round; key = "<expID>:<signature>".
+	blockFails map[string]blockFailState
+}
+
+type blockFailState struct {
+	count int
+	until time.Time
 }
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
@@ -56,8 +64,9 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		m:        8,
 		cooldown: 60 * time.Second,
 		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		running:    map[int64]bool{},
+		lastRun:    map[int64]time.Time{},
+		blockFails: map[string]blockFailState{},
 	}
 }
 
@@ -254,8 +263,14 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	sig := blockSignature(b, cvers)
+	failKey := fmt.Sprintf("%d:%s", ts.ID(), sig)
+	if c.blockInBackoff(failKey) {
+		return
+	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
+		c.noteBlockFailure(failKey)
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
 		return
 	}
@@ -272,13 +287,48 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
+		c.clearBlockFailure(failKey)
 		return // block revived out from under us — leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}
-	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
+	payload := digestPayload(body, final, nodeByID, generation, sig)
 	if _, err := ts.AddDigest(payload, members); err != nil {
+		c.noteBlockFailure(failKey)
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		return
 	}
+	c.clearBlockFailure(failKey)
+}
+
+// blockInBackoff reports whether this exact block recently failed and should be
+// skipped for now, avoiding a request storm on every planner round.
+func (c *Compactor) blockInBackoff(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.blockFails[key]
+	return ok && time.Now().Before(st.until)
+}
+
+func (c *Compactor) noteBlockFailure(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.blockFails[key]
+	st.count++
+	delay := 15 * time.Minute
+	for i := 1; i < st.count && delay < 2*time.Hour; i++ {
+		delay *= 2
+	}
+	if delay > 2*time.Hour {
+		delay = 2 * time.Hour
+	}
+	st.until = time.Now().Add(delay)
+	c.blockFails[key] = st
+}
+
+func (c *Compactor) clearBlockFailure(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.blockFails, key)
 }
 
 // generationFor computes a digest's重摘代次 (§1): 1 for a fresh fold; for a major
@@ -509,13 +559,15 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	return sb.String()
 }
 
-// compress runs the §4 body LLM call on one block. Uses the same model the agent
-// runs on; thinking disabled (a pure summarization step).
+// compress runs the §4 body LLM call on one block. Uses the same model/endpoint
+// the agent runs on, but explicitly disables thinking and grants a 4096-token
+// output budget: the old 1500-token cap was fully eaten by reasoning when the
+// profile had reasoning_effort=high, producing an empty body every round.
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
+		MaxTokens: 4096,
 		Thinking:  "disabled",
 	}
 	msg, _, _, err := c.prov.Complete(ctx, req)

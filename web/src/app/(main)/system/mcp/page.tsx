@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { PlusIcon, RefreshCwIcon, RotateCcwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -32,6 +32,9 @@ type FormState = {
   url: string;
   env: string;
   insecure: boolean;
+  breaker_enabled: boolean;
+  breaker_threshold: string;
+  breaker_cooldown_seconds: string;
 };
 const emptyForm: FormState = {
   name: "",
@@ -41,7 +44,39 @@ const emptyForm: FormState = {
   url: "",
   env: "",
   insecure: false,
+  breaker_enabled: true,
+  breaker_threshold: "2",
+  breaker_cooldown_seconds: "300",
 };
+
+function formatCooldown(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0 秒";
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+  }
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+}
+
+function breakerBadge(s: MCPServer): { label: string; variant: "default" | "secondary" | "destructive" | "outline" } {
+  if (s.transport === "stdio") return { label: "熔断：不适用", variant: "outline" };
+  const st = s.breaker;
+  const state = st?.state ?? (s.breaker_enabled === false ? "disabled" : "closed");
+  if (state === "disabled") return { label: "熔断已关闭", variant: "outline" };
+  if (state === "open") {
+    const wait = st?.retry_after_seconds ? formatCooldown(st.retry_after_seconds) : "冷却中";
+    return { label: `熔断中 · ${wait}后重试`, variant: "destructive" };
+  }
+  if (state === "half_open") return { label: "半开探测中", variant: "outline" };
+  if (st && st.failures > 0) {
+    return { label: `正常 · 连续失败 ${st.failures}/${st.threshold}`, variant: "secondary" };
+  }
+  return { label: "正常", variant: "secondary" };
+}
 
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
@@ -75,6 +110,13 @@ export default function MCPPage() {
   React.useEffect(() => {
     load();
   }, [load]);
+  // 熔断状态会随 worker 调用实时变化，卡片状态每 5 秒刷新一次。
+  React.useEffect(() => {
+    const timer = window.setInterval(() => {
+      api.mcpServers().then(setServers).catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   function setF(patch: Partial<FormState>) {
     setForm((f) => ({ ...f, ...patch }));
@@ -117,6 +159,9 @@ export default function MCPPage() {
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
+      breaker_enabled: s.breaker_enabled ?? true,
+      breaker_threshold: String(s.breaker_threshold ?? s.breaker?.threshold ?? 2),
+      breaker_cooldown_seconds: String(s.breaker_cooldown_seconds ?? s.breaker?.cooldown_seconds ?? 300),
     });
     setTab("config");
     setOpen(true);
@@ -147,6 +192,16 @@ export default function MCPPage() {
       toast.error("请填写远程 URL");
       return;
     }
+    const threshold = Number(form.breaker_threshold);
+    const cooldown = Number(form.breaker_cooldown_seconds);
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) {
+      toast.error("连续失败阈值需为 1-100 的整数");
+      return;
+    }
+    if (!Number.isInteger(cooldown) || cooldown < 1 || cooldown > 86400) {
+      toast.error("冷却时间需为 1-86400 秒的整数");
+      return;
+    }
     setSaving(true);
     try {
       const base =
@@ -170,6 +225,9 @@ export default function MCPPage() {
         ...(editing ? { id: editing.id } : {}),
         name: form.name.trim(),
         enabled: editing ? editing.enabled : true,
+        breaker_enabled: form.breaker_enabled,
+        breaker_threshold: threshold,
+        breaker_cooldown_seconds: cooldown,
         ...base,
       });
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");
@@ -214,6 +272,16 @@ export default function MCPPage() {
       load();
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
+    }
+  }
+
+  async function resetBreaker(s: MCPServer) {
+    try {
+      await api.resetMcpBreaker(s.id);
+      toast.success(`已解除熔断：${s.name}`);
+      load();
+    } catch (e) {
+      toast.error("解除熔断失败：" + (e as Error).message);
     }
   }
 
@@ -308,6 +376,54 @@ export default function MCPPage() {
             </label>
           </div>
         )}
+        {form.transport !== "stdio" && (
+          <div className="grid gap-3 rounded-lg border p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <Label>熔断保护</Label>
+                <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                  远端 MCP 连续传输失败后快速失败，避免每次调用都等满 120 秒 HTTP 超时。
+                </p>
+              </div>
+              <Switch
+                checked={form.breaker_enabled}
+                onCheckedChange={(v) => setF({ breaker_enabled: v })}
+                aria-label="启用熔断"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="grid gap-1.5">
+                <Label htmlFor="m-breaker-threshold">连续失败阈值</Label>
+                <Input
+                  id="m-breaker-threshold"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step={1}
+                  disabled={!form.breaker_enabled}
+                  value={form.breaker_threshold}
+                  onChange={(e) => setF({ breaker_threshold: e.target.value })}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="m-breaker-cooldown">冷却时间（秒）</Label>
+                <Input
+                  id="m-breaker-cooldown"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  step={1}
+                  disabled={!form.breaker_enabled}
+                  value={form.breaker_cooldown_seconds}
+                  onChange={(e) => setF({ breaker_cooldown_seconds: e.target.value })}
+                />
+              </div>
+            </div>
+            <p className="text-muted-foreground text-xs leading-relaxed">
+              连续失败达到阈值后打开熔断；冷却到期放行一次半开探测，探测失败冷却按 2 倍递增（最高 6 倍）。
+            </p>
+          </div>
+        )}
         <div className="grid gap-2">
           <Label htmlFor="m-env">
             {form.transport !== "stdio"
@@ -376,7 +492,10 @@ export default function MCPPage() {
           <span className="text-sm">添加 MCP</span>
         </button>
 
-        {servers.map((s) => (
+        {servers.map((s) => {
+          const badge = breakerBadge(s);
+          const b = s.breaker;
+          return (
           <Card
             key={s.id}
             onClick={() => openEdit(s)}
@@ -410,6 +529,44 @@ export default function MCPPage() {
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
               </p>
+              <div className="grid gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge
+                    variant={badge.variant}
+                    title={b?.last_error ? `最近错误：${b.last_error}` : undefined}
+                  >
+                    {badge.label}
+                  </Badge>
+                  {s.transport !== "stdio" && (
+                    <span className="text-muted-foreground text-xs">
+                      阈值 {s.breaker_threshold ?? b?.threshold ?? 2} · 基础冷却{" "}
+                      {formatCooldown(s.breaker_cooldown_seconds ?? b?.cooldown_seconds ?? 300)}
+                      {(b?.trips ?? 0) > 0 ? ` · 累计熔断 ${b?.trips} 次` : ""}
+                    </span>
+                  )}
+                  {(b?.state === "open" || b?.state === "half_open") && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-xs"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        resetBreaker(s);
+                      }}
+                    >
+                      <RotateCcwIcon className="size-3" /> 解除熔断
+                    </Button>
+                  )}
+                </div>
+                {b?.last_error && (b.state === "open" || b.state === "half_open") && (
+                  <p
+                    className="text-destructive line-clamp-2 font-mono text-xs"
+                    title={b.last_error}
+                  >
+                    {b.last_error}
+                  </p>
+                )}
+              </div>
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -426,7 +583,8 @@ export default function MCPPage() {
               </div>
             </CardContent>
           </Card>
-        ))}
+          );
+        })}
       </div>
 
       <Sheet open={open} onOpenChange={setOpen}>

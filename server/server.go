@@ -66,8 +66,13 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
-	cfgMu     sync.Mutex
-	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
+	cfgMu sync.Mutex
+	// storageStats 缓存：/api/storage/stats 需要递归遍历 data/（40GB+ 工作区与
+	// 快照），实测单次可达 20-100s。后台温缓存，接口命中缓存即时返回。
+	storageStatsMu   sync.Mutex
+	storageStatsAt   time.Time
+	storageStatsBody []byte
+	chatAgent        *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
 	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
 	llmProv   llm.Provider
@@ -199,6 +204,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	if m != nil && m.pg != nil {
+		go s.storageStatsWarmer()
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -349,6 +357,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// （流量记录 = 整片删除过期的日分片）。
 	s.startStorageDaysCleanup(s.ctx)
 	s.startLLMPartitionMaintenance(s.ctx)
+	s.ensureHoneypotPolicySnapshot()
+	s.wireHoneypotSandboxRuntime()
+	s.startHoneypotBudgetWatchdog(s.ctx)
+	s.startHoneypotSandboxSweeper(s.ctx)
 	s.mcpReg.byAgent = map[string]*mcpToolCacheEntry{}
 	return s
 }
@@ -771,6 +783,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
+	mux.HandleFunc("GET /api/dashboard/summary", s.dashboardSummary)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
@@ -800,6 +813,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/artifacts/upload", s.taskArtifactUpload)
 	mux.HandleFunc("DELETE /api/tasks/{id}/artifacts/{aid}", s.taskArtifactsDelete)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/overview", s.taskOverview)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则
@@ -849,6 +863,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
 	mux.HandleFunc("GET /api/tasks/{id}/intent-assets", s.taskIntentAssets)
+	mux.HandleFunc("GET /api/tasks/{id}/egress-scope", s.taskEgressScope)
 
 	// 工作空间文件管理器（针对 workDir）
 	mux.HandleFunc("GET /api/workspace/list", s.wsList)
@@ -860,6 +875,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workspace/upload", s.wsUpload)
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
+	mux.HandleFunc("POST /api/tasks/{id}/scope/{sid}/approve", s.taskScopeApprove)
+	mux.HandleFunc("POST /api/tasks/{id}/scope/{sid}/reject", s.taskScopeReject)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
@@ -960,6 +977,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	// 蜜罐对抗页：只读标配 + 可配置策略 + 任务级硬预算总览/批量管理。
+	mux.HandleFunc("GET /api/honeypot/overview", s.honeypotOverview)
+	mux.HandleFunc("GET /api/honeypot/events", s.honeypotEvents)
+	mux.HandleFunc("GET /api/honeypot/policy", s.honeypotPolicyGet)
+	mux.HandleFunc("PUT /api/honeypot/policy", s.honeypotPolicyPut)
+	mux.HandleFunc("POST /api/honeypot/tasks/batch", s.honeypotTasksBatch)
+	mux.HandleFunc("POST /api/honeypot/tasks/{id}/budget", s.honeypotTaskBudget)
 	// V12-RULES：短路规则（/api/system/shortcircuit*）已删除——规则只有
 	// /api/intercept/rules 一套。平台自身地址改由设置项 platform_ips/platform_ports
 	// 提供（规则里用 {{PLATFORM_IPS}} / {{PLATFORM_PORTS}} 占位符引用）。
@@ -1051,6 +1075,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
 	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/breaker/reset", s.pgResetMCPBreaker)
 	// 资产同步 — ScopeSentry 数据源
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
@@ -1344,7 +1369,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		filtered = filtered[offset:end]
 	}
 
-	metrics, _ := s.m.PG().TaskListMetricsAll()
+	expIDs := make([]int64, 0, len(filtered))
+	for _, t := range filtered {
+		expIDs = append(expIDs, t.ExpID)
+	}
+	metrics, _ := s.m.PG().TaskListMetricsByExplorationIDs(expIDs)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(filtered))
 	for _, t := range filtered {
@@ -1795,6 +1824,15 @@ type createTaskReq struct {
 	// Targets 建任务表单里「资产」那一列，一行一条，原样透传。
 	// 有它就按字面登记测试资产（URL 不会被解析成 IP），不再从描述/目标里猜。
 	Targets []string `json:"targets,omitempty"`
+	// 蜜罐对抗模式与任务级硬预算（可选；省略由蜜罐页统一批量设置）。
+	// scope_enforce 是任务级范围硬边界开关；nil=未显式传，按蜜罐模式/项目默认推导。
+	ScopeEnforce *bool  `json:"scope_enforce,omitempty"`
+	HoneypotMode string `json:"honeypot_mode,omitempty"`
+	// SandboxEnabled/WallClockEnabled 是创建表单的「沙箱」「墙钟」开关：
+	// 默认打开并按蜜罐对抗全局参数执行；nil 保留旧 API 兼容语义。
+	SandboxEnabled   *bool `json:"sandbox_enabled,omitempty"`
+	WallClockEnabled *bool `json:"wall_clock_enabled,omitempty"`
+	MaxTotalTokens   int64 `json:"max_total_tokens,omitempty"`
 	// PlannerGoal/Goals：表单「解析目标」的产物。goal 直接用全文，goals 逐条种成
 	// goal 节点（origin=preseed），第 0 轮只登记范围，不再重拆目标。
 	PlannerGoal string            `json:"planner_goal,omitempty"`
@@ -1819,6 +1857,20 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
+	}
+	hp := s.loadHoneypotPolicy()
+	sandboxEnabled := false
+	req.HoneypotMode, sandboxEnabled, req.TimeoutSeconds = resolveTaskSecuritySettings(hp, req.HoneypotMode, req.SandboxEnabled, req.WallClockEnabled, req.TimeoutSeconds)
+	if req.HoneypotMode != "off" && req.HoneypotMode != "standard" && req.HoneypotMode != "strict" {
+		writeErr(w, 400, "honeypot_mode 仅支持 off|standard|strict")
+		return
+	}
+	if req.HoneypotMode != "off" && req.MaxTotalTokens <= 0 {
+		req.MaxTotalTokens = hp.Budget.MaxTotalTokens
+	}
+	if req.TimeoutSeconds < 0 || req.MaxTotalTokens < 0 {
+		writeErr(w, 400, "硬预算项不能为负数")
+		return
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount))
@@ -1858,9 +1910,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// 暂停的项目不再接收新任务：否则单任务会绕过 dispatcher 直接开跑，
 	// 「暂停项目」就只挡住了批量下发。
-	if p, perr := s.m.PG().GetProject(*projectID); perr == nil && p != nil && p.Status == "paused" {
+	proj, projErr := s.m.PG().GetProject(*projectID)
+	if projErr == nil && proj != nil && proj.Status == "paused" {
 		writeErr(w, 400, "项目已暂停，不能下发新任务（先在项目页点「继续」）")
 		return
+	}
+	// 任务级范围硬边界：显式传值优先；否则蜜罐模式默认开，普通模式继承项目默认开关。
+	scopeEnforce := req.HoneypotMode != "off"
+	if req.ScopeEnforce != nil {
+		scopeEnforce = *req.ScopeEnforce
+	} else if req.HoneypotMode == "off" && projErr == nil && proj != nil {
+		scopeEnforce = proj.ScopeEnforce
 	}
 	interceptRules, err := buildTaskInterceptRules(req.InterceptRules)
 	if err != nil {
@@ -1891,6 +1951,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CoverageEnabled: req.CoverageEnabled,
 		AutoReport:      req.AutoReport,
 		InterceptRules:  interceptRules,
+		ScopeEnforce:    &scopeEnforce,
+		HoneypotMode:    req.HoneypotMode, SandboxEnabled: &sandboxEnabled, MaxTotalTokens: req.MaxTotalTokens,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -2332,11 +2394,52 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	ts, err := as.AddAgentScope(taskID, body.Kind, body.Value, body.Reason, "manual")
+	ts, err := as.AddAgentScopeWithPolicy(taskID, body.Kind, body.Value, body.Reason, "manual", "")
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	writeJSON(w, 200, ts)
+}
+
+func (s *Server) taskScopeApprove(w http.ResponseWriter, r *http.Request) {
+	s.taskScopeSetState(w, r, db.ScopeStateApproved)
+}
+
+func (s *Server) taskScopeReject(w http.ResponseWriter, r *http.Request) {
+	s.taskScopeSetState(w, r, db.ScopeStateRejected)
+}
+
+// taskScopeSetState 人工审批超基线 pending 范围：只允许 pending → approved/rejected。
+func (s *Server) taskScopeSetState(w http.ResponseWriter, r *http.Request, state string) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, 503, "asset store 未启用")
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	scopeID, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
+	if err != nil || scopeID <= 0 {
+		writeErr(w, 400, "invalid scope id")
+		return
+	}
+	ts, ok, err := as.SetTaskScopeState(taskID, scopeID, state)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !ok {
+		writeErr(w, 404, "scope row not found or not pending")
+		return
+	}
+	_ = s.m.PG().RecordHoneypotEvent(taskID, "scope_"+state,
+		fmt.Sprintf("人工审批范围 #%d（%s）：%s", ts.ID, ts.Kind, state),
+		map[string]any{"scope_id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "state": state})
 	writeJSON(w, 200, ts)
 }
 
@@ -3827,8 +3930,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
-		// 白名单外工具（MCP/自定义）是否也送判官，默认开；关掉即退回「白名单外
-		// 直接放行」的旧行为（省判官 token 的唯一开关）。
+		// 历史 V5-B 配置键，保留读写兼容；guard 已恢复拦截范围门控，不再使用该开关。
 		"intercept_judge_all_tools": s.m.pg.GetBool(intercept.SettingJudgeAllTools, true),
 	}
 }
@@ -4040,7 +4142,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.JudgeAllTools != nil {
-		// guard 每次白名单外调用读一遍，切换即时生效，无需重建 agent。
+		// 历史 V5-B 配置项，保留写入兼容；当前 guard 不再读取。
 		if err := s.m.pg.SetBool(intercept.SettingJudgeAllTools, *req.JudgeAllTools); err != nil {
 			writeErr(w, 500, err.Error())
 			return

@@ -68,6 +68,14 @@ func (e *Engine) inflightCount(taskID string) int64 {
 // map (stamped this session); falls back to the DB-loaded value (restart), seeding
 // the map. 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
+	// 蜜罐对抗总开关关闭，或独立的墙钟策略开关关闭时，蜜罐任务的墙钟时间
+	// 硬预算停用；普通任务（无蜜罐模式）的通用 timeout_seconds 不受影响。
+	if t.HoneypotMode != "" && t.HoneypotMode != "off" && e.m != nil && e.m.PG() != nil {
+		hp := loadHoneypotPolicyFromPG(e.m.PG())
+		if !hp.Enabled || !hp.WallClockEnabled {
+			return 0
+		}
+	}
 	if v, ok := e.deadline.Load(t.ID); ok {
 		return v.(int64)
 	}
@@ -136,6 +144,12 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	if t == nil || t.TimeoutSeconds <= 0 {
 		return
+	}
+	if t.HoneypotMode != "" && t.HoneypotMode != "off" && e.m != nil && e.m.PG() != nil {
+		hp := loadHoneypotPolicyFromPG(e.m.PG())
+		if !hp.Enabled || !hp.WallClockEnabled {
+			return
+		}
 	}
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {

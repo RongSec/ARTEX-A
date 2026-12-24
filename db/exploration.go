@@ -1471,6 +1471,8 @@ type TaskListMetrics struct {
 	LastActivity   int64
 	Goals          GoalCounts
 	RunningIntents int                   // kind='intent' 且 state='running' 的条数，即运行中 Worker 数
+	IntentsTotal   int                   // kind='intent' 总条数（硬预算口径）
+	TargetRequests int                   // 外联/HTTP 工具调用数（目标请求近似口径）
 	Findings       FindingSeverityCounts // findings 表里该任务的漏洞数（按严重度分档）
 }
 
@@ -1478,6 +1480,20 @@ type TaskListMetrics struct {
 // The lateral lookups use the per-exploration indexes instead of grouping the
 // complete activity history on every poll.
 func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
+	return d.taskListMetrics(nil)
+}
+
+// TaskListMetricsByExplorationIDs computes the same aggregates for only the
+// requested exploration ids. Task lists with limit/offset and project details
+// call this so a 20-row page never aggregates all 400+ tasks.
+func (d *DB) TaskListMetricsByExplorationIDs(ids []int64) (map[int64]TaskListMetrics, error) {
+	if len(ids) == 0 {
+		return map[int64]TaskListMetrics{}, nil
+	}
+	return d.taskListMetrics(ids)
+}
+
+func (d *DB) taskListMetrics(filterIDs []int64) (map[int64]TaskListMetrics, error) {
 	rows, err := d.Query(`
 		SELECT task.exploration_id,
 		       COALESCE(token_metrics.input_tokens,0),
@@ -1491,7 +1507,9 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
 		       COALESCE(finding_metrics.medium,0),
-		       COALESCE(finding_metrics.low,0)
+		       COALESCE(finding_metrics.low,0),
+		       COALESCE(intent_metrics.total,0),
+		       COALESCE(request_metrics.requests,0)
 		FROM tasks task
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
@@ -1505,7 +1523,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
 			FROM activity
 			WHERE exploration_id=task.exploration_id
-			ORDER BY created_at DESC
+			ORDER BY activity.created_at DESC
 			LIMIT 1
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
@@ -1515,10 +1533,18 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			WHERE exploration_id=task.exploration_id AND kind='goal'
 		) goal_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS running
+			SELECT COUNT(*) AS total,
+			       COUNT(*) FILTER (WHERE state='running') AS running
 			FROM exploration_nodes
-			WHERE exploration_id=task.exploration_id AND kind='intent' AND state='running'
+			WHERE exploration_id=task.exploration_id AND kind='intent'
 		) intent_metrics ON true
+		LEFT JOIN (
+			SELECT exploration_id, COUNT(*) AS requests
+			FROM activity
+			WHERE kind='tool_use' AND tool IN ('Bash','http_probe','http_request','http_request_raw','nuclei','curl')
+			  AND (COALESCE(cardinality($1::bigint[]),0) = 0 OR exploration_id = ANY($1::bigint[]))
+			GROUP BY exploration_id
+		) request_metrics ON request_metrics.exploration_id = task.exploration_id
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) FILTER (WHERE severity='critical') AS critical,
 			       COUNT(*) FILTER (WHERE severity='high')     AS high,
@@ -1527,7 +1553,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			FROM findings
 			WHERE task_id=task.id
 		) finding_metrics ON true
-		WHERE task.deleted_at IS NULL`)
+		WHERE task.deleted_at IS NULL
+		  AND (COALESCE(cardinality($1::bigint[]),0) = 0 OR task.exploration_id = ANY($1::bigint[]))`, filterIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1550,6 +1577,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			&metrics.Findings.High,
 			&metrics.Findings.Medium,
 			&metrics.Findings.Low,
+			&metrics.IntentsTotal,
+			&metrics.TargetRequests,
 		); err != nil {
 			return nil, err
 		}

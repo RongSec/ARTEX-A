@@ -133,6 +133,10 @@ type Engine struct {
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
+	// syncBox keeps the latest goal/constraint snapshot queued for a running work.
+	// Unlike steerBox it collapses repeated updates and is delivered before the
+	// next non-writeback tool call (writeback tools may finish first).
+	syncBox map[int64]string
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
@@ -160,6 +164,7 @@ type taskRuntime struct {
 }
 
 type workExecution struct {
+	taskID string
 	cancel context.CancelCauseFunc
 	done   chan error
 	action string // user action: pause | cancel
@@ -393,14 +398,14 @@ func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix(
 func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
+		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, syncBox: map[int64]string{},
 		runtimes: map[string]*taskRuntime{}}
 }
 
 // registerWork records the cancel for the work currently running intentID.
-func (e *Engine) registerWork(intentID int64, cancel context.CancelCauseFunc) {
+func (e *Engine) registerWork(intentID int64, taskID string, cancel context.CancelCauseFunc) {
 	e.workMu.Lock()
-	e.work[intentID] = &workExecution{cancel: cancel, done: make(chan error, 1)}
+	e.work[intentID] = &workExecution{taskID: taskID, cancel: cancel, done: make(chan error, 1)}
 	e.workMu.Unlock()
 }
 
@@ -418,6 +423,7 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	e.workMu.Unlock()
 	e.steerMu.Lock()
 	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
+	delete(e.syncBox, intentID)  // drop undelivered policy-sync snapshot too
 	e.steerMu.Unlock()
 	if run == nil {
 		return action, func(error) {}
@@ -510,6 +516,44 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 	return nil
 }
 
+// BroadcastTaskPolicySync queues the latest goals/constraints snapshot for every
+// work currently running under taskID. Repeated updates collapse to the newest
+// snapshot; delivery happens before the worker's next non-writeback tool call.
+// Returns the number of running works the snapshot was queued for.
+func (e *Engine) BroadcastTaskPolicySync(taskID, msg string) int {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return 0
+	}
+	e.workMu.Lock()
+	defer e.workMu.Unlock()
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	if e.syncBox == nil {
+		e.syncBox = map[int64]string{}
+	}
+	n := 0
+	for iid, run := range e.work {
+		if run != nil && run.taskID == taskID {
+			e.syncBox[iid] = msg
+			n++
+		}
+	}
+	return n
+}
+
+// drainPolicySync pops the pending policy-sync snapshot for intentID, if any.
+func (e *Engine) drainPolicySync(intentID int64) (string, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	msg, ok := e.syncBox[intentID]
+	if !ok {
+		return "", false
+	}
+	delete(e.syncBox, intentID)
+	return msg, true
+}
+
 // drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
 func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	e.steerMu.Lock()
@@ -535,6 +579,10 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
+	// syncDrain delivers the latest goals/constraints snapshot. It is checked
+	// only before non-writeback tool calls so final record_fact/report_finding
+	// writebacks can complete first.
+	syncDrain func() (string, bool)
 	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
 	// steerHooks 的值拷贝，计数必须共享同一份。
 	nudges *atomic.Int64
@@ -583,6 +631,12 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 	if msg, ok := h.drain(); ok {
 		return true, "【规划者实时纠偏】" + msg +
 			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+	}
+	if h.syncDrain != nil && !agent.IsWritebackOrControlTool(name) {
+		if msg, ok := h.syncDrain(); ok {
+			return true, "【任务目标/约束实时同步（最高优先级）】\n" + msg +
+				"\n（本次工具调用未执行，请立即按最新目标与约束调整下一步。）", nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -881,7 +935,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		taskGoal := t.Goal
+		if e.m != nil {
+			taskGoal = e.m.TaskGoalValue(t.ID)
+		}
+		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, taskGoal, triggers, emit)
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
@@ -997,7 +1055,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
-	e.registerWork(intent.ID, workCancel)
+	e.registerWork(intent.ID, t.ID, workCancel)
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
 	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
@@ -1011,11 +1069,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
 	// 重跑一轮不该把额度清零重来。
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
+		inner:     t.Guard.Hooks(),
+		drain:     func() (string, bool) { return e.drainSteer(iid) },
+		syncDrain: func() (string, bool) { return e.drainPolicySync(iid) },
+		nudges:    &atomic.Int64{},
+		limit:     e.emptyTurnNudgeLimit(),
+		label:     label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

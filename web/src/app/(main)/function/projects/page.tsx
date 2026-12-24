@@ -95,8 +95,8 @@ export default function ProjectsPage() {
   const [deleteTarget, setDeleteTarget] = React.useState<ProjectWithStats | null>(null);
 
   // 一次拉齐：项目（含统计）+ 全部活任务 + 任务分类（建任务抽屉用）。
-  const load = React.useCallback(() => {
-    setLoading(true);
+  const load = React.useCallback((silent = false) => {
+    if (!silent) setLoading(true);
     Promise.all([api.projects(), api.tasks(), api.taskCategories().catch(() => [] as TaskCategory[])])
       .then(([pr, tr, cats]) => {
         setProjects(pr.projects ?? []);
@@ -104,7 +104,9 @@ export default function ProjectsPage() {
         setCategories(cats);
       })
       .catch((e) => toast.error("加载失败：" + (e as Error).message))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   }, []);
   React.useEffect(() => {
     load();
@@ -118,7 +120,10 @@ export default function ProjectsPage() {
         loading={loading}
         onCreateProject={() => setCreateOpen(true)}
         onCreateTask={() => setTaskCreateOpen(true)}
-        onRefresh={load}
+        onRefresh={() => load(true)}
+        onLocalProjectStatus={(projectId, status) => {
+          setProjects((prev) => prev.map((p) => (p.id === projectId ? { ...p, status } : p)));
+        }}
         onDeleteProject={setDeleteTarget}
         focusTaskId={focusTaskId}
       />
@@ -245,7 +250,7 @@ function DeleteProjectDialog({
             options={options}
             onOptionsChange={setOptions}
             disabled={deleting}
-            disabledKeys={deleteTasks ? [] : ["delete_assets", "delete_traffic", "delete_files", "delete_findings", "delete_evidence", "delete_llm_records"]}
+            disabledKeys={deleteTasks ? [] : ["delete_assets", "delete_traffic", "delete_files", "delete_sandbox_snapshots", "delete_findings", "delete_evidence", "delete_llm_records"]}
             lockedKeys={["delete_intel", "delete_project_graph"]}
           />
           {taskCount > 0 && !deleteTasks && (

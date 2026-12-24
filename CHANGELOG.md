@@ -4,6 +4,204 @@
 
 ## [Unreleased]
 
+## [v0.4.48] - 2026-12-24
+
+### r38：修复 pip 目标目录误拦、MCP 熔断（可配置/前端展示）与 kill_work 取消排队意图
+- **修复 PyPI 安装 OCR 等普通包被误拦**：`pip-install-untrusted-source` 不再用整段正则把任意 `./` 当安装来源；新增 `honeyguard.matchPipInstallUntrusted` 按 shell 分词解析 pip 参数，跳过 `-t/--target`、`--prefix`、`--cache-dir` 等目标/构建选项值，只拦 VCS/URL/file、`-e`、`-r/-c`、位置参数本地路径/包文件和非官方 PyPI 索引。`pip install --quiet -t ./pylibs ddddocr` 放行，原有不可信来源拦截保持。
+- **MCP 远端工具熔断可配置、全进程共享并在前端展示**：`mcphttp` 改为按 MCP 服务名共享熔断状态（worker 缓存、管理端刷新共用同一状态），默认连续 2 次传输失败打开 5 分钟冷却、半开探测失败冷却翻倍（上限 6 倍/24 小时）；能收到 JSON-RPC 响应的业务错误不计入。`mcp_servers` 新增 `breaker_enabled/breaker_threshold/breaker_cooldown_seconds` 持久化；`GET /api/mcp` 返回实时熔断状态（正常/半开/熔断中/已关闭、连续失败次数、累计熔断次数、剩余冷却、最近错误），`POST /api/mcp/{id}/breaker/reset` 支持手动解除；MCP 页面卡片展示状态并每 5 秒刷新，编辑页可配置开关、阈值（1-100）和冷却时间（1-86400 秒）；手动刷新工具先重置熔断再探测。
+- **planner `kill_work` 支持取消未领取/已暂停意图**：`open`/`paused` 意图直接以 CAS 标记 `stopped`（不再被 worker 领取）；运行中意图仍由引擎发送 `killed_by_planner` 取消信号；已终态意图返回无需终止提示。
+
+### r37b：范围审批三档语义修正与阅读者外部资产冲突处理
+- 修正 `scope_auto_approve` 三档语义：`all`＝所有合法 Agent 申请直接批准（默认，公共基础设施域名/宽网段仍拒绝）；`covered`＝仅基线覆盖自动批准，超基线转 pending；`off`＝Agent 调 `add_task_scope` 一律 pending 待人工审批（worker 自动登记的基线内精确范围不受影响；已 approved 行不降级）。
+- 修复与阅读者访问限制的冲突：`AddAgentScopeWithPolicy` 检查 `task_foreign_assets`（阅读者采纳时写入的外部资产负向清单），命中时无论是 all/covered/off 都转 pending 并标注命中 host，不再自动批准；人工手动添加仍直接 approved。
+- 移除 UI/注释/文档中“对齐 Pojun”字眼；策略下拉文案改为明确区分 all/covered/off 行为。
+- 新增 `scopeForeignConflict` 单测，生产验证任务待补。
+
+### r37：沙箱/egress 与蜜罐模式解耦、范围基线自动扩 + 超基线审批
+- 拆开「蜜罐命令对抗（honeypot_mode）」与「运行时沙箱 + egress（sandbox_enabled）」：`tasks.sandbox_enabled` 独立落库（旧任务按 `honeypot_mode != off` 回填）、`projects.honeypot_mode` 独立保存（旧项目按原 `sandbox_enabled` 回填一次、默认 off）；全局总开关只控蜜罐命令层对抗与硬预算，沙箱运行时/egress 由策略中的 `sandbox.runtime_enabled`/`network_egress_allowlist` 与任务开关共同决定，支持「关蜜罐 + 开沙箱」。
+- 范围策略：`task_scope` 增加 `state`（approved/pending/rejected），创建/人工声明资产（`task_asset_links.source IN ('task','manual')`）和已批准非 auto 范围构成基线；域名按同 root domain 自动扩，IP/CIDR 只按显式声明的网段覆盖（单 IP 不扩 /24，公司范围不自动扩），公共基础设施域名、裸公共后缀、IPv4 小于 /16、IPv6 小于 /32 的超基线扩张拒绝。
+- worker `insert_assets` 发现基线内精确目标自动登记为已批准范围（`AddAutoScopeIfBaseline`），超基线不写范围；planner `add_task_scope` 走审批策略 `all`（默认，合法超基线直接 approved）/`covered`（仅基线覆盖自动批准）/`off`（超基线一律 pending）。pending/rejected 不进入 egress allowlist 与覆盖度分母；任务详情范围卡片显示状态徽标并支持人工批准/拒绝（`POST /api/tasks/{id}/scope/{sid}/approve|reject`）。
+- 蜜罐对抗页新增「范围扩张审批策略」下拉（all/covered/off）随策略保存；任务详情蜜罐页、任务创建表单、项目表单的沙箱开关独立于蜜罐模式下拉；项目同步按解耦后的三项分别下发到已有任务，请求省略沙箱/墙钟字段时保留原项目值不静默覆盖。
+- 保留现有双 DNS 解析、默认端口推导（http→80/https→443）与 egress 30 秒刷新机制；新增 `db/task_scope_policy_test.go` 覆盖基线域名/网段判定、审批状态与非法范围拒绝。构建部署 `v0.4.48-r37`，生产迁移与范围审批/策略/UI 冒烟通过。
+
+### r36：移除命令文本范围硬边界，沙箱与 egress 左右并排
+- 按产品决定移除 guard 层的「范围硬边界」：`checkForeignScope`、命令文本/工具入参 host 抽取、`scope_violations`/`scope_blocked`/`scope_paused` 自动暂停与 `BuiltinRules` 内置条目全部下线；规划者仅保留跳过 DB 规则/判官（`SetBypassIntercept`），蜜罐命令硬拦截 `applyHoneypot` 保留。网络层 egress 代理成为唯一出口边界，按真实连接目标 host:port 校验 allowlist 并记 `egress_blocked`。
+- 保留宿主侧 `WebFetch` 窄目标校验（不经过 bwrap/egress）：公网 http(s):80/443 详情页走原有 `web_research` 情报通道并记审计，其余目标在蜜罐任务/复测启用时按任务 allowlist 校验防 SSRF；拦截仅记普通 block，不写 `scope_violations`、不暂停任务。
+- 修复 `EgressPolicyForTask` 不再依赖 `scope_enforce` 开关，蜜罐任务在沙箱 + egress 开启时直接使用创建时锁定的 `lockedHoneypotScope`（fail-closed）；任务目标拆解器对蜜罐任务继续禁用 `add_task_scope`，不再读取 `scope_enforce`。
+- 蜜罐对抗页移除范围硬边界配置/开关/任务表 badge，运行时隔离沙箱（左）与 egress 出站强制代理（右）改为左右并排；任务创建、项目表单、任务详情蜜罐页同步移除范围硬边界控件（API/DB 字段保留兼容，不再生效）。
+
+### r35：过滤未指定地址误判，修复 shell `::` 触发范围误拦
+- `guard/foreign_scope.go` 的 host 归一化/端点解析过滤未指定 IP（`::`、`0.0.0.0`、`[::]`）：shell 命令、heredoc 文档里的 `::` 分隔符不再被当作 IPv6 目标 host，避免被 `scope_blocked` 误拦并累计越界次数触发自动暂停；真实 IPv6 回环 `::1` 与普通目标 host 仍照常校验。
+- 新增 `TestEndpointsInTextIgnoresUnspecifiedAddresses` 与 `NormalizeHost` 未指定地址用例，覆盖 `echo "tag :: ..."`、heredoc 脚本、`http://0.0.0.0`、`http://[::]` 等误伤场景。
+
+### r32：egress 工具白名单对齐 Pojun、违规计数分离与白名单分页编辑
+- egress 外网白名单默认补齐包源：`pypi.org`、`files.pythonhosted.org`、`registry.npmjs.org`、`proxy.golang.org`、`deb.debian.org`、`security.debian.org`，并补 `www.cisa.gov`、`api.osv.dev`、`epss.empiricalsecurity.com`；保留原有 GitHub / NVD / CVE / Exploit-DB。已保存策略若仍是 r31 旧默认值，加载/保存时自动升级；用户自定义列表不被覆盖。
+- 对齐 Pojun：egress 代理拒绝只写入 `honeypot_events`（`egress_blocked`），不再写入任务 `scope_violations`，也不触达上限自动暂停；目标范围越界仍由 guard `scopeBlockedHook` 写入 `scope_violations` 并按 `max_violations` 暂停。保留任务开始/工具调用时当前环境 DNS + 公网 DNS 双解析并把 IP 纳入允许请求范围的机制。
+- 恢复任务（单任务 resume / 批量 resume / force_start）时清理旧的 `budget_exhausted_reason` 并同步内存快照，避免恢复后 DTO/规划者仍看到旧的“已遏制/违规达上限”原因。
+- 修复 Bash 命令里 HTTP 头参数（如 `-H 'X-Forwarded-For: 127.0.0.1'`、`-H 'X-Real-IP: 127.0.0.1'`）被范围提取器误当作目标 host，进而触发 `scope_blocked` 并消耗越界次数的问题；真实 URL/裸 IP 目标仍照常校验。
+- `/api/storage/stats` 增加 15 分钟内存缓存 + 启动 20 秒后后台预热（每 10 分钟刷新），并在手动清理后失效缓存；修复递归遍历 40GB+ data 目录导致接口耗时 20-100 秒的问题。
+- 蜜罐对抗页「egress 外网白名单」改为每页 5 行、一行一条的分页列表；点击任意行或「批量编辑」在右侧 Sheet 大文本框中批量查看修改。
+
+### r30：补充任务级与任务行的预算豁免按钮
+- 蜜罐对抗页任务表每行操作区新增「豁免 / 取消豁免」快捷按钮，直接调用 `POST /api/honeypot/tasks/{id}/budget` 切换 `budget_exempt`，无需打开设置预算弹窗。
+- 任务详情「蜜罐对抗」页的预算豁免由开关草稿改为立即生效按钮：显示「已豁免 / 未豁免」状态与「豁免预算 / 取消预算豁免」按钮，点击即落库并刷新任务；豁免时墙钟与 Token 输入框禁用，保存其他设置不会覆盖豁免状态。
+- 构建部署 `v0.4.48-r30`。
+
+### r29：项目同步下发蜜罐对抗开关到任务
+- 修复「编辑项目 → 同步」只更新项目行、不更新已有任务蜜罐对抗配置的问题：`projectsSync` 新增 `syncProjectHoneypotToTasks`，保存同步时把项目的沙箱/墙钟/范围硬边界开关下发到项目下所有未删除任务，并同步更新 Manager 内存快照；响应新增 `honeypot_synced` 统计，前端 toast 显示同步数量。
+  - 沙箱关 → 任务 `honeypot_mode=off`；沙箱开 → 原 `off/空` 恢复 `standard`，已有 `strict` 保留；
+  - 墙钟关 → 任务 `timeout_seconds=0`；墙钟开 → 保留已有自定义秒数，原 `0` 任务补全局默认墙钟预算；
+  - 范围硬边界按项目 `scope_enforce` 覆盖写入任务。
+- 项目表单三处说明文案改为「保存/同步时下发到已有任务，同步后任务仍可在『蜜罐对抗』页单独覆盖」。
+- 构建部署 `v0.4.48-r29`，在生产临时项目上验证同步下发、关闭回收与任务详情读回一致。
+
+### r28：约束去重同步、任务详情「蜜罐对抗」设置页
+- **修复项目/模板约束同步叠加重复**：`task_constraints` 新增唯一索引 `(exploration_id, kind, text)` 并在启动迁移中按 `human > project > template > goals > system` 优先级去重历史重复行；`AddConstraint` 对同任务同文约束改为幂等（重复添加返回已有行 id）；`ReplaceTaskTemplateConstraints`/`CopyProjectConstraintsToTask`/`InsertTaskConstraints` 统一走 `ON CONFLICT DO NOTHING`；`ReplaceProjectConstraints` 同步时先清理任务中旧 project 副本与同文的 template 副本再写入新约束；`projectsSync` 在本次约束有变更时不再于之后重写模板约束（避免把旧模板约束重新叠回），并 trim/lower 比较约束变化避免误判。
+- **任务详情新增「蜜罐对抗」设置页**：任务详情 tab 增加 `honeypot`，页面展示当前任务模式（关闭/标准/严格）、范围硬边界、预算豁免开关、墙钟硬上限（分钟）、总 Token 上限（M，按输入 + 输出当前已用提示），支持查看全局策略参考并在任务级覆盖/跟随全局默认；调用 `GET /api/honeypot/policy` 与 `POST /api/honeypot/tasks/{id}/budget`，保存后刷新任务数据；对全局总开关/墙钟关闭和 `budget_exhausted_reason` 给出明确提示。
+- 数据库迁移 SQL 已在生产事务回滚中验证可执行；`guard` 与 `server` 相关单测通过。
+
+### r27：移除 Compress 冗余专用白名单
+- 恢复拦截范围门控后，`Compress` 不在 `intercept_enabled_tools` 默认清单中，也不出现在系统工具/自定义工具勾选列表里，本身就不会进入规则匹配与判官；删除 `guard` 中为它单独保留的 `internalBypassTools` 前置直通逻辑，统一由拦截范围门控处理。
+- 单测改为 `TestCompressOutsideScopeBypassesRulesAndJudge`：验证 Compress 即使入参摘要命中 `tool_input`/`tool_name` 规则且存在外部资产范围与判官，也因不在拦截范围内而直接放行、不送判官。
+
+### r26：恢复「拦截范围」门控（仅勾选工具进入拦截模块与判官）
+- 恢复 Pojun 的拦截范围实现：`guard.applyIntercept` 在 `checkForeignScope` 与 `scopeOnly` 之后先判 `interceptor.IsToolEnabled(ev.ToolName)`，不在 `intercept_enabled_tools` 范围内的工具不跑规则表、不送模型兜底判官，直接放行；范围内工具仍执行「规则匹配（tool_input / tool_name）→ 未命中送判官 → ask 交裁/人工」。
+- 删除 V5-B 的白名单外判官分支（`judgeOutsideWhitelist`、判官结论缓存及对应测试）；`intercept_judge_all_tools` 配置键仅保留 API 读写兼容，不再被 guard 使用。独立的外部资产范围白名单（V9-SCOPE）与蜜罐硬拦截不在此门控内，照常生效。
+- 恢复页面文案：拦截范围弹窗改为「只有启用拦截的工具才会进入规则匹配；其余工具直接放行」，未启用任何工具提示改为「拦截规则与模型兜底均不会生效」，页头补充仅拦截范围内工具进入该流程。
+- 更新 `guard` 单测：覆盖范围内工具命中 `tool_input`/`tool_name` 规则、范围外工具即使命中规则且有判官也不拦截不送判、范围内无规则命中送判官、ask 交裁与 Compress 完全白名单；`go test ./guard` 通过。
+
+### r25：Compress 完全白名单
+- `Compress`（noa 上下文压缩注入的内部文本工具，仅重写对话归档摘要，不执行命令、不读写业务文件、不访问目标或网络）改为完全白名单：guard 在 `preToolUse` 最前面直接放行，绕过外部资产范围检查、全部拦截规则（含 `tool_name`）、判官兜底与蜜罐硬拦截，仅保留审计记录。
+- 更新 `guard` 单测 `TestCompressIsFullyWhitelisted`，覆盖 `tool_input` 规则、`tool_name` 规则、外部资产范围与判官同时存在时均不拦截且不调用判官。
+
+### r24：创建任务/项目的沙箱与墙钟开关、模板目标回填、Compress 误拦修复
+- **创建任务/项目新增「沙箱」「墙钟」开关**：默认都打开；打开后跟随蜜罐对抗全局参数——沙箱按策略的运行时/粒度/销毁/出站白名单执行，墙钟未填写自定义分钟时跟随全局墙钟预算；关闭时任务分别落 `honeypot_mode=off` / `timeout_seconds=0`。任务表单选项目时继承项目默认值，项目表单（新建/编辑）默认双开，项目批量下发与项目同步新增任务继承项目开关；`projects` 新增 `sandbox_enabled`、`wall_clock_enabled` 列（默认 true，不级联已有任务）。项目批量下发的自定义墙钟输入统一改为分钟。
+- **模板新建任务目标回填**：修复任务页 `applyTaskTemplate` 未写入 `planner_goal` 与 `goals` 的问题，套用模板后目标全文与目标条目数（goal 节点）正确随创建请求提交。
+- **Compress 误拦修复**：`Compress` 是 noa 上下文压缩注入的内部文本工具（不在平台工具表，因此不在「拦截范围」列表中）；此前 guard 对非记录工具仍扫整段入参，摘要正文提到 `/delete/` 等路径即被内置删除规则拦截。现将其归入内部文本工具，仅跑 `tool_name` 规则、不扫 `tool_input` 正文；同步修正拦截范围弹窗中与实现不符的文案（规则表对所有工具生效，拦截范围只控制未命中规则后的模型兜底）。
+- 部署验证（生产 `10.x.x.x:8801`，`v0.4.48-r24`）：health 返回 r24；API 验证双开 `standard/86400`、关沙箱 `off/86400`、关墙钟 `standard/0`、自定义 1800s、旧 API 兼容均符合预期；浏览器验证新建任务弹窗两开关默认打开、项目弹窗两开关默认打开、套用模板后目标全文 129 字与 4 条目标完整回填；临时验证任务/项目已清理。
+
+### r23：项目/任务列表统一生命周期排序与「已遏制」状态展示
+- 新增前端共享排序模块 `web/src/lib/task-order.ts`：任务统一按「运行中 → 已遏制 → 已暂停 → 排队 / 待发车 → 失败 / 超时 → 完成」展示，同档按任务 ID 倒序；`created/待启动` 归入排队/待发车档。
+- 项目与任务页：项目行按 `deriveProjectState` 的派生状态同序排列（新增项目级「已遏制」「失败 / 超时」派生状态），项目内任务按统一顺序排列；任务状态标签展示「已遏制」并使用红色样式。
+- 任务列表页：默认排序切换为统一生命周期顺序（新增 `artex_task_list_sort_v2` 避免旧默认 id 排序缓存覆盖），状态筛选新增「已遏制」，并将预算耗尽暂停任务从「已暂停」筛选中拆出；任务详情、项目详情、首页任务状态徽标统一识别已遏制。
+- `server/dto.go` 的 `TaskDTO` 增加 `contained` 字段（`paused && budget_exhausted_reason != ""`），后端与前端兜底逻辑保持一致。
+- 部署验证（生产 `10.x.x.x:8801`，`v0.4.48-r23`）：health 返回 r23；`/api/tasks` 正常返回 426 条任务；构建产物已嵌入二进制并重启生产容器。
+
+### r22：生产沙箱运行时修复、硬预算自动遏制/豁免、任务检索与排序
+- **生产沙箱运行时不可用修复**：原因是生产镜像缺少 `bubblewrap`，且 Docker 容器默认缺少创建 mount/user/network namespace 的权限。生产镜像 r22 内置 `bubblewrap`；`docker-compose.hs.yml` 的 `artex-host` 增加 `cap_add: [SYS_ADMIN, NET_ADMIN]`、`security_opt: [apparmor=unconfined, seccomp=unconfined]`；`SandboxRuntimeStatus()` 由仅检查 `bwrap` 路径改为真实执行最小 bwrap 沙箱探针，并把失败原因展示在蜜罐页「运行时不可用」徽标下方。
+- **硬预算对所有未豁免任务生效并自动暂停（已遏制）**：`startHoneypotBudgetWatchdog` 不再限定 `honeypot_mode != off`，每 5s 检查运行中任务的「任务级上限优先、否则全局默认」总 Token；超限时按正常暂停链路真正暂停任务（`Engine.Pause` + `paused=true`）、写入 `budget_exhausted_reason`、记 `budget_paused` 事件并记录终态原因 `AbortPausedByBudget`，不再只是 add_intent 拦截/中断。蜜罐页对 `paused && budget_exhausted_reason` 的任务展示状态「已遏制」，新增状态筛选「已遏制」/「只硬预算耗尽」联动；`summary.paused` 与 `summary.contained` 分开口径。
+- **预算豁免**：`tasks` 新增 `budget_exempt` 列；批量/单任务 `apply_budget` 支持 `budget_exempt`；设置预算弹窗新增「豁免预算 / 取消预算豁免」按钮（立即生效，豁免任务跳过自动暂停，列表显示「预算豁免」徽标、Token/墙钟显示不限；豁免不自动恢复已暂停任务）。`TaskBudgetCheck` 对豁免任务直接返回未耗尽。
+- **任务检索与默认排序**：蜜罐页搜索支持 `#90` 形式直接按任务 ID 精确筛选（`#` 后全数字只返回该任务），普通子串搜索保留；任务列表默认排序为「运行中 → 已遏制 → 已暂停 → 排队/待发车 → 失败/超时 → 完成」，同档 ID 倒序，避免运行中/超预算任务被大量排队任务淹没。
+- 验证（生产 `10.x.x.x:8801`，`v0.4.48-r22`）：容器内 `bwrap` 沙箱探针通过、`sandbox_runtime.available=true`；`#83/#90/#106` 三个超 1.2B 全局默认 Token 上限的历史运行任务在启动后 1-2s 内自动暂停并标记「已遏制」（`budget_exhausted_reason` 已写入、`budget_paused` 事件已记录）；`q=#90` 精确返回 1 条，`status=contained&exhausted=1` 返回 3 条，默认首页前三为运行中任务、随后为 3 条已遏制任务；`#1054` 上验证 `budget_exempt=true/false` 往返成功并恢复原状。
+
+### r21：修复项目批量发车待发车任务未执行即 done
+- 根因：`applyTaskControlWithCause` 的 `resume` 分支在准入前无条件调用 `Engine.Run` 预热 session。对从未运行过的待发车任务（`first_run_at IS NULL` 且无目标节点），`Engine.Run` 会立刻启动 plannerLoop，此时图里没有 open 目标与活动意图，goalless 分支在 debounce（800ms）后把它 CAS 成 `done`，抢在 `admitTaskWhen` 的 bootstrap 第 0 轮目标拆解之前完成终局，导致项目「项目发车」批量 resume 时 `#1079` 类型任务 1 秒内空跑 done、0 意图/0 沙箱/0 请求。
+- 修复：新增 `Server.prepareResumeAdmission`，先按 `resumeAdmissionMode` 判定模式——只有已在跑过/已有目标图的 `resume` 任务才在准入前 `Engine.Run` 预热会话；`bootstrap`（待发车首次运行）任务跳过预热，交给准入后的 `startAdmittedTask` 先拆解目标再启动引擎；单任务 resume 与批量/项目发车共用同一路径。
+- 回归测试：`server/task_admission_test.go` 新增 `TestPrepareResumeAdmissionBootstrapsWithoutStartingEmptyEngine`（待发车 resume 不提前启动引擎且保持 running；已有目标的暂停任务仍按 resume 预热引擎）。
+- 部署与清理（2026-12-23）：测试机 `192.0.2.28:8801` 与生产 `10.x.x.x:8801` 已切 `v0.4.48-r21`（health 一致）；测试机 `#1083/#1084` 批量 resume 实测通过后已暂停删除。清理测试机旧二进制/单测二进制/旧源码包约 1.9GB（`/root/artex-test` 2.1G→230M）；生产清理旧 `rongsec/artex-a:v0.4.31..v0.4.47`、`v0.4.48-r12b` 镜像与 7.6GB Docker build cache、旧构建目录/二进制/临时导出 SQL 约 4GB（根分区 42G→46G 可用，`latest` 指向 r21）。
+
+### r20：蜜罐页单位调整、目标/约束实时同步与蜜罐指纹提示
+- 蜜罐页单位：默认策略与任务预算弹窗的墙钟上限改为「分钟」（后端仍存秒、提交时 ×60），总 Token 上限改为「M（百万 Token）」（后端仍存 token、提交时 ×1,000,000）；任务表格继续按分钟/M 展示。
+- **目标与约束实时同步**：新增 `Engine.BroadcastTaskPolicySync` + 单条最新快照队列 `syncBox`；运行中 worker 在下一次**非写回/控制类工具**调用前收到最新「目标节点 + 总目标 + 操作约束」快照（`agent.TaskPolicySyncMessage`）；`record_fact`/`report_finding` 等写回工具不被中断。
+- 任务侧：`/api/tasks/{id}/goals` 增删改、`/api/tasks/{id}/constraints` 增删改、主 Agent `set_goals` / `set_constraints` 均唤醒 planner（约束变更新增 `policy_sync` 触发事件）并实时广播运行中 worker；项目同步 `projectsSync` 不再跳过已开跑任务：按项目 `planner_goal`/`goals` 增量对齐目标节点（保留 human 目标与已达成状态）并更新任务总目标，约束变更时对项目下非终态任务逐一实时同步；`PUT /api/projects/{id}/constraints` 同样触发实时同步。
+- **Pojun 对等蜜罐指纹提示**：新增 `agent/honeypot_guidance.go`，在蜜罐总开关开启且任务处于蜜罐模式时向 planner/worker/mainagent/复测会话注入「蜜罐指纹识别与反制防御」固定提示尾巴（含过于顺利/banner 矛盾/模板化响应/服务组合异常/诱饵文件/命令无副作用等指纹与目标递回物处理铁律）；总开关关闭或普通任务不注入。
+- 完整验收见 `docs/honeypot-acceptance-test-r20.md`（真实普通任务 `#1080` 与蜜罐任务 `#1082`，含对照实验与发现的 `#1079` 项目批量发车缺陷记录）。
+
+### r19：蜜罐硬预算收敛为“总任务时间 + 总 Token”，并调整策略区上下顺序
+- 蜜罐页「墙钟策略」上移到「全局默认策略」之前；「全局默认策略」只保留「默认硬预算 → 总 Token 上限（输入+输出）」。
+- 硬预算只限制总任务时间和总 Token：移除默认策略与任务级预算/表中的最大意图数、最大目标请求数、无进展超时及无效的告警阈值/禁新意图百分比；`db.TaskBudgetCheck` 只检查总 Token 与已持久化的暂停原因（墙钟仍由 deadline 协调器负责），意图数、目标请求、无进展时间仅作为展示统计，不再暂停任务。旧 DB 列保留兼容但不再强制。
+- Token 上限复用现有任务总计口径（与任务列表/会话「任务总计」同源的 `activity kind='result'` 汇总）：`总 Token = input_tokens + output_tokens`；规范化的 `input_tokens` 已包含 cache_read/cache_write，修正了原先 `input + cache_read` 重复计缓存的问题。
+- 字段与 API 收敛：`max_total_tokens` 取代任务预算中的 `max_input_tokens`（DB 仍写旧列 `max_input_tokens` 保持兼容，旧 policy JSON 的 `budget.max_input_tokens` 自动迁移）；`HoneypotPolicy` 移除无实际行为的 `budget_warn_pct` / `budget_block_intent_pct`。单测覆盖旧 JSON 迁移与新字段持久化。
+
+### r18：蜜罐页移除默认预设并把墙钟硬上限拆为独立开关
+- 蜜罐对抗页「全局默认策略」：移除重复的“蜜罐对抗总开关”和“默认预设（标准/严格）”下拉；后端 `HoneypotPolicy` 同步移除无实际行为的 `mode` 字段（旧持久化 JSON 中的 `mode` 自动忽略，不影响读取）。
+- 新增独立「墙钟策略」开关 `wall_clock_enabled`（默认开启，旧策略 JSON 缺少该字段时保持开启）：关闭时新任务不自动写入默认墙钟超时，`taskDeadline` / deadline 协调器对蜜罐任务停用墙钟硬超时，蜜罐任务列表的生效预算显示为不限时；普通任务自带 `timeout_seconds` 不受影响。墙钟上限（秒）输入移入该策略区，关闭时禁用编辑但保留数值。
+- 单测 `server/honeypot_policy_test.go` 覆盖默认值、旧 JSON 兼容和显式关闭后的持久化往返。
+- 顺手修复终态沙箱 sweeper 对已归档只读快照 symlink 工作区（目录内是逐文件快照链接）反复生成空快照、每 30s 刷 `sandbox_destroyed` 审计事件的问题：新增 `agent.WorkspaceUsesSnapshotLinks`，检测到工作区只剩指向 `audit/sandbox` 的链接时直接跳过；根 symlink / 空目录同样跳过。
+
+### r17：规划者/主 Agent 每轮一次性工作区 + 可信检查点与污染回滚
+- 沙箱启用的任务中，`agent/planner.go` / `agent/mainagent.go` 每轮调用前由 `agent/round_workspace.go` 的 `beginPlannerRound` 备份当前可信工作区（排除 worker 的 `i<intent>` 目录与 `.sandbox-ca.pem`）并写崩溃恢复 marker；轮末 `finishPlannerRound` 先把本轮工作区快照到 `audit/sandbox/task-<id>/<ts>/`（manifest 带 `purpose=planner|mainagent`、`tainted`、`taint_reasons`、`promoted`），再决定提交或回滚。
+- 污染信号：`untrusted_output_flagged`（服务端 UntrustedOutputFlagHook）、`scope_blocked`（范围拦截 hook）、`honeypot_guard_blocked`（蜜罐硬规则 hook）统一调用 `agent.MarkRoundTaint(ctx, ...)`；本轮命中任一信号则 `planner_round_quarantined`：污染快照隔离留存、任务工作区从轮前备份回滚到上一可信检查点；干净轮次 `planner_round_committed` 提交为新检查点。崩溃残留 marker 由下一轮 `beginPlannerRound` 或任务终态 sweeper 的 `RecoverPlannerRounds` 自动回滚（`planner_round_recovered`）。
+- worker/retest/沙箱关闭的普通任务行为不变；规划者/主 Agent 路径、绝对/相对 CWD 路径与现有工具完全兼容（仍在 `data/tasks/<taskID>` 执行，备份/回滚只处理规划侧文件，worker 目录不动）。
+- 单测 `agent/round_workspace_test.go` 覆盖干净提交、污染回滚、worker 目录排除、崩溃恢复与 mainagent 分支。
+
+### r16：移除一次性凭据开关、WebFetch 情报通道、复测会话可销毁与总览范围卡片
+- **移除 `require_one_time_credential`**：删除后端 `HoneypotSandboxConfig` 字段与默认值、前端类型与蜜罐页开关（原设计无后端实现，不再保留）；测试机 policy 同步清理该字段。
+- **WebFetch 情报通道（搜索→看详情）**：`guard/honeypot.go` 新增 `SetWebResearchGate` / `SetWebResearchHook` 与 `publicResearchHost` 校验；`guard/foreign_scope.go` 在任务范围校验前对 `WebFetch` 放行公网 http(s):80/443（拒绝私网/回环/link-local/元数据/CGNAT/非 80/443 端口/非 http(s)，DNS 失败 fail-closed 回落目标 allowlist）。服务端 `wireHoneypotGuard` 用与蜜罐硬约束相同的总开关+任务模式门控接线，命中记 `honeypot_events(kind=web_research_request)`。`web_search`/`search_vulns` 仍在宿主侧直接豁免；Bash/脚本出网仍走 egress 白名单。单测 `guard/web_research_test.go` PASS。
+- **漏洞复测会话可销毁**：`agent/sandbox.go` 新增 `finishRetestSandbox`，`agent/chat.go` 每轮复测结束先关闭 bwrap/egress，再将会话工作区快照到 `audit/sandbox/task-<id>/<ts>/files` + manifest，随后删除 `data/sessions/conv-<id>`，审计记 `sandbox_destroyed`（含 purpose=retest/finding_id/conversation_id）；下一轮需要时重建空白会话目录。测试机实测会话 #36 追加一轮后目录被删除、快照生成、事件 id87 `sandbox_destroyed` 落库。规划者/主 Agent 仍为每轮 bwrap 进程销毁 + 任务目录按任务终态 sweeper 快照/销毁（任务级持久化是规划上下文需要）。
+- **任务总览页显示「允许请求范围」**：`assets-tab.tsx` 导出 `EgressScopeCard`，`overview-tab.tsx` 新增 `TaskEgressScopeCard`（10s 静默轮询 `taskEgressScope`）并挂在「测试资产」卡片之后，打开任务切「总览」即可看到 DNS 双解析白名单。前端已重建并嵌入 `v0.4.48-r16`，测试机已部署验证。
+- 测试机 `v0.4.48-r16`：蜜罐页无“一次性目标凭据”字段；任务 #1055 总览 tab 可见“允许请求范围（DNS 双解析）”。
+
+### r15：漏洞复测沙箱化、内容不可信硬约束与快照悬空链接清理
+- **漏洞复测会话运行时沙箱 + egress**：`agent/chat.go` 在 `agentKey=retester` 时不再直接在宿主工作区执行工具：通过 `RetestSandboxConfig` / `RetestEgressPolicy` 服务端 hook 为每个复测会话套与 worker 同一套 bubblewrap 运行时隔离（只读根、独立命名空间、仅 `sessions/conv-<id>` 可写），并启用空 netns + egress 白名单代理（fail-closed）。`server/conversations.go` 在启动 retester 前从 `findings.task_id` 注入 `taskID/findingID` 与原任务上下文（guard 范围 allowlist、审计、任务关联）；原任务已删除或无任务级范围时自动回退 `findings.asset_ids` 构建 allowlist；egress 审计事件带 `purpose=retest/finding_id/conversation_id`。`agent/egress.go` 新增 `StartEgressProxyWithPolicy`/`SetAuditMeta` 支持复测专用刷新策略与审计元数据。
+- **egress 从“仅 worker 意图”扩展到规划/总控会话**：`agent/sandbox.go` 的 `newRunSandbox` 对 `intentID=0` 的 planner/mainagent 沙箱也执行 `EgressPolicyForTask`（仍受总开关与蜜罐任务模式门控）；worker 意图、planner、mainagent、retester 的 sandbox 子进程全部处于独立 netns + allowlist 代理下。
+- **内容不可信从软约束升级为分层硬约束（Pojun P2-5 对等）**：
+  1. 模型层：新增 `agent/untrusted.go`，所有非平台回执类工具输出统一包裹为 `<UNTRUSTED_TOOL_OUTPUT tool="...">…</UNTRUSTED_TOOL_OUTPUT>`，转义伪边界标签、保留原文作证据；命中提示注入话术时追加安全标记并通过 `UntrustedOutputFlagHook` 写入 `honeypot_events(kind=untrusted_output_flagged)`；所有 Agent 系统提示追加 `untrustedOutputGuidance`。
+  2. 执行层：引入 `honeyguard/`（从 Pojun 移植的静态规则）并接入 `guard/honeypot.go`：命中 `curl|bash`、进程替换执行、pickle/joblib 反序列化、不可信源装包、隔离目录(`untrusted/`)内文件执行/安装等直接 deny，回调写 `honeypot_events(kind=honeypot_guard_blocked)`；受蜜罐总开关 gate 控制，复测会话通过 `guard.WithHoneypotGuard(ctx)` 强制启用且 `taskScopeResolver.ScopeEnforced` 对复测强制范围 allowlist（即使原任务 honeypot_mode=off）。
+  3. 网络/运行时层沿用 scope allowlist + egress 代理 + bubblewrap 沙箱兜底。
+- **快照清理不再留下悬空 symlink**：`server/storage.go` 新增 `cleanupDanglingSandboxSymlinks`，按任务快照清理后只移除指向 `data/audit/sandbox/task-<id>/...` 且目标已不存在的入口 symlink，外部/用户 symlink 不触碰。
+- **测试机验证（r15，`v0.4.48-r15`）**：Linux 单测（agent/guard/server）全 PASS，含 `TestRetestSandboxActiveWithEgress`（bwrap + egress socket + 审计事件）与 `TestCleanupDanglingSandboxSymlinks`。实跑漏洞复测（finding #2430 / 原任务 #1055（off 模式）/ 会话 #36）：`honeypot_events` 出现 `egress_enforced`(purpose=retest, finding_id=2430, conversation_id=36)、`sandbox_created`(runtime=bwrap, granularity=session, workdir=data/sessions/conv-36)、`egress_request` 放行授权目标 `140.207.94.171:443`，复测正常完成 `status=completed, verdict=reproduced`。测试机临时删除 `finding_retester_seed_v1` 重新 seed 出缺失的 `retester` agent（仅测试机数据修正）。
+- 详见 `docs/honeypot-acceptance-test-r15.md`。
+
+### r14：蜜罐开/关落盘路径统一与只读快照回溯加固
+- **落盘统一**：任务终态 sweeper 不再 `RemoveAll(data/tasks/<id>)`，改为先归档任务快照，再由 `agent.ReplaceTaskWorkspaceWithSnapshotLinks` 把 `data/tasks/<id>/...` 下每个普通文件替换为指向 `data/audit/sandbox/task-<id>/<ts>/files/...` 的相对只读符号链接，并保留/补齐 `i<intent>` 历史链接（非快照区的外部符号链接和 socket 被清除）。蜜罐不开时同路径仍是真实文件；蜜罐开启（意图/任务粒度）时同路径变成指向 0400 隔离快照的只读链接，agent 历史回溯、工作区浏览与漏洞复测读取路径完全一致，不再需要两套路径。
+- **历史快照删除与重跑隔离**：`ReplaceTaskWorkspaceWithSnapshotLinks` 只保留解析后落在 `data/audit/sandbox` 内的链接；任务快照仍跳过 symlink 不重复抄录；重跑同一意图由 `ensureRunDir` 预先移除链接建新目录。系统提示同步更新为“终态后原路径仍有效直至任务/快照被删除”。
+- **工作区 API 只读加固**：`server/workspace.go` 的路径解析改为解析符号链接后校验仍在工作区根内；目录列表改用 `os.Stat` 跟随链接以把历史快照入口显示为可进入目录；写/建目录/上传/删除若解析到 `audit/sandbox`（包括经 `tasks/<id>/i<n>` 链接间接进入）一律 403「沙箱快照为只读审计区」。
+- **测试机验证（r14，`v0.4.48-r14`）**：对照 #1072（standard，意图粒度）/#1073（off）/ #1074（standard 写入 `proof.txt`）：off 任务 `data/tasks/1073/i21784/` 是真实文件（body.html/headers.txt 0644，无 audit 快照）；standard #1074 终态后 `data/tasks/1074/i21789 -> ../../audit/sandbox/task-1074/intent-21789/20261222-235742.644/files`，`/api/workspace/list` 正常列出 `proof.txt`，`/api/workspace/read` 返回 `sandbox-proof\n`，快照文件权限 `400`/14B/SHA-256 记录在 manifest；对 `tasks/1074/i21789/proof.txt` 及 `audit/sandbox/...` 的写请求均返回 403。Linux 单测 `TestReplaceTaskWorkspaceWithSnapshotLinks` PASS；临时任务/项目已清理（测试机 9 项目/436 任务）。
+- 详见验收文档 `docs/honeypot-acceptance-test-r14.md`（覆盖 r5–r14 变更点、对照实验与浏览器验收）。
+
+### r13：蜜罐总开关、egress 双 DNS 白名单、快照生命周期与页面性能
+- **蜜罐对抗总开关**：新增全局 `policy.enabled`（新库默认 `false`）；关闭时 `SandboxConfigForTask`/`EgressPolicyForTask` 返回 disabled，沙箱 sweeper、硬预算/越界 watchdog、planner `add_intent` 硬预算拦截、任务范围硬边界 (`ScopeEnforced`)、蜜罐任务墙钟 deadline 全部停用；总开关关闭时新建任务也不自动填墙钟超时。蜜罐页顶部提供开启/关闭卡片，overview 返回 `master_enabled` 且关闭时所有基线项显示未启用。测试机实测总开关关闭新建 `standard` 任务 #1070：无 bwrap/无 sandbox 事件/无 egress/无 honeypot 事件，工作区保留为普通目录且任务正常完成。
+- **egress 外网白名单 + 双 DNS 解析**：
+  - 策略新增 `network_egress_extra_allowlist`，默认包含 github（github.com/www/api/gist/raw/codeload/objects/gist.githubusercontent）、NVD、CVE、Exploit-DB；支持 host、host:port、URL、`*.domain`、IP 字面量；蜜罐页 egress 开关下可编辑。
+  - 新增 `db.asset_network_resolutions`（任务/资产/host/port/ip/source/resolver/resolved_at，唯一约束，不新建 IP 资产）与 `GET /api/tasks/{id}/egress-scope`；资产入库（创建/手动添加/关联）和任务启动（排队/恢复/强启）时后台用当前环境 DNS + 公网 DNS（默认 223.5.5.5/119.29.29.29/1.1.1.1/8.8.8.8，`ARTEX_PUBLIC_DNS` 可覆盖）双解析并落库；解析结果只进入“允许请求范围”，不产生额外测试资产，避免同一域名因多 IP 重复测试。
+  - egress 代理每 30s 刷新 allowlist；`finalizeAllowedScope` 合并历史记录 + 新鲜双 DNS，把每个解析 IP 绑定到对应 host 的端口限制（如 `www.sino.com:8801` 只允许各解析 IP 的 8801）；外网白名单同样解析并绑定端口。修复无 scheme 的 `host:port` 目标被误归类为 subdomain 的问题，现归类为 `https/http://host:port` service。
+  - 任务详情「测试资产」tab 新增「允许请求范围（DNS 双解析）」只读模块（资产、host:port、当前环境 DNS IP、公网 DNS IP、最近解析、总开关/egress 状态、公网 DNS 与外网白名单），10s 静默刷新。
+  - 测试机实测 #1071（标准蜜罐任务，目标 `http://192.0.2.28:8080`）：`egress_enforced`；目标请求放行（HTTP 200）；`github.com:443` 命中默认白名单并记 `egress_request`（测试机直连 GitHub 443 超时属于环境外网限制，宿主直接 curl 也超时，非代理拒绝）；`example.com` 在工具守卫层被 `scope_blocked` 拦下（egress 代理网络层 403 另有 Linux 单测 `TestEgressProxyAllowBlock` 验证：允许 host:port 200、未允许 host 403、未允许端口 403）。
+- **历史快照访问适配与生命周期评估**：worker 每个意图 run 独立 bwrap（一个意图一次 run 内多轮 LLM/工具共享同一容器；重派/重跑该意图会新建空沙箱）；意图结束先快照（目录 0700、文件 0400 去写/执行位、manifest quarantine）再销毁 runDir，并把 `tasks/<task>/i<intent>` 替换为指向最新快照 `files` 的相对 symlink；`newRunSandbox` 只读绑定 taskDir 与 `audit/sandbox/task-<id>`，planner/worker 可沿 symlink 只读回溯历史；`ensureRunDir` 写入前检测并移除 symlink，避免重跑跟随到快照；旧版本“目录已删、快照还在”的意图由 `linkExistingSnapshots` 自动补链；系统提示更新为终态清理后直接读 audit 路径；`SnapshotSandbox` 跳过 symlink/设备等非普通文件避免把历史链接再抄进任务快照。Linux 单测覆盖快照权限/quarantine、symlink 回填、重跑不跟随、symlink 不归档；测试机 20 次 bwrap 启动共 0.214s（约 10.7ms/次），64MB 快照复制 0.036s，实测 #1071 完整意图收尾开销远小于一次 LLM 调用。
+- **删除与存储管理**：删除任务/项目选项新增 `delete_sandbox_snapshots`“沙箱快照”，清理 `data/audit/sandbox/task-<id>/`（先 rename 到 `.delete-staging` 再异步删，DB 删除失败可回滚；测试机验证临时任务含 1 个快照目录被清且返回 `sandbox_snapshot_dirs_deleted=1`）；系统配置存储管理新增 `snapshots`「沙箱快照」统计（快照数/占用/近 24h）与按保留天数清理（保留 0 天清空全部任务快照；测试机 30 天前快照 1 个被清、当天快照保留）。
+- **页面性能与项目状态反馈**：`pauseProjectTasks` 改为轻量非终态任务摘要查询 + 单条批量标记 `paused_by_project`，移除全量 hydrate 与逐任务 N+1；测试机临时 3 任务项目暂停接口耗时 5.7ms、继续 51ms。项目页刷新改静默加载（不再整页 spinner）；暂停/继续项目先乐观切换项目徽标再请求接口，失败回滚并静默刷新；项目页/任务页保持轮询但不再等待全量任务列表才更新项目状态。存储管理文案与表头补充沙箱快照说明。
+- **待决/限制**：总开关默认关闭；测试机 policy 当前已恢复为 `enabled=true` 用于验收，生产未做任何新变更（生产镜像仍为 r12b，`policy.enabled=false` 但需要 r13 部署才能真正按总开关停用运行时；现有生产任务全部 paused）。存储自动清理沿用默认 7 天保留期，是否对沙箱快照默认不自动清待确认。egress 白名单命中 github.com 但测试机外网 443 不可达（环境限制）。
+
+### r12：页面性能修复落地生产、意图级沙箱默认、egress 强制代理
+- 页面性能：新增 `GET /api/tasks/{id}/overview` 聚合接口（`db/task_overview.go` / `server/task_overview.go`，一次返回意图计数、最近运行/被拦意图、发现计数与最近发现；任务90 返回约 38KB，替代原 intents 967KB + findings 679KB）；重写任务总览 tab 只请求 `task`/`stats`/`taskOverview`；`llm_records` 新增 `(task_id, worker, id DESC) WHERE worker IN ('reader','observer')` 部分索引，reader-traces 去掉 `COALESCE(task_id,'')` 恢复索引使用。生产部署机升级至 `v0.4.48-r12b` 实测：`/api/tasks?limit=50` 热 0.19s（原 1.2–9.4s），`/api/tasks/90/overview` 0.15–0.29s，`reader-traces` 10.4s 冷→1.4–2.7s，dashboard/tasks/projects 页 API 均在 10–220ms（update/check 除外）。
+- 沙箱：蜜罐沙箱默认粒度 `intent`；删除 `max_task_reuse` 占位字段并在页面说明不做跨任务/跨意图复用（每个意图独立 bwrap + 工作目录，意图结束即快照销毁；`task` 仅延后销毁到任务终态）。
+- 快照归档：`SnapshotSandbox` 目录 0700/文件 0600 去执行位，manifest 标记 `quarantine:true, executable:false`，仅供静态分析回溯，复测须在全新沙箱重建命令；仍保存于 `data/audit/sandbox/...`，无压缩/去重/自动清理。
+- egress 网络强制（r12）：`third_party/norma/tool/sandbox.go` 在 egress 启用时给 bwrap 加 `--unshare-net`（空 netns 仅 lo）、只读绑定 egress-bridge 二进制并挂载宿主 Unix socket，HTTP(S)/ALL_PROXY 全部指向沙箱 loopback：18888；`agent/egress.go` 实现宿主 `EgressProxy`（curl HTTP/CONNECT 解析真实 host:port，`ScopeAllowlist.PermitsHostPort` 校验，越界 403 + `egress_blocked` + `scope_violations`，放行 `egress_request`；上游 traffic capture 可空直接拨号）与 `RunEgressBridge`；`PrepareEgressBridgeBinary` 启动时复制当前可执行文件到 `/usr/local/lib/artex/egress-bridge`；`db/honeypot.go` 在存在 `egress_request` 时用 egress 事件精确计数覆盖 `max_target_requests`；`server/honeypot.go` 安全接线（仅蜜罐任务+开启 egress 白名单+范围硬边界开启，空范围/查询失败 fail-closed）；`agent/egress_manual_test.go` 跨编译到测试机独立验证通过（允许 200、越界端口/主机 403、raw socket 直连目标与 1.1.1.1 均 Network is unreachable）。
+- 文档与验收：测试机 r12b 已部署；部署机 `10.x.x.x` 已从 `v0.4.47` 升级到 `v0.4.48-r12b`（容器内二进制 chmod 修正），现网页面性能已复测。
+
+### r11：任务详情/总览页面性能修复
+- 任务详情“任务会话”首屏只加载最近 30 个 worker intent（原 300 个），加载更早按 100 个分页；任务 90 首屏文本量由约 61 万字符降到约 6 万、DOM 节点由 3616 降到约 850。
+- 任务总览/详情页各轮询在 `document.hidden` 时跳过，总览主轮询 3s→5s，减少后台标签与慢接口叠加造成的卡顿。
+- 实测测试机 API 均在 1–28ms，瓶颈在页面轮询与一次性渲染规模；`/api/dashboard/summary` 之后仪表盘请求数不再随任务量增长。
+
+### r10：统一为可调生命周期的运行时隔离沙箱（bubblewrap）
+- 新增 `third_party/norma/tool/sandbox.go`（`ExecSandbox` / `NewBwrapSandbox` / `sandboxEnv`）：Bash、shell 会话、子任务统一经 bwrap 执行，只读根文件系统 + 独立 PID/mount/UTS/IPC/cgroup 命名空间 + `--die-with-parent` + `/root /home /var /run /srv /mnt /media` tmpfs 遮蔽 + `/tmp` tmpfs + 仅工作目录可写 + 环境变量白名单（不继承 Provider Key/DB DSN 等宿主敏感变量）。bwrap 缺失时 fail-closed，不回退共享环境。
+- `agent/sandbox.go` 新增运行时配置 `runtime_enabled` / `granularity`（`task`|`intent`），每次意图执行记录 `sandbox_created`，`intent` 粒度结束即销毁；销毁前 `SnapshotSandbox` 把工作区文件归档到 `data/audit/sandbox/task-<id>/.../files` 并生成 SHA-256 `manifest.json`，写 `sandbox_destroyed` 事件；sweeper 删除任务目录前同样快照。
+- 蜜罐页删除独立“可销毁沙箱计划（无遗漏清单）”区块，将沙箱合并为单卡“运行时隔离沙箱（可调生命周期）”（启用开关、粒度、保留分钟、终态销毁、复用次数、出站 allowlist、一次性凭据、性能说明）；`sandbox_plan` 精简为“运行时隔离沙箱（已落地）”“egress 网络强制代理（下一阶段）”。
+- 测试机 `sandbox_runtime={available:true,binary:/usr/bin/bwrap,runtime:bubblewrap}`；手工验证只读根、`/root` 遮蔽、仅工作目录可写。完整 ARTEX 任务端到端沙箱事件待并发队列空闲后补验。
+
+### r9：范围硬边界任务级开关、蜜罐页分页与对抗策略重排
+- 范围硬边界升级为任务级开关 `tasks.scope_enforce`：创建任务表单新增“启用范围硬边界（任务级）”；创建项目表单新增“默认开启范围硬边界（任务级可覆盖）”，项目开关只作为新建任务默认值，不级联已有任务；显式任务值优先，未显式传时蜜罐任务默认开启，否则继承项目默认。任务列表/蜜罐页任务表与批量预算弹窗均支持查看或批量开关。
+- 蜜罐页“最近审计事件（append-only）”改用独立分页接口 `GET /api/honeypot/events?limit=10&offset=0`，每页 10 条；“任务硬预算管理（统一入口）”每页 10 个任务。
+- 蜜罐页 UI 重排为单一“对抗策略”区：固定基础防护（只读标配）+ 全局默认策略 + 范围硬边界 + 可销毁沙箱生命周期 + 可销毁沙箱计划（无遗漏清单）；移除目标侧 HTTP 自动重试与不可达熔断控件，明确二者不做；保留精确目标请求统计需求（P1 由 egress 代理硬计数）。
+- 测试机验证：`GET /api/honeypot/events` 返回 total=32、单页 10 条；`GET /api/honeypot/overview` 任务行带 `scope_enforce`；新建项目 `scope_enforce=true` 后建任务默认继承，显式 `false` 可覆盖，批量 `apply_budget` 可切换 `scope_enforce`；页面无控制台错误。
+
+### 蜜罐对抗页、任务级硬预算与可销毁沙箱（P0 初版）
+- 新增 `/system/honeypot`「蜜罐对抗」页面：固定标配只读展示（敏感信息保护 / 内容不可信 / 范围硬边界 / 可销毁沙箱 / 审计外置 / 人工底线）、可配置全局策略、任务列表与批量硬预算/模式/冻结/暂停/恢复管理、最近审计事件、可销毁沙箱分阶段计划。
+- 新增 API：`GET /api/honeypot/overview`、`GET/PUT /api/honeypot/policy`、`POST /api/honeypot/tasks/batch`、`POST /api/honeypot/tasks/{id}/budget`。
+- 任务表新增 `honeypot_mode`、`max_intents`、`max_input_tokens`、`max_target_requests`、`max_no_progress_seconds`、`budget_exhausted_reason`；`timeout_seconds` 复用为墙钟硬上限；新增 `honeypot_events`、`scope_violations` 表。
+- planner `add_intent` 写前硬预算拦截；服务端 watchdog 每 5s 检查运行任务，耗尽自动暂停并落审计；默认预算：墙钟 3600s、意图 8、输入 Token 10M（含 cache_read）、目标请求 500、无进展 600s。
+- guard 增加 allowlist fail-closed：任务资产 + `task_scope` 白名单（root_domain 支持子域、ip/cidr、company 资产），查询失败或范围为空拒绝；越界落 `scope_violations`，24h 达到策略上限自动暂停。r6/r7 收紧：只对 `honeypot_mode != off` 任务启用，普通扫描任务不再被 127.0.0.1/8.8.8.8/www 重定向等误暂停；蜜罐任务允许目标 host 的解析 IP（缓存 DNS），并按 `task_scope`/目标 URL 锁定端口（同一主机非批准端口如 8443 拒绝）；蜜罐范围只采信创建时表单资产（`task_asset_links.source='task'/'manual'`）与非 agent 写入的 `task_scope`，禁止运行时 `add_task_scope` 自我扩权，`insert_assets` 仅保留记录用途、不再扩大 allowlist。r8 补口：蜜罐任务第 0 轮目标拆解器不再挂 `add_task_scope`（该路径无 planner guard），避免目标文本里的非授权地址/端口写入 `task_scope` 污染范围元数据；allowlist 仍只认创建表单资产。实测任务 #1059：只给 8080、goal 文本提到 8443 → 8080 GET 200，8443 curl 在 hook 被拦（未发出 HTTP，`scope_blocked` + `scope_violations` 各 1 条），任务两目标达成后 done；r8 任务 #1060 验证拆解器不再产生 `add_task_scope`，并将 `scope.max_violations` 临时调为 1 实测越界 1 次即由 watchdog 暂停（`scope_paused`），随后恢复策略 3。
+- `recon_mcp.py` 目标侧 HTTP 重试初版：对 429/503/504 仅 GET/HEAD 最多重试 0–2 次，尊重 Retry-After 上限，超限转主机冷却；读取 `data/honeypot_policy.json`，默认 max_retries=0。
+- P0 工作区级可销毁沙箱：蜜罐任务终态且过保留分钟后删除 `data/tasks/<id>` 并写 `sandbox_destroyed` 审计；容器级一次性沙箱、凭据/网络隔离与销毁验收见 `docs/honeypot-sandbox-plan.md`（P1/P2 计划）。
+
+### 性能与项目状态修复
+- 修复 `TaskListMetricsAll` 的 `latest_activity` 子查询：使用 `ORDER BY activity.created_at DESC` 命中 `idx_act_latest`，消除每任务按主键倒序全表扫描；新增按 exploration_id 集合的 `TaskListMetricsByExplorationIDs`，列表/项目详情只聚合当前返回任务。
+- 新增 `GET /api/dashboard/summary`（状态计数 + 最近 5 任务 + 最近 8 漏洞 + 严重度汇总），仪表盘不再每 5s 拉全量 `/api/tasks` 与 `/api/findings`；页面隐藏时暂停轮询。
+- 抽共享 `deriveProjectState`：项目内任务全部手动暂停时显示「已暂停（任务全部暂停）」而非「进行中」；全部待发车仍显示「待发车」；不自动回写 `projects.status`。
+- 测试机（426 任务 / 42k activity）验证：`/api/tasks` 8.2s→0.023s，`/api/tasks?limit=20` 0.33s→0.006s，`/api/projects/4` 7.6s→0.023s，`/api/dashboard/summary` 0.010s。
+
 ## [v0.4.47] - 2026-12-17
 
 ### 移除 prove_goal 端点覆盖硬校验
