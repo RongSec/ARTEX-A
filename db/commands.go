@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS llm_records (
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_llm_records_task_worker_id ON llm_records(task_id, worker, id DESC) WHERE worker IN ('reader','observer');
+CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id);
 `
 
 // llmRecordsMigrate adds new columns to existing tables.

@@ -319,6 +319,8 @@ type DeleteTaskResult struct {
 	ReportsDeleted             int64  `json:"reports_deleted"`
 	EvidenceDeleted            int64  `json:"evidence_deleted"`
 	CleanupWarning             string `json:"cleanup_warning,omitempty"`
+	CleanupQueued              bool   `json:"cleanup_queued"`
+	CleanupJobsQueued          int    `json:"cleanup_jobs_queued,omitempty"`
 }
 
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
@@ -359,6 +361,11 @@ type Manager struct {
 	// 此时 taskFromPG 不给 store 设 OnGraphChange 回调 = 原版三原语零改动路径。
 	// 由 server.New 创建并 Start，Manager.Close 里 Stop（须在 pg.Close 之前）。
 	projectIndexer *ProjectIndexer
+
+	// r40：删除任务/项目的外部清理队列单通道 worker（对齐 Pojun cleanup_jobs）。
+	cleanupWake   chan struct{}
+	cleanupCancel context.CancelFunc
+	cleanupWG     sync.WaitGroup
 
 	// OnTaskTerminal 是任务终态钩子（artex-hs T18）：任务状态落库为终态
 	// （done/failed/timeout）成功后异步派发 (taskID, status)，供「整项目收官
@@ -614,6 +621,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
+	m.startCleanupWorker()
 	return m, nil
 }
 
@@ -1088,6 +1096,10 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
+	if m.cleanupCancel != nil {
+		m.cleanupCancel()
+		m.cleanupWG.Wait()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1920,20 +1932,14 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	}
 
 	log.Printf("[task-delete] task %s 暂存工作区耗时 %s", id, time.Since(tFileStage).Round(time.Millisecond))
-	var trafficStage *traffic.HostDeleteStage
-	var prepare func(pgdb.TaskDeletePreparation) error
-	if opts.DeleteTraffic && m.traffic != nil {
-		prepare = func(p pgdb.TaskDeletePreparation) error {
-			if len(p.TrafficHosts) == 0 {
-				return nil
-			}
-			trafficStage, err = m.traffic.StageDeleteHostsExact(p.TrafficHosts)
-			if err != nil {
-				return err
-			}
-			result.TrafficDeleted = trafficStage.Deleted()
-			return nil
-		}
+	// r40：外部清理全部改为异步作业（对齐 Pojun cleanup_jobs）。流量删除不再
+	// 在 PostgreSQL 事务里执行，LLM 记录按 task_id 索引分批删，暂存目录由
+	// files 作业后台 RemoveAll；数据库事务只删任务行并入队，毫秒级提交。
+	var trafficStage *traffic.HostDeleteStage // 保留给 rollbackTaskDelete 的兼容参数；异步路径恒为 nil
+	queueCleanup := opts.DeleteLLMRecords || (opts.DeleteTraffic && m.traffic != nil) || (fileStage != nil && fileStage.deleted)
+	fileStageDir := ""
+	if fileStage != nil && fileStage.deleted {
+		fileStageDir = fileStage.stageDir
 	}
 
 	tDBCascade := time.Now()
@@ -1946,7 +1952,9 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 			DeleteProjectGraph: opts.DeleteProjectGraph,
 			DeleteReports:      opts.DeleteReports,
 			DeleteEvidence:     opts.DeleteEvidence,
-			Prepare:            prepare,
+			QueueCleanup:       queueCleanup,
+			QueueTraffic:       opts.DeleteTraffic && m.traffic != nil,
+			FileStageDir:       fileStageDir,
 		},
 	)
 	if err != nil {
@@ -1963,6 +1971,8 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	result.GraphEventsDeleted = dbResult.GraphEventsDeleted
 	result.SnapshotsDeleted = dbResult.SnapshotsDeleted
 	result.ReportsDeleted = dbResult.ReportsDeleted
+	result.CleanupQueued = dbResult.CleanupQueued
+	result.CleanupJobsQueued = len(dbResult.CleanupJobIDs)
 
 	// 报告产物与证据目录在 DB 提交之后删：事务回滚时不能已经动过磁盘。
 	// 删不掉只记警告，不回滚——记录已经没了，重建文件没有意义。
@@ -1989,36 +1999,18 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.CleanupWarning = strings.Join(fileCleanupErrs, "; ")
 	}
 
-	// PostgreSQL 已提交：把「删目录」这一步放到后台。
-	//
-	// 为什么：暂存阶段只是把目录 rename 到 .delete-staging（毫秒级），真正删掉
-	// 里面几千个抓包/证据小文件是在 overlayfs 上做 unlink，实测一个跑了一小时的
-	// 任务要几十秒——这就是「删任务转圈、删项目 fail to fetch」的元凶。库行已经
-	// 没了、目录也已经不可见，让 HTTP 请求等这批 IO 没有意义。
-	var finalize []func() error
-	if trafficStage != nil {
-		finalize = append(finalize, trafficStage.Commit)
-	}
-	if fileStage != nil {
-		finalize = append(finalize, fileStage.commit)
-	}
-	if len(finalize) > 0 {
-		go func(taskID string) {
-			for _, fn := range finalize {
-				if err := fn(); err != nil {
-					log.Printf("[task-delete] task %s 后台清理失败（库已删，仅残留暂存目录）: %v", taskID, err)
-				}
-			}
-		}(id)
+	// r40：文件暂存目录的 RemoveAll 已入队 cleanup_jobs（files 作业）；进程崩溃
+	// 由启动恢复处理，事务提交后只需唤醒后台清理 worker。
+	if result.CleanupQueued {
+		m.wakeCleanup()
 	}
 	m.forgetTask(id, n)
 	// 一行审计：删除是破坏性操作，事后要能回答「勾了哪些、实际删了多少」。
 	// 线上那次「勾了全部却只掉了 DB 行」正是因为这条日志不存在。
-	log.Printf("[task-delete] task %s options=%+v → assets=%d(detach %d) traffic=%d files=%v findings=%d(llm %d intel %d drills %d idx %d ev %d snap %d)",
-		id, opts, result.AssetsDeleted, result.AssetsDetached, result.TrafficDeleted,
-		result.FilesDeleted, result.FindingsDeleted, result.LLMRecordsDeleted,
+	log.Printf("[task-delete] task %s options=%+v → assets=%d(detach %d) findings=%d(intel %d drills %d idx %d ev %d snap %d) cleanup_queued=%v jobs=%d",
+		id, opts, result.AssetsDeleted, result.AssetsDetached, result.FindingsDeleted,
 		result.IntelDeleted, result.DrillsDeleted, result.GraphIndexDeleted,
-		result.GraphEventsDeleted, result.SnapshotsDeleted)
+		result.GraphEventsDeleted, result.SnapshotsDeleted, result.CleanupQueued, result.CleanupJobsQueued)
 	return result, nil
 }
 
@@ -2074,8 +2066,8 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 }
 
 type stagedTaskPath struct {
-	source string
-	staged string
+	Source string `json:"source"`
+	Staged string `json:"staged"`
 }
 
 type taskFileDeleteStage struct {
@@ -2083,6 +2075,15 @@ type taskFileDeleteStage struct {
 	moves    []stagedTaskPath
 	deleted  bool
 	done     bool
+}
+
+const taskDeleteStageJournalName = "journal.json"
+
+type taskDeleteStageJournal struct {
+	Version       int              `json:"version"`
+	TaskID        string           `json:"task_id"`
+	ExplorationID int64            `json:"exploration_id"`
+	Moves         []stagedTaskPath `json:"moves"`
 }
 
 // stageTaskFiles atomically renames the task workspace and owned transcripts to
@@ -2171,7 +2172,19 @@ func stageTaskFilesExt(dataDir, taskID string, explorationID int64, includeWorks
 			}
 			return nil, cause
 		}
-		stage.moves = append(stage.moves, stagedTaskPath{source: source, staged: staged})
+		stage.moves = append(stage.moves, stagedTaskPath{Source: source, Staged: staged})
+	}
+	// 持久化恢复日志：进程在 PostgreSQL 提交前后退出时，启动恢复可据此决定
+	// 回滚到原路径还是把暂存目录彻底删掉（对齐 Pojun 的 .delete-staging journal）。
+	journal := taskDeleteStageJournal{Version: 1, TaskID: taskID, ExplorationID: explorationID, Moves: stage.moves}
+	if b, jerr := json.Marshal(journal); jerr == nil {
+		if werr := os.WriteFile(filepath.Join(stage.stageDir, taskDeleteStageJournalName), b, 0o600); werr != nil {
+			cause := fmt.Errorf("write task delete stage journal: %w", werr)
+			if restoreErr := stage.rollback(); restoreErr != nil {
+				return nil, errors.Join(cause, fmt.Errorf("restore partially staged task files: %w", restoreErr))
+			}
+			return nil, cause
+		}
 	}
 	stage.deleted = true
 	return stage, nil
@@ -2193,19 +2206,19 @@ func (s *taskFileDeleteStage) rollback() error {
 	var errs []error
 	for i := len(s.moves) - 1; i >= 0; i-- {
 		move := s.moves[i]
-		if _, err := os.Lstat(move.source); err == nil {
-			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
+		if _, err := os.Lstat(move.Source); err == nil {
+			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.Source))
 			continue
 		} else if !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.source, err))
+			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.Source, err))
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(move.source), 0o755); err != nil {
-			errs = append(errs, fmt.Errorf("create restore parent for %s: %w", move.source, err))
+		if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
+			errs = append(errs, fmt.Errorf("create restore parent for %s: %w", move.Source, err))
 			continue
 		}
-		if err := os.Rename(move.staged, move.source); err != nil {
-			errs = append(errs, fmt.Errorf("restore %s: %w", move.source, err))
+		if err := os.Rename(move.Staged, move.Source); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", move.Source, err))
 		}
 	}
 	if len(errs) == 0 && s.stageDir != "" {

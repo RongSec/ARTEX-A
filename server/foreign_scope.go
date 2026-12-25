@@ -28,6 +28,16 @@ type taskScopeResolver struct {
 	assets *db.AssetStore
 	// extraAllowlist 返回公共外网白名单（github/NVD 等），由蜜罐策略提供。
 	extraAllowlist func() string
+	// policy 返回全局范围扩张策略（all/covered/off）；off 时旧 source=auto 的
+	// 自动扩张行不再进入 allowlist，保证 off 只放行显式声明与人工批准的范围。
+	policy func() string
+}
+
+func (r taskScopeResolver) autoApprovePolicy() string {
+	if r.policy == nil {
+		return db.ScopeAutoApproveAll
+	}
+	return db.NormalizeScopeAutoApprove(r.policy())
 }
 
 // AllowedScope implements guard.AllowlistResolver (v0.4.48 fail-closed scope):
@@ -79,7 +89,9 @@ func (r taskScopeResolver) AllowedScope(ctx context.Context, taskID int64) (guar
 	out := guard.ScopeAllowlist{Hosts: append([]string(nil), own...), HostPorts: map[string][]int{}}
 	rows, err := r.pg.QueryContext(ctx, `
 SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,'')
-FROM task_scope WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`, taskID)
+FROM task_scope
+WHERE task_id=$1 AND COALESCE(state,'approved')='approved'
+  AND ($2 <> 'off' OR COALESCE(source,'') <> 'auto')`, taskID, r.autoApprovePolicy())
 	if err != nil {
 		return guard.ScopeAllowlist{}, err
 	}
@@ -240,7 +252,8 @@ WHERE l.task_id=$1 AND l.source IN ('task','manual')`, taskID)
 	srows, err := r.pg.QueryContext(ctx, `
 SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0)
 FROM task_scope
-WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`, taskID)
+WHERE task_id=$1 AND COALESCE(state,'approved')='approved'
+  AND ($2 <> 'off' OR COALESCE(source,'') <> 'auto')`, taskID, r.autoApprovePolicy())
 	if err != nil {
 		return guard.ScopeAllowlist{}, err
 	}
@@ -432,7 +445,7 @@ func lookupHostIPs(host string) []string {
 // WebFetch 注入任务 allowlist 窄校验数据源（命令文本不再做范围扫描）。
 func (s *Server) newTaskGuard() *guard.Guard {
 	g := guard.NewWithInterceptor(s.m.interceptor)
-	g.SetScopeResolver(taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return s.loadHoneypotPolicy().NetworkEgressExtraAllowlist }})
+	g.SetScopeResolver(taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return s.loadHoneypotPolicy().NetworkEgressExtraAllowlist }, policy: func() string { return s.loadHoneypotPolicy().Scope.AutoApprove }})
 	wireHoneypotGuard(g, s.loadHoneypotPolicy, func(id int64) string {
 		if s.m != nil {
 			if t, ok := s.m.Task(strconv.FormatInt(id, 10)); ok && t != nil {
@@ -448,7 +461,7 @@ func (s *Server) newTaskGuard() *guard.Guard {
 // 的命令样例被误拦），保留蜜罐命令硬拦截与宿主侧 WebFetch 窄校验。
 func (s *Server) newPlannerGuard() *guard.Guard {
 	g := guard.NewWithInterceptor(s.m.interceptor)
-	g.SetScopeResolver(taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return s.loadHoneypotPolicy().NetworkEgressExtraAllowlist }})
+	g.SetScopeResolver(taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return s.loadHoneypotPolicy().NetworkEgressExtraAllowlist }, policy: func() string { return s.loadHoneypotPolicy().Scope.AutoApprove }})
 	g.SetBypassIntercept(true)
 	wireHoneypotGuard(g, s.loadHoneypotPolicy, func(id int64) string {
 		if s.m != nil {
@@ -464,7 +477,7 @@ func (s *Server) newPlannerGuard() *guard.Guard {
 // guardForManager 是 taskFromPG 用的包级版本（Manager 初始化阶段还没有 *Server）。
 func guardForManager(m *Manager, ic *intercept.Interceptor) *guard.Guard {
 	g := guard.NewWithInterceptor(ic)
-	g.SetScopeResolver(taskScopeResolver{pg: m.pg, assets: m.assets, extraAllowlist: func() string { return loadHoneypotPolicyFromPG(m.pg).NetworkEgressExtraAllowlist }})
+	g.SetScopeResolver(taskScopeResolver{pg: m.pg, assets: m.assets, extraAllowlist: func() string { return loadHoneypotPolicyFromPG(m.pg).NetworkEgressExtraAllowlist }, policy: func() string { return loadHoneypotPolicyFromPG(m.pg).Scope.AutoApprove }})
 	wireHoneypotGuard(g, func() HoneypotPolicy { return loadHoneypotPolicyFromPG(m.pg) }, func(id int64) string {
 		if m != nil {
 			if t, ok := m.Task(strconv.FormatInt(id, 10)); ok && t != nil {

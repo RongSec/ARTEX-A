@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### r40：删除任务/项目异步清理队列（对齐 Pojun）+ 范围策略 off 严格化与文案澄清
+- **删除任务/项目不再同步删大表与磁盘**：新增 `cleanup_jobs` 队列（traffic/llm/files 三类，单通道 worker、失败重试 3 次、重启恢复、进度落库），删除事务只删任务行并入队后立即返回；`GET /api/cleanup/jobs?active=1` 查看活跃作业，`POST /api/cleanup/jobs/{id}/retry` 重试失败作业；删除结果新增 `cleanup_queued/cleanup_jobs_queued`。
+- **LLM 记录**：`llm_records` 补 `idx_llm_records_task(task_id)` 索引；删除改为后台按 `task_id` 索引每批 1000 行循环删除，去掉 `COALESCE(task_id,'')` 导致的 13 分区全表扫描。
+- **流量/文件**：流量删除移出 PostgreSQL 删除事务，由 cleanup worker 后台执行 `DeleteHostsExact`；任务工作区/转录暂存目录写 `journal.json`，PG 提交后由 files 作业删除，启动时按任务行是否仍在自动恢复或清理暂存目录。
+- **范围策略 off 严格化**：`off` 下 worker 不再按同根域/网段自动登记资产，旧 `source=auto` 自动扩张行不再进入 egress allowlist；只有任务输入目标、人工添加/批准范围生效，URL 目标仅放行该 URL 的 host:port，其他端口与其他主机均不放行；planner `add_task_scope` 一律 pending 人工审批。`covered` 保持同 root domain + 显式声明 IP/CIDR 基线内自动；`all` 对所有通过校验的合法申请自动批准。
+- 蜜罐对抗页重写范围策略说明：明确区分 off/covered/all、基线（同 root domain / 显式 IP-CIDR）与“合法申请”的校验条件（拒绝裸公共后缀、公共基础设施域名、IPv4 < /16、IPv6 < /32，foreign_hosts 始终人工审批）。
+
 ### r39：规划者移除每轮工作区回滚隔离（对齐 Pojun）
 - 规划者每轮仍是全新 LLM 会话，但任务工作区 `<data>/tasks/<id>` 跨轮持久复用；不再执行轮前备份、污染回滚、每轮快照提交与 `planner_round_quarantined/committed` 审计。规划者每轮的 bwrap 进程仍在轮末关闭，worker 的按意图沙箱、快照与拦截保持原样；主 Agent 每轮检查点机制不变。
 - 消除 `untrusted_output_flagged` 等规则误报规划者自读工具输出时，整轮工作区被回滚并隔离（近期 7 轮规划中 4 轮被隔离，57.1%）的影响。

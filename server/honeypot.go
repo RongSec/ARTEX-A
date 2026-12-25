@@ -984,7 +984,7 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		if !lc.SandboxEnabled {
 			return guard.ScopeAllowlist{}, false, nil
 		}
-		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }}
+		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func() string { return p.Scope.AutoApprove }}
 		allow, err := resolver.approvedTaskScope(context.Background(), taskID)
 		if err != nil {
 			return guard.ScopeAllowlist{}, false, err
@@ -1018,7 +1018,7 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		if !p.Sandbox.RuntimeEnabled || !p.Sandbox.NetworkEgressAllowlist {
 			return guard.ScopeAllowlist{}, false, nil
 		}
-		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }}
+		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func() string { return p.Scope.AutoApprove }}
 		ctx := context.Background()
 		var allow guard.ScopeAllowlist
 		useFinding := taskID <= 0

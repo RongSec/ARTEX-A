@@ -905,13 +905,13 @@ export default function HoneypotPage() {
               <div className="mb-3">
                 <h3 className="flex items-center gap-1.5 text-sm font-medium">
                   <ShieldCheckIcon className="size-4" />
-                  范围扩张审批策略（基线内自动扩 + 超基线按策略审批）
+                  范围扩张审批策略（off 严格 / covered 基线内自动 / all 合法申请自动）
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                  基线 = 任务创建/人工声明的范围：域名按同 root domain（eTLD+1，例如声明 a.example.com 则 *.example.com 都在基线内），IP 只按已显式声明的 IP/CIDR（单个 IP 即 /32，不会自动扩同 C 段 /24）。worker 发现的基线内资产自动登记为已批准精确范围；规划者调用 add_task_scope 提交的范围按本策略决定直接批准还是进入待审批（pending 不进入 egress 白名单与覆盖度分母，批准后 30 秒内生效）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。
+                  基线 = 任务创建时输入和人工声明的范围：域名按同 root domain（eTLD+1，例如声明 a.example.com 则 *.example.com 都算基线内）；IP/CIDR 只按已显式声明的网段（单个 IP 即 /32，不会自动扩同 C 段 /24）。合法申请 = 通过防火墙校验的申请：完整域名/URL、拒绝裸公共后缀与公共基础设施域名、IPv4 不小于 /16、IPv6 不小于 /32；命中阅读者外部资产清单（foreign_hosts）的申请始终人工审批。pending 不进入 egress 白名单与覆盖度分母，批准后 30 秒内生效。
                 </p>
               </div>
-              <div className="max-w-md space-y-1.5">
+              <div className="max-w-xl space-y-1.5">
                 <Label htmlFor="pol-scope-auto-approve">范围扩张审批策略</Label>
                 <NativeSelect
                   id="pol-scope-auto-approve"
@@ -920,12 +920,12 @@ export default function HoneypotPage() {
                     updatePolicy({ scope: { ...policy.scope, auto_approve: e.target.value } })
                   }
                 >
-                  <NativeSelectOption value="all">all：所有合法 Agent 申请直接批准（默认）</NativeSelectOption>
-                  <NativeSelectOption value="covered">covered：仅基线覆盖自动批准，超基线待审批</NativeSelectOption>
-                  <NativeSelectOption value="off">off：Agent 申请一律待人工审批</NativeSelectOption>
+                  <NativeSelectOption value="off">off（严格）：只放行输入目标和人工批准的范围；不自动扩，也不自动审批</NativeSelectOption>
+                  <NativeSelectOption value="covered">covered（基线内自动）：同根域/已声明网段内自动扩，超基线待人工审批</NativeSelectOption>
+                  <NativeSelectOption value="all">all（全部合法申请自动）：合法申请直接批准，无需人工审批（默认）</NativeSelectOption>
                 </NativeSelect>
                 <p className="text-muted-foreground text-[11px] leading-relaxed">
-                  公共基础设施域名、裸公共后缀、过宽网段（IPv4 &lt; /16、IPv6 &lt; /32）在超基线扩张时始终拒绝。修改后点右上角“保存策略”。
+                  off：worker 不再按同根域/网段自动登记资产，planner 的 add_task_scope 一律 pending 人工审批；URL 目标只放行该 URL 的 host 和端口（例如 https://a.example.com:8443 只允许 a.example.com:8443），其他端口和其他主机都不在范围。covered：worker 和 planner 落在基线内的范围自动批准，超出基线进入 pending。all：在 covered 基础上，所有合法超基线申请也自动批准。公共基础设施域名、裸公共后缀、过宽网段（IPv4 &lt; /16、IPv6 &lt; /32）在超基线扩张时始终拒绝。修改后点右上角“保存策略”。
                 </p>
               </div>
             </section>

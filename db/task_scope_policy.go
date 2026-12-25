@@ -20,8 +20,15 @@ const (
 const (
 	ScopeAutoApproveAll     = "all"     // 合法 Agent 申请一律 approved
 	ScopeAutoApproveCovered = "covered" // 仅基线覆盖自动 approved，其余 pending
-	ScopeAutoApproveOff     = "off"     // Agent 申请一律 pending，等人工批准
+	ScopeAutoApproveOff     = "off"     // 严格范围：仅显式声明/人工批准；不自动扩，申请一律 pending
 )
+
+// ScopeWorkerAutoExpandEnabled 报告该策略下 worker 是否允许按基线自动登记资产。
+// off 模式下只有任务创建/人工声明的目标与人工批准的范围有效，不再按同根域/
+// 网段自动扩展，也不自动批准 Agent 申请。
+func ScopeWorkerAutoExpandEnabled(policy string) bool {
+	return NormalizeScopeAutoApprove(policy) != ScopeAutoApproveOff
+}
 
 // NormalizeScopeAutoApprove 归一化策略枚举；空值/未知值按 all（默认）。
 func NormalizeScopeAutoApprove(raw string) string {

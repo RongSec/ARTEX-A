@@ -20,6 +20,22 @@ func TestNormalizeScopeAutoApprove(t *testing.T) {
 	}
 }
 
+func TestScopeWorkerAutoExpandEnabledOff(t *testing.T) {
+	cases := map[string]bool{
+		"all":     true,
+		"covered": true,
+		"off":     false,
+		"OFF":     false,
+		"off ":    false,
+		"":        true,
+	}
+	for policy, want := range cases {
+		if got := ScopeWorkerAutoExpandEnabled(policy); got != want {
+			t.Fatalf("ScopeWorkerAutoExpandEnabled(%q)=%v want %v", policy, got, want)
+		}
+	}
+}
+
 func TestScopeBaselineDomainAndIP(t *testing.T) {
 	b := &ScopeBaseline{Domains: map[string]struct{}{}, Companies: map[int64]struct{}{}}
 	b.addHost("api.example.com")

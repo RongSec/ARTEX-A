@@ -2181,3 +2181,25 @@ CREATE TABLE IF NOT EXISTS asset_network_resolutions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_asset_net_resolutions ON asset_network_resolutions(asset_id, task_id, host, port, ip, source);
 CREATE INDEX IF NOT EXISTS idx_asset_net_resolutions_task ON asset_network_resolutions(task_id);
+
+-- 2026-12-25 r40：删除任务/项目的外部清理作业队列（对齐 Pojun cleanup_jobs）。
+-- PostgreSQL 删除事务只入队 traffic/llm/files 作业，后台 worker 单通道分批执行；
+-- 同一任务同一类型同时只允许一条活跃作业。
+CREATE TABLE IF NOT EXISTS cleanup_jobs (
+  id         BIGSERIAL PRIMARY KEY,
+  task_id    BIGINT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('traffic','llm','files')),
+  payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
+  state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','running','done','failed')),
+  attempts   INT NOT NULL DEFAULT 0,
+  total      BIGINT NOT NULL DEFAULT 0,
+  done       BIGINT NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  run_after  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cleanup_jobs_active
+  ON cleanup_jobs(task_id, kind) WHERE state IN ('pending','running');
+CREATE INDEX IF NOT EXISTS idx_cleanup_jobs_state
+  ON cleanup_jobs(state, run_after, id);

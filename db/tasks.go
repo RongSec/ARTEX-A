@@ -95,6 +95,9 @@ type TaskDeleteResult struct {
 	ReportFilePaths []string
 	// EvidenceFindingIDs 是需要清理 report_assets/evidence 目录的漏洞 id。
 	EvidenceFindingIDs []int64
+	// CleanupQueued 表示流量/LLM/文件清理已写入 cleanup_jobs，由后台 worker 执行。
+	CleanupQueued bool
+	CleanupJobIDs []int64
 }
 
 // TaskDeleteOptions 是任务拆除的完整开关集。比旧的三参数版本多两个开关：
@@ -119,6 +122,12 @@ type TaskDeleteOptions struct {
 	// 目录。证据图是 findings 的附属文件,库行随 findings 级联,但目录不会。
 	DeleteEvidence bool
 	Prepare        func(TaskDeletePreparation) error
+	// QueueCleanup 为 true 时，流量删除、LLM 记录删除和文件暂存目录清理不在事务内
+	// 同步执行，而是在同一事务里写入 cleanup_jobs，由后台 worker 执行（r40）。
+	QueueCleanup bool
+	QueueTraffic bool
+	// FileStageDir 是已 rename 的任务文件暂存目录；QueueCleanup 时入队 files 作业。
+	FileStageDir string
 }
 
 // TaskDeletePreparation is produced inside the PostgreSQL deletion transaction
@@ -127,6 +136,7 @@ type TaskDeleteOptions struct {
 type TaskDeletePreparation struct {
 	ExplorationID int64
 	TrafficHosts  []string
+	Tx            *sql.Tx
 }
 
 // IsTerminal reports whether a task status is a terminal (finished) state.
@@ -758,25 +768,57 @@ func (d *DB) DeleteTaskCascadeOptions(
 		return result, err
 	}
 
+	needHosts := o.Prepare != nil || (o.QueueCleanup && o.QueueTraffic)
 	// SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE on these
 	// tables and with another coordinated deletion. Taking both in one fixed order
 	// prevents phantoms (a distinct asset row for the same host) as well as new
 	// ownership/anchor references until the deletion transaction commits.
-	if o.DeleteAssets || o.Prepare != nil {
+	if o.DeleteAssets || needHosts {
 		if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return result, err
 		}
 	}
-	if o.Prepare != nil {
+	var trafficHosts []string
+	if needHosts {
 		hosts, err := hostsForTaskDeletion(tx, id, expID)
 		if err != nil {
 			return result, err
 		}
-		if err := o.Prepare(TaskDeletePreparation{
-			ExplorationID: expID,
-			TrafficHosts:  hosts,
-		}); err != nil {
-			return result, err
+		trafficHosts = hosts
+		if o.Prepare != nil {
+			if err := o.Prepare(TaskDeletePreparation{
+				ExplorationID: expID,
+				TrafficHosts:  hosts,
+				Tx:            tx,
+			}); err != nil {
+				return result, err
+			}
+		}
+	}
+	if o.QueueCleanup {
+		enqueue := func(kind string, payload any) error {
+			jobID, err := EnqueueCleanupJobTx(tx, id, kind, payload)
+			if err != nil {
+				return fmt.Errorf("enqueue cleanup %s: %w", kind, err)
+			}
+			result.CleanupJobIDs = append(result.CleanupJobIDs, jobID)
+			result.CleanupQueued = true
+			return nil
+		}
+		if o.QueueTraffic && len(trafficHosts) > 0 {
+			if err := enqueue(CleanupKindTraffic, map[string]any{"hosts": trafficHosts}); err != nil {
+				return result, err
+			}
+		}
+		if o.DeleteLLMRecords {
+			if err := enqueue(CleanupKindLLM, map[string]any{}); err != nil {
+				return result, err
+			}
+		}
+		if strings.TrimSpace(o.FileStageDir) != "" {
+			if err := enqueue(CleanupKindFiles, map[string]any{"stage_dir": o.FileStageDir}); err != nil {
+				return result, err
+			}
 		}
 	}
 	if o.DeleteAssets {
@@ -888,8 +930,8 @@ WHERE s.id=$1 AND NOT EXISTS (SELECT 1 FROM finding_traffic_bindings b WHERE b.s
 			result.SnapshotsDeleted += n
 		}
 	}
-	if o.DeleteLLMRecords {
-		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
+	if o.DeleteLLMRecords && !o.QueueCleanup {
+		res, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(id, 10))
 		if err != nil {
 			return result, err
 		}

@@ -592,7 +592,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 意图明确针对的这些资产 → 基线内自动纳入任务已批准范围（同 root domain /
 				// 基线已声明 IP/CIDR，精确 host/URL/IP）；超基线不扩范围，由 planner 走
 				// add_task_scope 策略审批。资产覆盖度关闭时不再累积测试范围(分母)。
-				if coverageEnabled {
+				if coverageEnabled && db.ScopeWorkerAutoExpandEnabled(ScopeAutoApproveForTask(taskID)) {
 					for _, a := range assets {
 						_, _, _, _ = as.AddAutoScopeIfBaseline(taskID, a.Type, a.Domain, a.URL, a.IP)
 					}
