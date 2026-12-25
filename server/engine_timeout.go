@@ -68,6 +68,12 @@ func (e *Engine) inflightCount(taskID string) int64 {
 // map (stamped this session); falls back to the DB-loaded value (restart), seeding
 // the map. 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
+	// 任务级预算豁免：不再受墙钟硬上限约束（与总 Token 硬预算豁免一致，见
+	// 任务详情/预算管理页“预算豁免”说明）。豁免期间返回 0 让 deadlineCoordinator
+	// 保持轮询而不触发收尾；取消豁免后下一次轮询自动恢复原 deadline。
+	if t != nil && t.lifecycleSnapshot().BudgetExempt {
+		return 0
+	}
 	// 蜜罐对抗总开关关闭，或独立的墙钟策略开关关闭时，蜜罐任务的墙钟时间
 	// 硬预算停用；普通任务（无蜜罐模式）的通用 timeout_seconds 不受影响。
 	if t.HoneypotMode != "" && t.HoneypotMode != "off" && e.m != nil && e.m.PG() != nil {

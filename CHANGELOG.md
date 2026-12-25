@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### r41：修复预算豁免未跳过墙钟超时
+- `Engine.taskDeadline` 在 `budget_exempt=true` 时返回 0，使 deadline coordinator 不再触发墙钟收尾；`startDeadlineCoordinator` 保持轮询，取消豁免后自动恢复原 deadline。
+- 蜜罐预算概览 API 对豁免任务返回 `effective.timeout_seconds=0`、`effective.max_total_tokens=0`，与页面“不限（预算豁免）”和任务详情说明一致。
+
 ### r40：删除任务/项目异步清理队列（对齐 Pojun）+ 范围策略 off 严格化与文案澄清
 - **删除任务/项目不再同步删大表与磁盘**：新增 `cleanup_jobs` 队列（traffic/llm/files 三类，单通道 worker、失败重试 3 次、重启恢复、进度落库），删除事务只删任务行并入队后立即返回；`GET /api/cleanup/jobs?active=1` 查看活跃作业，`POST /api/cleanup/jobs/{id}/retry` 重试失败作业；删除结果新增 `cleanup_queued/cleanup_jobs_queued`。
 - **LLM 记录**：`llm_records` 补 `idx_llm_records_task(task_id)` 索引；删除改为后台按 `task_id` 索引每批 1000 行循环删除，去掉 `COALESCE(task_id,'')` 导致的 13 分区全表扫描。

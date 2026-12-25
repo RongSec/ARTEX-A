@@ -515,12 +515,16 @@ func (s *Server) honeypotOverview(w http.ResponseWriter, r *http.Request) {
 			TimeoutSeconds: lc.TimeoutSeconds,
 			MaxTotalTokens: lc.MaxTotalTokens,
 		}
-		if lc.HoneypotMode != "" && lc.HoneypotMode != "off" && !policy.WallClockEnabled {
+		if lc.BudgetExempt {
+			// 预算豁免同时跳过总 Token 与墙钟硬上限自动暂停，API/页面展示统一为不限。
+			effective.TimeoutSeconds = 0
+			effective.MaxTotalTokens = 0
+		} else if lc.HoneypotMode != "" && lc.HoneypotMode != "off" && !policy.WallClockEnabled {
 			effective.TimeoutSeconds = 0
 		} else if effective.TimeoutSeconds <= 0 {
 			effective.TimeoutSeconds = policy.Budget.TimeoutSeconds
 		}
-		if effective.MaxTotalTokens <= 0 {
+		if effective.MaxTotalTokens <= 0 && !lc.BudgetExempt {
 			effective.MaxTotalTokens = policy.Budget.MaxTotalTokens
 		}
 		row := map[string]any{
