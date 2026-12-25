@@ -249,6 +249,9 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
 	}
+	if _, err := s.EnsureScopeTargetAsset(taskID, &ts); err != nil {
+		return ts, err
+	}
 	return ts, nil
 }
 
@@ -331,22 +334,52 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 	return enabled
 }
 
+// taskScopeServicePortSQL extracts the effective port of a URL-shaped task_scope.value.
+// Explicit :port wins; http/https default to 80/443; other schemes without a port are 0.
+const taskScopeServicePortSQL = `COALESCE(
+	NULLIF(substring(COALESCE(ts.value,'') FROM '://(?:\\[[^]]+\\]|[^/:?#]+):([0-9]+)'), '')::int,
+	CASE
+		WHEN lower(COALESCE(ts.value,'')) LIKE 'https://%' THEN 443
+		WHEN lower(COALESCE(ts.value,'')) LIKE 'http://%' THEN 80
+		ELSE 0
+	END
+)`
+
+// taskScopeAssetMatchSQL is the single scope→asset membership predicate shared by
+// coverage, untested backlog, list_assets, graph views and scope-gap checks.
+// In particular, kind='service' matches the exact URL or any service/endpoint on
+// the same host:port (and path prefix when the URL carries a path) — this is the
+// "approved URL/port scope actually enters test coverage" contract.
+const taskScopeAssetMatchSQL = `(
+	 (ts.kind='company'     AND a.company_id = ts.company_id)
+  OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+  OR (ts.kind='subdomain'   AND a.domain = ts.domain)
+  OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+  OR (ts.kind IN ('service','url') AND (
+       lower(COALESCE(a.url,'')) = lower(COALESCE(ts.value,''))
+    OR (
+         a.type IN ('service','endpoint')
+         AND (a.domain = ts.domain OR a.ip = ts.domain)
+         AND a.port = ` + taskScopeServicePortSQL + `
+         AND (
+              COALESCE(ts.value,'') !~ '^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]+/.+'
+           OR lower(COALESCE(a.url,'')) LIKE lower(rtrim(COALESCE(ts.value,''),'/')) || '/%'
+         )
+       )
+  ))
+  OR (ts.kind='icp' AND (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+       OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
+     ))
+)`
+
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
 const covTargetCTE = `
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON ts.task_id = $1 AND COALESCE(ts.state,'approved')='approved' AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  )
+  JOIN task_scope ts ON ts.task_id = $1 AND COALESCE(ts.state,'approved')='approved' AND ` + taskScopeAssetMatchSQL + `
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
@@ -673,4 +706,235 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 		out = append(out, a)
 	}
 	return out, total, rows.Err()
+}
+
+
+// ---------------------------------------------------------------------------
+// Approved scope → concrete asset materialization and scope-gap detection
+// (aligned with Pojun's RegisterTaskAssetScopes: an approved scope must become
+// a real, countable coverage target instead of a table-only allowlist row).
+// ---------------------------------------------------------------------------
+
+// ScopeGap is an explicitly approved task_scope row (added by the planner or a
+// human — not auto-expanded from baseline) that still has zero in-scope assets
+// or zero fact-anchored tested assets in this task.
+type ScopeGap struct {
+	ScopeID int64  `json:"scope_id"`
+	Kind    string `json:"kind"`
+	Value   string `json:"value"`
+	Total   int    `json:"total"`
+	Tested  int    `json:"tested"`
+}
+
+// EnsureScopeTargetAsset makes sure an approved concrete scope has an asset row
+// that the shared scope→asset predicate can match, so it enters coverage,
+// list_assets/list_untested_assets and the planner's scope-gap view. Idempotent;
+// returns the newly created asset id (0 when already matched or not applicable).
+func (s *AssetStore) EnsureScopeTargetAsset(taskID int64, ts *TaskScope) (int64, error) {
+	if taskID <= 0 || ts == nil {
+		return 0, nil
+	}
+	if ts.State == "" {
+		ts.State = ScopeStateApproved
+	}
+	if ts.State != ScopeStateApproved {
+		return 0, nil
+	}
+	switch ts.Kind {
+	case "service", "url", "root_domain", "subdomain", "ip":
+	default:
+		return 0, nil
+	}
+	if s.tx == nil {
+		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
+			return scoped.ensureScopeTargetAsset(taskID, ts)
+		})
+	}
+	return s.ensureScopeTargetAsset(taskID, ts)
+}
+
+func (s *AssetStore) scopeQueryRow(query string, args ...any) *sql.Row {
+	if s.tx != nil {
+		return s.tx.QueryRow(query, args...)
+	}
+	return s.db.QueryRow(query, args...)
+}
+
+func (s *AssetStore) ensureScopeTargetAsset(taskID int64, ts *TaskScope) (int64, error) {
+	if ts.ID <= 0 {
+		// Legacy AddAgentScope callers may pass a struct without its row id; resolve
+		// it from the identity columns so the same predicate can be evaluated.
+		var id int64
+		err := s.scopeQueryRow(`SELECT id FROM task_scope
+WHERE task_id=$1 AND kind=$2
+  AND COALESCE(domain,'')=$3 AND COALESCE(net::text,'')=$4 AND COALESCE(value,'')=$5
+ORDER BY id LIMIT 1`,
+			taskID, ts.Kind, ts.Domain, ts.Net, ts.Value).Scan(&id)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return 0, nil
+			}
+			return 0, err
+		}
+		ts.ID = id
+	}
+	var exists bool
+	if err := s.scopeQueryRow(`SELECT EXISTS(
+		SELECT 1 FROM assets a
+		JOIN task_scope ts ON ts.id=$1 AND ts.task_id=$2
+		WHERE `+taskScopeAssetMatchSQL+`
+	)`, ts.ID, taskID).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if exists {
+		return 0, nil
+	}
+	switch ts.Kind {
+	case "service", "url":
+		raw := normalizeURL(strings.TrimSpace(ts.Value))
+		if raw == "" {
+			return 0, nil
+		}
+		host, port, _ := parseURL(raw)
+		if host == "" || port <= 0 {
+			return 0, nil
+		}
+		scheme := ""
+		if i := strings.Index(raw, "://"); i > 0 {
+			scheme = strings.ToLower(raw[:i])
+		}
+		if scheme == "http" || scheme == "https" {
+			// Do not pass IP here: UpsertHTTPService would record the scope-declared
+			// port as an open port on the IP asset before any probe confirms it.
+			return s.UpsertHTTPService(UpsertHTTPServiceReq{URL: raw, TaskID: taskID})
+		}
+		if scheme == "" {
+			return 0, nil
+		}
+		return s.UpsertOtherService(UpsertOtherServiceReq{
+			Domain: host, Port: port, ServiceName: scheme, URL: raw, TaskID: taskID,
+		})
+	case "root_domain":
+		domain := DomainKey(ts.Domain)
+		if domain == "" {
+			return 0, nil
+		}
+		return s.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskID})
+	case "subdomain":
+		domain := DomainKey(ts.Domain)
+		if domain == "" {
+			return 0, nil
+		}
+		return s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+	case "ip":
+		ip := strings.TrimSpace(ts.Net)
+		if i := strings.IndexByte(ip, '/'); i >= 0 {
+			ip = ip[:i]
+		}
+		if ip == "" {
+			ip = strings.TrimSpace(ts.Domain)
+		}
+		if net.ParseIP(ip) == nil {
+			return 0, nil
+		}
+		return s.UpsertIP(UpsertIPReq{IP: ip, TaskID: taskID})
+	}
+	return 0, nil
+}
+
+// ListApprovedScopeGaps returns explicitly approved scopes (source agent/manual)
+// with zero matched assets or zero fact-anchored tested assets for taskID.
+// Auto/baseline scopes are excluded: routine discovery expansion must not block
+// goal completion, while planner/human-approved scope rows must be exercised.
+func (s *AssetStore) ListApprovedScopeGaps(taskID int64, limit int) ([]ScopeGap, int, error) {
+	if taskID <= 0 {
+		return nil, 0, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+WITH tested AS (
+  SELECT DISTINCT ea.asset_id
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id AND en.kind = 'fact'
+  JOIN tasks t ON t.exploration_id = en.exploration_id AND t.id = $1
+)
+SELECT ts.id, ts.kind,
+       COALESCE(NULLIF(ts.value,''), NULLIF(ts.domain,''), COALESCE(ts.net::text,''), '') AS label,
+       count(a.id) AS total,
+       count(a.id) FILTER (WHERE a.id IN (SELECT asset_id FROM tested)) AS tested,
+       count(*) OVER () AS gap_total
+FROM task_scope ts
+LEFT JOIN assets a ON `+taskScopeAssetMatchSQL+`
+WHERE ts.task_id = $1
+  AND COALESCE(ts.state,'approved') = 'approved'
+  AND COALESCE(ts.source,'') IN ('agent','manual')
+  AND ts.kind IN ('service','url','root_domain','subdomain','ip','cidr')
+GROUP BY ts.id, ts.kind, ts.value, ts.domain, ts.net
+HAVING count(a.id) = 0
+    OR count(a.id) FILTER (WHERE a.id IN (SELECT asset_id FROM tested)) = 0
+ORDER BY ts.id
+LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	gaps := []ScopeGap{}
+	total := 0
+	for rows.Next() {
+		var g ScopeGap
+		var gapTotal int
+		if err := rows.Scan(&g.ScopeID, &g.Kind, &g.Value, &g.Total, &g.Tested, &gapTotal); err != nil {
+			return nil, 0, err
+		}
+		total = gapTotal
+		gaps = append(gaps, g)
+	}
+	return gaps, total, rows.Err()
+}
+
+// EnsureApprovedScopeAssets backfills concrete target assets for explicit
+// approved scopes created before scope materialization existed (e.g. #1066's
+// ten service URL scopes). Safe to call on every startup: matched scopes are
+// no-ops; only missing assets are created.
+func (s *AssetStore) EnsureApprovedScopeAssets() (int, error) {
+	rows, err := s.db.Query(`SELECT ts.id, ts.task_id, ts.kind,
+       COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''),
+       COALESCE(ts.state,'approved'), COALESCE(ts.source,''), COALESCE(ts.reason,'')
+FROM task_scope ts
+JOIN tasks t ON t.id = ts.task_id AND t.deleted_at IS NULL
+WHERE COALESCE(ts.state,'approved') = 'approved'
+  AND COALESCE(ts.source,'') IN ('agent','manual')
+  AND ts.kind IN ('service','url','root_domain','subdomain','ip')
+ORDER BY ts.id`)
+	if err != nil {
+		return 0, err
+	}
+	var scopes []TaskScope
+	for rows.Next() {
+		var ts TaskScope
+		if err := rows.Scan(&ts.ID, &ts.TaskID, &ts.Kind, &ts.Domain, &ts.Net, &ts.Value, &ts.State, &ts.Source, &ts.Reason); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		scopes = append(scopes, ts)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	created := 0
+	for i := range scopes {
+		id, err := s.EnsureScopeTargetAsset(scopes[i].TaskID, &scopes[i])
+		if err != nil {
+			return created, err
+		}
+		if id > 0 {
+			created++
+		}
+	}
+	return created, nil
 }

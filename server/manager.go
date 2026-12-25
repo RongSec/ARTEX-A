@@ -2400,6 +2400,18 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	t.Notify()
 }
 
+// NotifyScopeApproved records that a pending task scope row was approved by a
+// human and wakes the planner with the concrete scope summary, so it immediately
+// schedules testing for the newly approved range instead of waiting for the next
+// unrelated wake-up. Survives an early-returning terminal round like other triggers.
+func (t *Task) NotifyScopeApproved(detail string) {
+	detail = strings.TrimSpace(detail)
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "scope_approved", Detail: detail})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // NotifyPolicySync records a realtime target/constraint sync change and wakes the
 // planner so the next round explicitly sees the updated policy snapshot.
 func (t *Task) NotifyPolicySync(detail string) {

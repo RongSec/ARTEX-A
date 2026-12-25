@@ -864,6 +864,7 @@ type UpsertOtherServiceReq struct {
 	IP          string
 	Port        int
 	ServiceName string
+	URL         string // optional canonical URL (e.g. tcp://host:2375) from a task_scope row
 	Auth        []map[string]any
 	TaskID      int64
 }
@@ -918,7 +919,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 		return 0, err
 	}
 
-	var domainVal, rootDomainVal, ipVal, csegVal any
+	var domainVal, rootDomainVal, ipVal, csegVal, urlVal any
 	if domain != "" {
 		domainVal = domain
 	}
@@ -931,18 +932,22 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	if cseg != "" {
 		csegVal = cseg
 	}
+	if u := strings.TrimSpace(req.URL); u != "" {
+		urlVal = normalizeURL(u)
+	}
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
-    c_segment, auth, company_id, company_source, task_ids
+    c_segment, url, auth, company_id, company_source, task_ids
 )
-VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9::bigint[])
+VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $10, $7::jsonb[], $8, 'scope', $9::bigint[])
 ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
+    url        = COALESCE(EXCLUDED.url,        assets.url),
     auth       = (
         SELECT ARRAY(
             SELECT DISTINCT ON (elem::text) elem
@@ -962,7 +967,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
-		csegVal, authJSON, companyID, taskIDs,
+		csegVal, authJSON, companyID, taskIDs, urlVal,
 	).Scan(&id)
 	if err != nil {
 		return 0, err

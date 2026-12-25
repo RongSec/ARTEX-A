@@ -285,6 +285,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		s.seedDefaultReportTemplate() // artex-hs T16: 内置「标准交付模板」幂等 seed(一次性)
+		// r43: 存量显式 approved 范围补物化覆盖度资产（例如历史 service URL 范围只写
+		// 了 task_scope 表、从未进入资产/覆盖度，导致 #1066 批准 10 端口漏测）。
+		if n, err := s.m.Assets().EnsureApprovedScopeAssets(); err != nil {
+			log.Printf("[scope] backfill approved scope assets failed: %v", err)
+		} else if n > 0 {
+			log.Printf("[scope] backfilled %d approved scope target asset(s)", n)
+		}
 		// artex-hs T16: 报告渲染分派器(docx→pybuilder 子进程/失败回退 md；md→桩)。
 		s.reportRenderer = s.renderReportDispatch
 		// 项目投影异步消费者（artex-hs T10）。必须在 LoadExisting（restoreTaskRuntimes）
@@ -2442,6 +2449,16 @@ func (s *Server) taskScopeSetState(w http.ResponseWriter, r *http.Request, state
 	_ = s.m.PG().RecordHoneypotEvent(taskID, "scope_"+state,
 		fmt.Sprintf("人工审批范围 #%d（%s）：%s", ts.ID, ts.Kind, state),
 		map[string]any{"scope_id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "state": state})
+	if state == db.ScopeStateApproved {
+		label := ts.Value
+		if label == "" {
+			label = ts.Domain
+		}
+		if label == "" {
+			label = ts.Net
+		}
+		t.NotifyScopeApproved(fmt.Sprintf("#%d %s %s", ts.ID, ts.Kind, label))
+	}
 	writeJSON(w, 200, ts)
 }
 

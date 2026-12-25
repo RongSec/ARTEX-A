@@ -567,9 +567,21 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 	if err != nil {
 		return ts, err
 	}
+	persist := func() (TaskScope, error) {
+		stored, err := s.upsertTaskScopeState(ts)
+		if err != nil {
+			return stored, err
+		}
+		if stored.State == ScopeStateApproved {
+			if _, err := s.EnsureScopeTargetAsset(taskID, &stored); err != nil {
+				return stored, err
+			}
+		}
+		return stored, nil
+	}
 	if ts.Source == "manual" {
 		ts.State = ScopeStateApproved
-		return s.upsertTaskScopeState(ts)
+		return persist()
 	}
 	baseline, err := s.LoadScopeBaseline(taskID)
 	if err != nil {
@@ -591,7 +603,7 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 	if foreign != "" {
 		ts.State = ScopeStatePending
 		ts.Reason = "命中阅读者外部资产禁止访问清单(" + foreign + ")，等待人工审批"
-		return s.upsertTaskScopeState(ts)
+		return persist()
 	}
 	pol := NormalizeScopeAutoApprove(policy)
 	switch pol {
@@ -615,7 +627,7 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 	default: // all
 		ts.State = ScopeStateApproved
 	}
-	return s.upsertTaskScopeState(ts)
+	return persist()
 }
 
 // AddAutoScopeIfBaseline 是 worker 发现资产时的自动扩范围入口：只登记基线内
@@ -687,6 +699,11 @@ RETURNING id, task_id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALES
 	}
 	if companyID > 0 {
 		ts.CompanyID = &companyID
+	}
+	if ts.State == ScopeStateApproved {
+		if _, err := s.EnsureScopeTargetAsset(taskID, &ts); err != nil {
+			return ts, true, err
+		}
 	}
 	return ts, true, nil
 }

@@ -175,6 +175,8 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	"goal_deleted" — the human deleted a goal from 总览的目标管理 (Detail = 被删目标文本).
 //	"goal_edited"  — the human edited a goal from 总览的目标管理 (OldGoal→NewGoal 文本).
 //	"policy_sync"  — 项目同步或约束管理变更后，任务目标/约束已实时同步 (Detail = 变更摘要).
+//	"scope_approved" — 人批准了新的测试范围 (Detail = 范围摘要)；范围已进入覆盖度，
+//	                  需要立即派意图实测，未清空 scope_gaps 前不可收官.
 //	"cancelled" — the human deleted intent IntentID (Detail = 删除原因). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 type TriggerEvent struct {
@@ -218,6 +220,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
 		case "policy_sync":
 			b.WriteString(fmt.Sprintf("\n- 任务目标/操作约束已实时同步：%s —— 最新目标与约束已生效；请立即按最新内容重判方向，停止或调整不符合新约束的意图。", ev.Detail))
+		case "scope_approved":
+			b.WriteString(fmt.Sprintf("\n- 人批准了新的测试范围：%s —— 该范围已进入覆盖度分母与测试目标（graph_overview.coverage.scope_gaps 可查）；请立即核对是否已有 open/running 意图实测它，没有则派意图去实测并写 fact 锚定对应资产，清空 scope_gaps 前不得收官。", ev.Detail))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
@@ -368,8 +372,17 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting()
+	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + plannerScopeCoverageGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting()
 }
+
+// plannerScopeCoverageGuidance is code-owned (not editable in agent_prompts) and
+// appended to every planner system prompt so existing deployments pick it up even
+// when their seeded prompt body predates the scope-gap contract.
+const plannerScopeCoverageGuidance = "\n\n**已批准测试范围必须实测（硬规则）**：graph_overview.coverage.scope_gaps 是本任务已批准（planner/manual 显式范围）但尚无匹配资产（total=0）或尚无事实锚定（tested=0）的范围；scope_gap_count>0 表示有缺口。\n" +
+	"1. **非空必须派意图**：针对每条缺口实际探测（HTTP/TCP 不可达、端口关闭也必须执行探测并调用 report_fact，asset_ids 锚定该范围对应的服务/主机资产；不得只在文字里写“已检查”）。范围批准≠已测，不能把 add_task_scope 成功当成测试完成。\n" +
+	"2. **不得跳过**：不得以“旧意图已被接手/kill_work”“之前被 egress 拦截”“范围刚批准没来得及”“目标快收尾了”为由不测。若已有 open/running 意图看似覆盖缺口，核对其 summary/asset_ids 确实针对这些 host:port；没有就补派。\n" +
+	"3. **不得误杀**：不要 kill_work 覆盖 scope_gaps 的最后一条 open/running 意图；确需换意图时先保留或先建替代意图，再停旧意图。\n" +
+	"4. **硬门禁**：scope_gaps 非空时不得 prove_goal 标记最后一个目标、不得调用 goal_met（服务端会拒绝并返回缺口清单）；只有 scope_gaps 清空且目标均已证明后才可收官。"
 
 // plannerLinkGuidance 是 V11-WORKER-READER 的固定指引（代码所有，不可在 prompt 页编辑）：
 // hint 只给方向，参考图是只读索引；具体测法由执行者在意图里用 ask_reader 向阅读者

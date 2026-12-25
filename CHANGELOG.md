@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### r43：修复已批准范围未进入真实测试范围（#1066 漏测根因）
+- **根因**：`service/url` 范围被全部 scope→asset SQL 忽略（覆盖度、未测资产、list_assets、主机统计），批准时又只改 `task_scope.state` 不落资产，planner 看不到缺口、收官无门禁且审批后不唤醒规划者；#1066 批准 10 个端口后 0 资产、0 连接、正常 done。
+- **统一范围→资产谓词**：`taskScopeAssetMatchSQL` 加入 `service/url`（精确 URL 或同 host:port 的 service/endpoint，带路径时按 URL 前缀匹配），四处 CTE 全部复用，service 范围进入覆盖度分母、未测清单、scope 过滤与主机列表。
+- **批准即物化**：新增 `EnsureScopeTargetAsset`，在 manual/自动批准、人工审批通过时创建/关联目标资产（http/https 走 `UpsertHTTPService`，tcp/ssh 等走 `UpsertOtherService` 并保留 URL；不伪造 IP 开放端口）；启动时幂等回填存量显式 approved 范围（含 #1066 的 10 条 service 范围）。
+- **planner 可见与硬门禁**：新增 `ListApprovedScopeGaps`（仅 agent/manual 显式范围，排除 auto 基线范围）；`graph_overview.coverage` 输出 `scope_gap_count/scope_gaps`；`prove_goal` 标记最后一个目标与 `goal_met` 在缺口未清空时拒绝收官；planner 系统提示追加代码级“已批准范围必须实测”硬规则；人工批准范围新增 `scope_approved` 触发事件唤醒 planner。
+- **测试**：`db/task_scope_materialize_test.go` 覆盖 pending 不物化、批准物化、覆盖度/未测/list_assets、路径前缀匹配、fact 锚定清缺口、tcp/other 服务、存量回填幂等；`agent/scope_gap_gate_test.go` 覆盖 `graph_overview.scope_gaps` 与 `prove_goal`/`goal_met` 拒收官及清缺口后通过。
+
 ### r42：超时终态可继续（按剩余可执行工作判定）+ 终态清理残留 paused
 - 新增 `ExplorationStore.HasResumableWork`：存在 open 目标或 open/running 意图才认为有继续执行空间。
 - 任务控制 `resume` 支持 `status=timeout`：有可执行工作则走 `admitTask` 复活（重置首跑时间/deadline 与 timeout 收尾标记）；无剩余工作返回明确错误，不假复活。

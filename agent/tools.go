@@ -645,12 +645,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。容器型资产/大量枚举会让它偏低，勿据此认为已测完；可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产【通常不调用list_untested_assets，按照任务推进即可】；"
+					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。scope_gaps 列出本任务已批准但尚无匹配资产（total=0）或尚无事实锚定（tested=0）的显式范围——非空即代表该范围虽已批准但还没实测，必须派意图实测并把事实锚定到对应资产，不得以旧意图被接管/曾受 egress 限制为由跳过，存在 scope_gaps 时禁止收官；scope_gaps 为空且目标均已证明时才能收官。可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产；"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "范围未锚定"
 					} else {
 						m["pct"] = cov.Pct
+					}
+				}
+				if gaps, total, err := t.as.ListApprovedScopeGaps(t.taskID, 12); err == nil {
+					m["scope_gap_count"] = total
+					if len(gaps) > 0 {
+						m["scope_gaps"] = gaps
 					}
 				}
 			}
@@ -1438,6 +1444,30 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 		})
 }
 
+// scopeGapBlockMessage returns a non-empty instruction when this task still has
+// explicitly approved scope rows that have never been exercised (no matching
+// asset or no fact anchor). Used to hard-block closure so an approved range can
+// never be skipped like #1066's ten ports.
+func (t *ToolSet) scopeGapBlockMessage() string {
+	if t == nil || t.coverageDisabled || t.as == nil || t.taskID <= 0 {
+		return ""
+	}
+	gaps, total, err := t.as.ListApprovedScopeGaps(t.taskID, 8)
+	if err != nil || total == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "不能收官：仍有 %d 条已批准范围未实测（scope_gaps）：", total)
+	for _, g := range gaps {
+		fmt.Fprintf(&b, " [scope#%d %s %s assets=%d tested=%d]", g.ScopeID, g.Kind, g.Value, g.Total, g.Tested)
+	}
+	if total > len(gaps) {
+		fmt.Fprintf(&b, " 等共 %d 条", total)
+	}
+	b.WriteString("。请先派意图实际探测这些目标（端口关闭/不可达也要写 fact 并锚定对应资产），待 scope_gaps 清空后再证明目标或调用 goal_met。")
+	return b.String()
+}
+
 func (t *ToolSet) proveGoal() actool.CoreTool {
 	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
 		obj(map[string]any{
@@ -1471,6 +1501,22 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					return actool.Errorf(msg), nil
 				}
 			}
+			// 若本次 prove_goal 会让全部目标 met，先检查是否还有已批准未实测的显式范围。
+			// 有缺口就拒绝，不置 met、不触发 GoalMet；非最后目标仍允许正常 met。
+			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
+				allMetAfter := true
+				for _, g := range goals {
+					if g.State != "met" && g.ID != goal {
+						allMetAfter = false
+						break
+					}
+				}
+				if allMetAfter {
+					if msg := t.scopeGapBlockMessage(); msg != "" {
+						return actool.Errorf(msg), nil
+					}
+				}
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
@@ -1499,6 +1545,9 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			if msg := t.scopeGapBlockMessage(); msg != "" {
+				return actool.Errorf(msg), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil

@@ -507,7 +507,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 		"把测试范围加入【本任务】——这是本任务的授权边界，也是资产测试覆盖度的分母。\n"+
 			"kind 支持：service(一个具体 URL) / company(整个公司名下资产) / root_domain(整个根域，含所有子域) / subdomain(单个精确子域) / ip / cidr / icp / keyword。\n"+
 			"★最小范围：目标/描述给的是 URL（带 http(s):// 或端口/路径）时，必须用 service 传【完整 URL】，不要降级成 ip 或 subdomain——降级＝把「这个站点的这个入口」放大成「这个 IP/域名的所有端口所有路径」。\n"+
-			"★范围扩张规则（r40）：策略 off=严格范围，只允许任务明确输入/人工添加或批准的目标，worker 不按根域/网段自动扩范围，add_task_scope 申请一律 pending 人工审批；URL 目标仅放行该 URL 的 host:port，其他端口和其他主机都不在范围。covered=基线内自动：域名按同 root domain、IP/CIDR 仅按任务已声明网段为基线，基线内 worker 发现资产自动登记、add_task_scope 自动批准，超出基线转 pending。all=所有合法 Agent 申请自动批准（在 covered 基础上允许合法超基线申请；公共基础设施域名/过宽网段/命中阅读者外部资产清单仍拒绝或转人工）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。\n"+
+			"★范围扩张规则（r40）：策略 off=严格范围，只允许任务明确输入/人工添加或批准的目标，worker 不按根域/网段自动扩范围，add_task_scope 申请一律 pending 人工审批；URL 目标仅放行该 URL 的 host:port，其他端口和其他主机都不在范围。covered=基线内自动：域名按同 root domain、IP/CIDR 仅按任务已声明网段为基线，基线内 worker 发现资产自动登记、add_task_scope 自动批准，超出基线转 pending。all=所有合法 Agent 申请自动批准（在 covered 基础上允许合法超基线申请；公共基础设施域名/过宽网段/命中阅读者外部资产清单仍拒绝或转人工）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
 			"value：company 传公司名或 id(公司须已存在)；service 传完整 URL；root_domain/subdomain 传域名；ip/cidr 传 IP 或网段；icp/keyword 传备案号或企业关键词。\n"+
 			"务必给 reason 说明依据(可审计)。多条用 entries 数组。",
 		obj(map[string]any{
@@ -561,7 +561,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			}
 			out := map[string]any{"added": added, "policy": policy}
 			if source == "agent" {
-				out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母；pending 需人工在任务范围卡片批准。"
+				out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母（批准时同步物化/关联覆盖度资产），但仍需 worker 实测并写 fact 锚定对应资产才算已测；pending 需人工在任务范围卡片批准。"
 			}
 			if len(errs) > 0 {
 				out["errors"] = errs
