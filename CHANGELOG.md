@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### r39：规划者移除每轮工作区回滚隔离（对齐 Pojun）
+- 规划者每轮仍是全新 LLM 会话，但任务工作区 `<data>/tasks/<id>` 跨轮持久复用；不再执行轮前备份、污染回滚、每轮快照提交与 `planner_round_quarantined/committed` 审计。规划者每轮的 bwrap 进程仍在轮末关闭，worker 的按意图沙箱、快照与拦截保持原样；主 Agent 每轮检查点机制不变。
+- 消除 `untrusted_output_flagged` 等规则误报规划者自读工具输出时，整轮工作区被回滚并隔离（近期 7 轮规划中 4 轮被隔离，57.1%）的影响。
+
 ## [v0.4.48] - 2026-12-24
 
 ### r38：修复 pip 目标目录误拦、MCP 熔断（可配置/前端展示）与 kill_work 取消排队意图

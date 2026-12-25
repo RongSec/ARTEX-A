@@ -442,40 +442,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	// 与 Pojun 对齐：规划者每轮是全新 LLM 会话，但任务工作区跨轮持久复用，
+	// 不做轮前备份、污染回滚或每轮快照；worker 仍按意图独立沙箱、快照与拦截兜底。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
-	// 蜜罐任务启用运行时沙箱时，规划者按“每轮一次性工作区 + 可信检查点”运行：
-	// 轮前备份当前可信工作区，轮末快照到 audit/sandbox；本轮若命中污染信号
-	// （不可信输出/硬拦截/越界）则回滚到上一可信检查点，不让污染延续到后续轮次。
-	sandboxCfg := SandboxRuntimeConfig{}
-	if SandboxConfigForTask != nil {
-		sandboxCfg = SandboxConfigForTask(taskID)
-	}
-	var round *plannerRound
-	var taint *RoundTaint
-	if sandboxCfg.Enabled {
-		ctx, taint = WithRoundTaint(ctx)
-		var rerr error
-		round, rerr = beginPlannerRound(p.workDir, taskID, "planner", taskDir)
-		if rerr != nil {
-			return false, "", rerr
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		if round != nil {
-			abortPlannerRound(round)
-		}
-		return false, "", err
-	}
-	runSandbox, cfg, sbErr := newRunSandbox(taskID, 0, p.workDir, taskDir, proxyEnv(p.proxyAddr, p.proxyCACert))
+	runSandbox, _, sbErr := newRunSandbox(taskID, 0, p.workDir, taskDir, proxyEnv(p.proxyAddr, p.proxyCACert))
 	if sbErr != nil {
-		if round != nil {
-			abortPlannerRound(round)
-		}
 		return false, "", sbErr
 	}
-	if round != nil {
-		defer finishPlannerRound(p.workDir, taskID, "planner", taskDir, round, runSandbox, cfg, taint)
-	} else if runSandbox != nil {
+	if runSandbox != nil {
 		defer runSandbox.Close()
 	}
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
