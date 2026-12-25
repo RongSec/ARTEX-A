@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### r44：已批准范围纳入「测试资产」+ 任务/项目级范围扩张策略 + 移除表单蜜罐模式
+- **测试资产同源（对齐 Pojun `add_task_scope` 增长语义）**：`EnsureScopeTargetAsset` 不再因全局已有匹配资产就提前返回，始终为自动/人工批准的 service/url/root_domain/subdomain/ip 范围确保具体代表资产并挂到任务，`task_asset_links.source` 记为 `scope`（已有全局资产直接关联，不重复造行）。`DeclaredTaskAssetSources` 改为 `task/manual/scope`：批准后的新目标自动出现在总览「测试资产」卡并参与覆盖度/收官门禁；`SetTaskAssetSource` 保护 `scope` 不被 agent/system 覆盖；启动回填会把存量 approved 范围关联并升级为 `scope`。
+- **范围扩张审批策略任务/项目可配**：新增 `projects.scope_auto_approve` 与 `tasks.scope_auto_approve`（`all/covered/off`，空=继承；继承链：任务 > 项目 > 系统全局）。新增 `server/scope_policy.go` 按任务实时解析；所有范围判定/egress/planner/worker 拦截策略按任务生效。任务创建、任务详情“蜜罐对抗”页可按任务覆盖；项目创建/编辑/同步可按项目设置。
+- **表单移除过时蜜罐模式**：任务创建页和项目表单删除“蜜罐对抗模式”下拉，新建任务显式固定命令层 `honeypot_mode=off`（沙箱/墙钟开关仍按项目默认生效）；项目同步不再把项目旧 `honeypot_mode` 下发给任务。任务详情设置页仍保留任务级蜜罐模式编辑。
+- **测试**：新增 `TestApprovedScopeTargetAppearsInDeclaredAssets`（pending 不出现、人工/自动批准进入测试资产、agent 不可降级、全局资产复用、重复物化幂等）、`TestScopeAutoApproveOverridePersistence`（任务/项目覆盖写入、继承、清除与非法拒绝）。
+
 ### r43：修复已批准范围未进入真实测试范围（#1066 漏测根因）
 - **根因**：`service/url` 范围被全部 scope→asset SQL 忽略（覆盖度、未测资产、list_assets、主机统计），批准时又只改 `task_scope.state` 不落资产，planner 看不到缺口、收官无门禁且审批后不唤醒规划者；#1066 批准 10 个端口后 0 资产、0 连接、正常 done。
 - **统一范围→资产谓词**：`taskScopeAssetMatchSQL` 加入 `service/url`（精确 URL 或同 host:port 的 service/endpoint，带路径时按 URL 前缀匹配），四处 CTE 全部复用，service 范围进入覆盖度分母、未测清单、scope 过滤与主机列表。

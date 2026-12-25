@@ -64,8 +64,8 @@ export function ProjectFormDialog({
   const [visible, setVisible] = React.useState(true);
   const [autoReport, setAutoReport] = React.useState(false);
   const [autoReportTasks, setAutoReportTasks] = React.useState(true);
-  // r37：项目级蜜罐对抗与运行时沙箱/egress 解耦，各管各的；新建/批量/同步新增任务继承。
-  const [honeypotMode, setHoneypotMode] = React.useState<"off" | "standard" | "strict">("off");
+  // r44：范围扩张审批策略（任务级可覆盖）；项目值留空时继承系统全局策略。
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "all" | "covered" | "off">("");
   const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
   const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
   const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
@@ -98,7 +98,7 @@ export function ProjectFormDialog({
       setVisible(true);
       setAutoReport(false);
       setAutoReportTasks(true);
-      setHoneypotMode("off");
+      setScopeAutoApprove("");
       setSandboxEnabled(true);
       setWallClockEnabled(true);
       setTemplateId("");
@@ -121,7 +121,7 @@ export function ProjectFormDialog({
     setVisible(project.reader_visible);
     setAutoReport(project.auto_report);
     setAutoReportTasks(project.auto_report_tasks);
-    setHoneypotMode((project.honeypot_mode as "off" | "standard" | "strict") ?? "off");
+    setScopeAutoApprove((project.scope_auto_approve as "" | "all" | "covered" | "off") ?? "");
     setSandboxEnabled(project.sandbox_enabled ?? true);
     setWallClockEnabled(project.wall_clock_enabled ?? true);
     setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
@@ -182,7 +182,7 @@ export function ProjectFormDialog({
           observer_enabled: observer,
           reader_enabled: reader,
           reader_visible: visible,
-          honeypot_mode: honeypotMode,
+          scope_auto_approve: scopeAutoApprove,
           sandbox_enabled: sandboxEnabled,
           wall_clock_enabled: wallClockEnabled,
           auto_report: autoReport,
@@ -224,7 +224,7 @@ export function ProjectFormDialog({
         auto_report_tasks: autoReportTasks,
         reader_enabled: reader,
         reader_visible: visible,
-        honeypot_mode: honeypotMode,
+        scope_auto_approve: scopeAutoApprove,
         sandbox_enabled: sandboxEnabled,
         wall_clock_enabled: wallClockEnabled,
         task_template_id: taskTemplateID,
@@ -445,14 +445,19 @@ export function ProjectFormDialog({
           {/* 初始资产 + 凭据已在上面按行式录入，这里不再重复。 */}
           <div className="grid gap-3 rounded-lg border p-3">
             <div className="grid gap-2">
-              <Label htmlFor="p-honeypot-mode">蜜罐对抗模式（命令层 guard，与沙箱独立）</Label>
-              <NativeSelect id="p-honeypot-mode" value={honeypotMode} onChange={(e) => setHoneypotMode(e.target.value as "off" | "standard" | "strict")}>
-                <NativeSelectOption value="off">关闭（不启用蜜罐命令对抗）</NativeSelectOption>
-                <NativeSelectOption value="standard">标准（蜜罐 guard + 墙钟/Token 硬预算）</NativeSelectOption>
-                <NativeSelectOption value="strict">严格（蜜罐 guard 最严匹配）</NativeSelectOption>
+              <Label htmlFor="p-scope-auto-approve">范围扩张审批策略</Label>
+              <NativeSelect
+                id="p-scope-auto-approve"
+                value={scopeAutoApprove}
+                onChange={(e) => setScopeAutoApprove(e.target.value as "" | "all" | "covered" | "off")}
+              >
+                <NativeSelectOption value="">跟随系统全局策略（默认）</NativeSelectOption>
+                <NativeSelectOption value="all">all · 所有合法申请自动批准</NativeSelectOption>
+                <NativeSelectOption value="covered">covered · 仅基线内自动批准，超基线转人工</NativeSelectOption>
+                <NativeSelectOption value="off">off · 严格范围，仅显式目标与人工批准</NativeSelectOption>
               </NativeSelect>
               <p className="text-muted-foreground text-xs">
-                作为本项目新建/批量/同步新增任务的默认值，并在保存同步时下发到项目下已有任务。只控制命令层蜜罐对抗/honeyguard 与硬预算，与下面的沙箱、egress 各自独立（可「关蜜罐 + 开沙箱」）。
+                项目默认：本项目新建/批量/同步新增任务未单独设置时继承本值；任务详情可单独覆盖。留空则跟随系统全局策略。公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
               </p>
             </div>
             <label className="flex items-center justify-between gap-3 text-sm">

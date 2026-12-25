@@ -41,6 +41,9 @@ type Project struct {
 	// sandbox_enabled 独立（各管各的）。
 	HoneypotMode     string `json:"honeypot_mode"`
 	WallClockEnabled bool   `json:"wall_clock_enabled"`
+	// ScopeAutoApprove 是项目级范围扩张审批策略覆盖（all/covered/off）；
+	// 空串=继承系统全局策略。任务未设置任务级覆盖时继承本值。
+	ScopeAutoApprove string `json:"scope_auto_approve"`
 	// TaskTemplateID 是项目默认任务模板（task_templates.id）；nil=未预设。
 	// 批量下发时作为默认带出，用户仍可在下发弹窗里改。
 	TaskTemplateID *int64 `json:"task_template_id"`
@@ -84,13 +87,13 @@ func normalizeProjectConcurrency(n int) int {
 	return n
 }
 
-const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, honeypot_mode, wall_clock_enabled, task_template_id, targets, credentials, planner_goal, goals, created_at, updated_at`
+const projectCols = `id, name, description, status, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, honeypot_mode, wall_clock_enabled, scope_auto_approve, task_template_id, targets, credentials, planner_goal, goals, created_at, updated_at`
 
 func scanProject(sc interface{ Scan(...any) error }) (*Project, error) {
 	var p Project
 	var credJSON []byte
 	var goalsJSON []byte
-	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.ScopeEnforce, &p.SandboxEnabled, &p.HoneypotMode, &p.WallClockEnabled, &p.TaskTemplateID, &p.Targets, &credJSON, &p.PlannerGoal, &goalsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Status, &p.Owner, &p.Concurrency, &p.ObserverEnabled, &p.ReportTemplateID, &p.AutoReport, &p.AutoReportTasks, &p.ReaderEnabled, &p.ReaderVisible, &p.ScopeEnforce, &p.SandboxEnabled, &p.HoneypotMode, &p.WallClockEnabled, &p.ScopeAutoApprove, &p.TaskTemplateID, &p.Targets, &credJSON, &p.PlannerGoal, &goalsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if len(credJSON) > 0 {
@@ -122,6 +125,8 @@ type CreateProjectInput struct {
 	SandboxEnabled   *bool
 	HoneypotMode     string
 	WallClockEnabled *bool
+	// ScopeAutoApprove 项目级范围扩张审批策略（all/covered/off）；空=继承全局。
+	ScopeAutoApprove string
 	TaskTemplateID   *int64 // 项目默认任务模板；nil=未预设
 	Targets          string // 项目默认测试资产文本
 	Credentials      []map[string]any
@@ -173,12 +178,16 @@ func (d *DB) CreateProject(in CreateProjectInput) (*Project, error) {
 	if honeypotMode != "off" && honeypotMode != "standard" && honeypotMode != "strict" {
 		honeypotMode = "off"
 	}
+	scopeAutoApprove, ok := NormalizeScopeAutoApproveOverride(in.ScopeAutoApprove)
+	if !ok {
+		scopeAutoApprove = ""
+	}
 	return scanProject(d.QueryRow(`
-INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, wall_clock_enabled, task_template_id, targets, credentials, planner_goal, goals, honeypot_mode)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18::jsonb, $19)
+INSERT INTO projects(name, description, owner, concurrency, observer_enabled, report_template_id, auto_report, auto_report_tasks, reader_enabled, reader_visible, scope_enforce, sandbox_enabled, wall_clock_enabled, task_template_id, targets, credentials, planner_goal, goals, honeypot_mode, scope_auto_approve)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18::jsonb, $19, $20)
 RETURNING `+projectCols, name, strings.TrimSpace(in.Description), strings.TrimSpace(in.Owner),
 		normalizeProjectConcurrency(concurrency), in.ObserverEnabled, tmpl, in.AutoReport, in.AutoReportTasks, in.ReaderEnabled, in.ReaderVisible, in.ScopeEnforce, sandboxEnabled, wallClockEnabled, taskTmpl,
-		strings.TrimSpace(in.Targets), string(credJSON), strings.TrimSpace(in.PlannerGoal), string(goalsJSON), honeypotMode))
+		strings.TrimSpace(in.Targets), string(credJSON), strings.TrimSpace(in.PlannerGoal), string(goalsJSON), honeypotMode, scopeAutoApprove))
 }
 
 // GetProject 返回单个项目；不存在时返回 ErrProjectNotFound。
@@ -308,6 +317,8 @@ type UpdateProjectPatch struct {
 	SandboxEnabled   *bool
 	HoneypotMode     *string
 	WallClockEnabled *bool
+	// ScopeAutoApprove 项目级范围扩张审批策略覆盖；空串=继承全局。
+	ScopeAutoApprove *string
 	// TaskTemplateIDSet/TaskTemplateID 与 ReportTemplateID 同款：nil 无法区分
 	// 「键缺席」与「显式清除」，由 server 判键后置 Set。
 	TaskTemplateID    *int64
@@ -358,7 +369,8 @@ func (d *DB) UpdateProject(id int64, patch UpdateProjectPatch) (*Project, error)
 	scope_enforce = CASE WHEN $34::boolean THEN $35 ELSE scope_enforce END,
 	sandbox_enabled = CASE WHEN $36::boolean THEN $37 ELSE sandbox_enabled END,
 	wall_clock_enabled = CASE WHEN $38::boolean THEN $39 ELSE wall_clock_enabled END,
-	honeypot_mode = CASE WHEN $40::boolean THEN $41 ELSE honeypot_mode END
+	honeypot_mode = CASE WHEN $40::boolean THEN $41 ELSE honeypot_mode END,
+	scope_auto_approve = CASE WHEN $42::boolean THEN $43 ELSE scope_auto_approve END
 WHERE id=$1
 RETURNING `+projectCols,
 		id,
@@ -381,7 +393,8 @@ RETURNING `+projectCols,
 		patch.ScopeEnforce != nil, derefBool(patch.ScopeEnforce),
 		patch.SandboxEnabled != nil, derefBool(patch.SandboxEnabled),
 		patch.WallClockEnabled != nil, derefBool(patch.WallClockEnabled),
-		patch.HoneypotMode != nil, derefStr(patch.HoneypotMode)))
+		patch.HoneypotMode != nil, derefStr(patch.HoneypotMode),
+		patch.ScopeAutoApprove != nil, derefStr(patch.ScopeAutoApprove)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrProjectNotFound
 	}

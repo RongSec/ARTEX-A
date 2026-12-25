@@ -21,13 +21,14 @@ type TaskBudgetLimits struct {
 // TaskBudgetPatch is a partial update applied to one or more tasks. Nil fields
 // are left untouched.
 type TaskBudgetPatch struct {
-	ScopeEnforce   *bool
-	HoneypotMode   *string
-	SandboxEnabled *bool
-	TimeoutSeconds *int
-	MaxTotalTokens *int64
-	BudgetExempt   *bool
-	ClearExhausted bool
+	ScopeEnforce     *bool
+	HoneypotMode     *string
+	ScopeAutoApprove *string
+	SandboxEnabled   *bool
+	TimeoutSeconds   *int
+	MaxTotalTokens   *int64
+	BudgetExempt     *bool
+	ClearExhausted   bool
 }
 
 // TaskBudgetUsage is the current measured consumption for one task.
@@ -82,9 +83,10 @@ UPDATE tasks SET
   timeout_seconds = COALESCE($3, timeout_seconds),
   max_input_tokens = COALESCE($4, max_input_tokens),
   budget_exempt = COALESCE($7, budget_exempt),
+  scope_auto_approve = COALESCE($9, scope_auto_approve),
   budget_exhausted_reason = CASE WHEN $5 THEN '' ELSE budget_exhausted_reason END
 WHERE deleted_at IS NULL AND id = ANY($1::bigint[])`,
-		ids, patch.HoneypotMode, patch.TimeoutSeconds, patch.MaxTotalTokens, patch.ClearExhausted, patch.ScopeEnforce, patch.BudgetExempt, patch.SandboxEnabled)
+		ids, patch.HoneypotMode, patch.TimeoutSeconds, patch.MaxTotalTokens, patch.ClearExhausted, patch.ScopeEnforce, patch.BudgetExempt, patch.SandboxEnabled, patch.ScopeAutoApprove)
 	if err != nil {
 		return 0, err
 	}

@@ -676,15 +676,17 @@ type honeypotBudgetPatchReq struct {
 }
 
 type honeypotBatchReq struct {
-	TaskIDs        []string                `json:"task_ids"`
-	ProjectID      *int64                  `json:"project_id"`
-	All            bool                    `json:"all"`
-	ScopeEnforce   *bool                   `json:"scope_enforce"`
-	HoneypotMode   *string                 `json:"honeypot_mode"`
-	SandboxEnabled *bool                   `json:"sandbox_enabled"`
-	BudgetExempt   *bool                   `json:"budget_exempt"`
-	Budget         *honeypotBudgetPatchReq `json:"budget"`
-	Action         string                  `json:"action"` // apply_budget | pause | resume | freeze | unfreeze
+	TaskIDs      []string `json:"task_ids"`
+	ProjectID    *int64   `json:"project_id"`
+	All          bool     `json:"all"`
+	ScopeEnforce *bool    `json:"scope_enforce"`
+	// ScopeAutoApprove 任务级范围扩张审批策略覆盖；""=清除覆盖、继承项目/全局。
+	ScopeAutoApprove *string                 `json:"scope_auto_approve"`
+	HoneypotMode     *string                 `json:"honeypot_mode"`
+	SandboxEnabled   *bool                   `json:"sandbox_enabled"`
+	BudgetExempt     *bool                   `json:"budget_exempt"`
+	Budget           *honeypotBudgetPatchReq `json:"budget"`
+	Action           string                  `json:"action"` // apply_budget | pause | resume | freeze | unfreeze
 }
 
 type honeypotBatchItem struct {
@@ -740,6 +742,14 @@ func (s *Server) honeypotTasksBatch(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "apply_budget":
 		patch := db.TaskBudgetPatch{ClearExhausted: true, ScopeEnforce: req.ScopeEnforce, BudgetExempt: req.BudgetExempt, SandboxEnabled: req.SandboxEnabled}
+		if req.ScopeAutoApprove != nil {
+			v, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
+			if !ok {
+				writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+				return
+			}
+			patch.ScopeAutoApprove = &v
+		}
 		if req.HoneypotMode != nil {
 			mode := strings.ToLower(strings.TrimSpace(*req.HoneypotMode))
 			if mode != "off" && mode != "standard" && mode != "strict" {
@@ -786,7 +796,7 @@ func (s *Server) honeypotTasksBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		okCount = len(items)
 		_ = s.m.PG().RecordHoneypotEvent(0, "budget_applied", fmt.Sprintf("批量更新 %d 个任务的硬预算/模式/范围开关", okCount), map[string]any{
-			"task_ids": ids, "scope_enforce": req.ScopeEnforce, "honeypot_mode": req.HoneypotMode, "budget": req.Budget, "budget_exempt": req.BudgetExempt,
+			"task_ids": ids, "scope_enforce": req.ScopeEnforce, "scope_auto_approve": req.ScopeAutoApprove, "honeypot_mode": req.HoneypotMode, "budget": req.Budget, "budget_exempt": req.BudgetExempt,
 		})
 	case "pause", "resume", "freeze", "unfreeze":
 		for _, t := range targets {
@@ -859,6 +869,14 @@ func (s *Server) honeypotTaskBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	policy := s.loadHoneypotPolicy()
 	patch := db.TaskBudgetPatch{ClearExhausted: true, ScopeEnforce: req.ScopeEnforce, BudgetExempt: req.BudgetExempt, SandboxEnabled: req.SandboxEnabled}
+	if req.ScopeAutoApprove != nil {
+		v, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
+		if !ok {
+			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			return
+		}
+		patch.ScopeAutoApprove = &v
+	}
 	if req.HoneypotMode != nil {
 		mode := strings.ToLower(strings.TrimSpace(*req.HoneypotMode))
 		if mode != "off" && mode != "standard" && mode != "strict" {
@@ -896,7 +914,7 @@ func (s *Server) honeypotTaskBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.ApplyTaskBudgetPatch(id, patch)
-	_ = s.m.PG().RecordHoneypotEvent(tid, "budget_applied", "单任务硬预算/模式/范围开关已更新", map[string]any{"scope_enforce": req.ScopeEnforce, "honeypot_mode": req.HoneypotMode, "budget": req.Budget, "budget_exempt": req.BudgetExempt})
+	_ = s.m.PG().RecordHoneypotEvent(tid, "budget_applied", "单任务硬预算/模式/范围开关已更新", map[string]any{"scope_enforce": req.ScopeEnforce, "scope_auto_approve": req.ScopeAutoApprove, "honeypot_mode": req.HoneypotMode, "budget": req.Budget, "budget_exempt": req.BudgetExempt})
 	if t, ok := s.m.Task(id); ok {
 		writeJSON(w, 200, taskDTO(t, s.resolvedTaskStatus(t)))
 		return
@@ -911,9 +929,9 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 	if _, err := agent.PrepareEgressBridgeBinary(); err != nil {
 		log.Printf("[honeypot] egress bridge binary prepare failed: %v", err)
 	}
-	// r37：超基线 add_task_scope 的策略由全局 scope 策略实时读取（保存后 2s 内生效）。
+	// r44：超基线 add_task_scope 的策略按任务生效：任务覆盖 > 项目覆盖 > 全局策略。
 	agent.ScopeAutoApproveForTask = func(taskID int64) string {
-		return s.loadHoneypotPolicy().Scope.AutoApprove
+		return effectiveScopeAutoApprove(s.m.pg, taskID, s.loadHoneypotPolicy().Scope.AutoApprove)
 	}
 	// 蜜罐对抗总开关（命令层）：关闭时命令层 honeypot/honeyguard 与硬预算拦截不生效；
 	// r37 起沙箱/egress 由下方独立的 SandboxConfigForTask/EgressPolicyForTask 判定，
@@ -988,7 +1006,9 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		if !lc.SandboxEnabled {
 			return guard.ScopeAllowlist{}, false, nil
 		}
-		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func() string { return p.Scope.AutoApprove }}
+		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func(taskID int64) string {
+			return effectiveScopeAutoApprove(s.m.pg, taskID, p.Scope.AutoApprove)
+		}}
 		allow, err := resolver.approvedTaskScope(context.Background(), taskID)
 		if err != nil {
 			return guard.ScopeAllowlist{}, false, err
@@ -1022,7 +1042,9 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		if !p.Sandbox.RuntimeEnabled || !p.Sandbox.NetworkEgressAllowlist {
 			return guard.ScopeAllowlist{}, false, nil
 		}
-		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func() string { return p.Scope.AutoApprove }}
+		resolver := taskScopeResolver{pg: s.m.pg, assets: s.m.assets, extraAllowlist: func() string { return p.NetworkEgressExtraAllowlist }, policy: func(taskID int64) string {
+			return effectiveScopeAutoApprove(s.m.pg, taskID, p.Scope.AutoApprove)
+		}}
 		ctx := context.Background()
 		var allow guard.ScopeAllowlist
 		useFinding := taskID <= 0

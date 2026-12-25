@@ -69,6 +69,7 @@ type Task struct {
 	ReaderVisible bool `json:"reader_visible"`
 	// 蜜罐对抗模式与硬预算（v0.4.48）。
 	ScopeEnforce          bool                   `json:"scope_enforce"`
+	ScopeAutoApprove      string                 `json:"scope_auto_approve"`
 	HoneypotMode          string                 `json:"honeypot_mode"`
 	SandboxEnabled        bool                   `json:"sandbox_enabled"`
 	MaxIntents            int                    `json:"max_intents"`
@@ -112,6 +113,7 @@ type taskLifecycleState struct {
 	ReaderVisible         bool
 	TimeoutSeconds        int
 	ScopeEnforce          bool
+	ScopeAutoApprove      string
 	HoneypotMode          string
 	SandboxEnabled        bool
 	MaxIntents            int
@@ -133,24 +135,25 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:           t.Name,
-		PinnedAt:       t.PinnedAt,
-		Status:         t.Status,
-		Paused:         t.Paused,
-		Queued:         t.Queued,
-		QueuedAt:       t.QueuedAt,
-		QueueMode:      t.QueueMode,
-		CompletedAt:    t.CompletedAt,
-		FirstRunAt:     t.FirstRunAt,
-		DeadlineAt:     t.DeadlineAt,
-		SourceTaskIDs:  append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:     append([]int64(nil), t.CompanyIDs...),
-		CategoryID:     cloneInt64Ptr(t.CategoryID),
-		CategoryName:   t.CategoryName,
-		ReaderVisible:  t.ReaderVisible,
-		TimeoutSeconds: t.TimeoutSeconds,
-		ScopeEnforce:   t.ScopeEnforce,
-		HoneypotMode:   t.HoneypotMode, SandboxEnabled: t.SandboxEnabled, MaxIntents: t.MaxIntents, MaxTotalTokens: t.MaxTotalTokens,
+		Name:             t.Name,
+		PinnedAt:         t.PinnedAt,
+		Status:           t.Status,
+		Paused:           t.Paused,
+		Queued:           t.Queued,
+		QueuedAt:         t.QueuedAt,
+		QueueMode:        t.QueueMode,
+		CompletedAt:      t.CompletedAt,
+		FirstRunAt:       t.FirstRunAt,
+		DeadlineAt:       t.DeadlineAt,
+		SourceTaskIDs:    append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:       append([]int64(nil), t.CompanyIDs...),
+		CategoryID:       cloneInt64Ptr(t.CategoryID),
+		CategoryName:     t.CategoryName,
+		ReaderVisible:    t.ReaderVisible,
+		TimeoutSeconds:   t.TimeoutSeconds,
+		ScopeEnforce:     t.ScopeEnforce,
+		ScopeAutoApprove: t.ScopeAutoApprove,
+		HoneypotMode:     t.HoneypotMode, SandboxEnabled: t.SandboxEnabled, MaxIntents: t.MaxIntents, MaxTotalTokens: t.MaxTotalTokens,
 		MaxTargetRequests: t.MaxTargetRequests, MaxNoProgressSeconds: t.MaxNoProgressSeconds,
 		BudgetExhaustedReason: t.BudgetExhaustedReason,
 		BudgetExempt:          t.BudgetExempt,
@@ -181,6 +184,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.ReaderVisible = state.ReaderVisible
 	t.TimeoutSeconds = state.TimeoutSeconds
 	t.ScopeEnforce = state.ScopeEnforce
+	t.ScopeAutoApprove = state.ScopeAutoApprove
 	t.HoneypotMode = state.HoneypotMode
 	t.SandboxEnabled = state.SandboxEnabled
 	t.MaxIntents = state.MaxIntents
@@ -219,6 +223,9 @@ func (m *Manager) ApplyTaskBudgetPatch(taskID string, patch pgdb.TaskBudgetPatch
 	t.updateLifecycle(func(state *taskLifecycleState) {
 		if patch.ScopeEnforce != nil {
 			state.ScopeEnforce = *patch.ScopeEnforce
+		}
+		if patch.ScopeAutoApprove != nil {
+			state.ScopeAutoApprove = *patch.ScopeAutoApprove
 		}
 		if patch.HoneypotMode != nil {
 			state.HoneypotMode = *patch.HoneypotMode
@@ -1156,10 +1163,11 @@ func taskFromPG(m *Manager, pt *pgdb.Task, store *pgdb.ExplorationStore, ic *int
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		ReaderVisible:   pt.ReaderVisible,
-		ScopeEnforce:    pt.ScopeEnforce,
-		HoneypotMode:    pt.HoneypotMode, SandboxEnabled: pt.SandboxEnabled, MaxIntents: pt.MaxIntents, MaxTotalTokens: pt.MaxTotalTokens,
+		CoverageEnabled:  pt.CoverageEnabled,
+		ReaderVisible:    pt.ReaderVisible,
+		ScopeEnforce:     pt.ScopeEnforce,
+		ScopeAutoApprove: pt.ScopeAutoApprove,
+		HoneypotMode:     pt.HoneypotMode, SandboxEnabled: pt.SandboxEnabled, MaxIntents: pt.MaxIntents, MaxTotalTokens: pt.MaxTotalTokens,
 		MaxTargetRequests: pt.MaxTargetRequests, MaxNoProgressSeconds: pt.MaxNoProgressSeconds,
 		BudgetExhaustedReason: pt.BudgetExhaustedReason,
 		BudgetExempt:          pt.BudgetExempt,

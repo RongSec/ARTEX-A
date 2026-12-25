@@ -20,6 +20,13 @@ const SECONDS_PER_MINUTE = 60;
 const TOKENS_PER_M = 1_000_000;
 
 type HoneypotMode = "off" | "standard" | "strict";
+type ScopeAutoApprove = "" | "all" | "covered" | "off";
+
+function normalizeScopeAutoApprove(value?: string): ScopeAutoApprove {
+  const v = (value ?? "").trim().toLowerCase();
+  if (v === "all" || v === "covered" || v === "off") return v;
+  return "";
+}
 
 function normalizeMode(value?: string): HoneypotMode {
   const v = (value ?? "").trim().toLowerCase();
@@ -49,6 +56,9 @@ function fmtTokens(n: number): string {
 export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
   const [mode, setMode] = React.useState<HoneypotMode>(() => normalizeMode(task.honeypot_mode));
   const [sandboxEnabled, setSandboxEnabled] = React.useState<boolean>(() => task.sandbox_enabled ?? normalizeMode(task.honeypot_mode) !== "off");
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<ScopeAutoApprove>(() =>
+    normalizeScopeAutoApprove(task.scope_auto_approve),
+  );
   const [timeoutMinutes, setTimeoutMinutes] = React.useState(() =>
     formatScaled(task.timeout_seconds ?? 0, SECONDS_PER_MINUTE),
   );
@@ -71,9 +81,10 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
   React.useEffect(() => {
     setMode(normalizeMode(task.honeypot_mode));
     setSandboxEnabled(task.sandbox_enabled ?? normalizeMode(task.honeypot_mode) !== "off");
+    setScopeAutoApprove(normalizeScopeAutoApprove(task.scope_auto_approve));
     setTimeoutMinutes(formatScaled(task.timeout_seconds ?? 0, SECONDS_PER_MINUTE));
     setMaxTokensM(formatScaled(task.max_total_tokens ?? 0, TOKENS_PER_M));
-  }, [task.id, task.honeypot_mode, task.sandbox_enabled, task.timeout_seconds, task.max_total_tokens]);
+  }, [task.id, task.honeypot_mode, task.sandbox_enabled, task.scope_auto_approve, task.timeout_seconds, task.max_total_tokens]);
 
   const totalTokens = (task.tokens?.input_tokens ?? 0) + (task.tokens?.output_tokens ?? 0);
   const defaultTimeoutMin = policy?.budget?.timeout_seconds
@@ -99,6 +110,7 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
       await api.honeypotTaskBudget(task.id, {
         honeypot_mode: mode,
         sandbox_enabled: sandboxEnabled,
+        scope_auto_approve: scopeAutoApprove,
         budget: {
           timeout_seconds: timeoutSeconds,
           max_total_tokens: tokens,
@@ -186,6 +198,26 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
               </label>
               <p className="text-xs text-muted-foreground">
                 独立于蜜罐模式：开启后按全局沙箱配置启用 bwrap 隔离与 egress 白名单（只允许已批准范围：基线内自动扩 + 人工审批，以及全局外网白名单）；关闭后不启用沙箱/egress。
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-lg border p-3">
+            <div className="grid gap-2">
+              <Label htmlFor="task-scope-auto-approve">范围扩张审批策略</Label>
+              <NativeSelect
+                id="task-scope-auto-approve"
+                value={scopeAutoApprove}
+                onChange={(e) => setScopeAutoApprove(normalizeScopeAutoApprove(e.target.value))}
+                disabled={saving}
+              >
+                <NativeSelectOption value="">跟随所属项目 / 系统全局策略（默认）</NativeSelectOption>
+                <NativeSelectOption value="all">all · 所有合法申请自动批准</NativeSelectOption>
+                <NativeSelectOption value="covered">covered · 仅基线内自动批准，超基线转人工</NativeSelectOption>
+                <NativeSelectOption value="off">off · 严格范围，仅显式目标与人工批准</NativeSelectOption>
+              </NativeSelect>
+              <p className="text-xs text-muted-foreground">
+                任务级覆盖：留空继承所属项目设置，项目未设置时跟随系统全局策略。无论自动批准还是人工批准，纳入的新范围目标都会写入任务「测试资产」并参与覆盖度与收官门禁；公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
               </p>
             </div>
           </div>
@@ -289,6 +321,10 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
           <div className="flex items-center justify-between rounded-md border px-3 py-2">
             <span className="text-muted-foreground">运行时沙箱</span>
             <span>{policy ? (policy.sandbox.runtime_enabled ? `开启（按${policy.sandbox.granularity === "task" ? "任务" : "意图"}销毁）` : "关闭") : "加载中…"}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-md border px-3 py-2">
+            <span className="text-muted-foreground">全局默认范围扩张审批策略</span>
+            <span>{policy ? (policy.scope?.auto_approve ?? "all") : "加载中…"}</span>
           </div>
           <div className="flex items-center justify-between rounded-md border px-3 py-2">
             <span className="text-muted-foreground">沙箱出站白名单（egress）</span>

@@ -240,3 +240,198 @@ func TestEnsureApprovedScopeAssetsBackfill(t *testing.T) {
 		t.Fatalf("second backfill created=%d, want 0", created2)
 	}
 }
+
+// TestApprovedScopeTargetAppearsInDeclaredAssets pins the r44 contract: both
+// manually approved and auto-approved scope targets materialize into the task's
+// 测试资产 card (source='scope'), an existing global asset is attached instead of
+// duplicated, and agent/system provenance writes cannot hide it again.
+func TestApprovedScopeTargetAppearsInDeclaredAssets(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("r44 declared scope assets", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE url IN ('http://203.0.113.210:8080','tcp://203.0.113.211:2375') OR ip IN ('203.0.113.212')`)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	// 1) Pending service scope stays out of the card until human approval.
+	sc, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "http://203.0.113.210:8080", "manual approval", "agent", ScopeAutoApproveOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.State != ScopeStatePending {
+		t.Fatalf("state=%q want pending", sc.State)
+	}
+	declared, total, err := assets.QueryDeclaredTaskAssets(task.ID, "", 200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 || len(declared) != 0 {
+		t.Fatalf("pending scope leaked into declared assets: %+v", declared)
+	}
+	if _, ok, err := assets.SetTaskScopeState(task.ID, sc.ID, ScopeStateApproved); err != nil || !ok {
+		t.Fatalf("approve ok=%v err=%v", ok, err)
+	}
+	declared, total, err = assets.QueryDeclaredTaskAssets(task.ID, "", 200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(declared) != 1 || declared[0].ID <= 0 {
+		t.Fatalf("approved manual scope not in declared assets: total=%d %+v", total, declared)
+	}
+	assetID := declared[0].ID
+	if declared[0].TaskSource != "scope" {
+		t.Fatalf("declared source=%q want scope", declared[0].TaskSource)
+	}
+	// Agent provenance writes must not downgrade scope.
+	if err := assets.SetTaskAssetSource(task.ID, assetID, "agent", "scanned", nil); err != nil {
+		t.Fatalf("set source: %v", err)
+	}
+	declared, _, err = assets.QueryDeclaredTaskAssets(task.ID, "", 200, 0)
+	if err != nil || len(declared) != 1 || declared[0].TaskSource != "scope" {
+		t.Fatalf("scope source downgraded: %+v err=%v", declared, err)
+	}
+
+	// 2) Auto-approved tcp service scope shows up immediately.
+	tcp, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "tcp://203.0.113.211:2375", "auto approval", "agent", ScopeAutoApproveAll)
+	if err != nil || tcp.State != ScopeStateApproved {
+		t.Fatalf("auto scope state=%v err=%v", tcp, err)
+	}
+	declared, total, err = assets.QueryDeclaredTaskAssets(task.ID, "", 200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTCP := false
+	for _, a := range declared {
+		if a.URL == "tcp://203.0.113.211:2375" && a.TaskSource == "scope" {
+			foundTCP = true
+		}
+	}
+	if total != 2 || !foundTCP {
+		t.Fatalf("auto-approved scope missing from declared assets: total=%d %+v", total, declared)
+	}
+
+	// 3) Existing global asset is attached to the task instead of duplicated.
+	existing, err := assets.UpsertIP(UpsertIPReq{IP: "203.0.113.212"})
+	if err != nil {
+		t.Fatalf("seed global asset: %v", err)
+	}
+	var before int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip='203.0.113.212'`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddAgentScopeWithPolicy(task.ID, "ip", "203.0.113.212", "existing ip", "agent", ScopeAutoApproveAll); err != nil {
+		t.Fatal(err)
+	}
+	var after int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip='203.0.113.212'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("existing global IP duplicated: before=%d after=%d", before, after)
+	}
+	var src string
+	if err := d.QueryRow(`SELECT COALESCE(l.source,'') FROM task_asset_links l WHERE l.task_id=$1 AND l.asset_id=$2`, task.ID, existing).Scan(&src); err != nil {
+		t.Fatalf("existing asset not attached: %v", err)
+	}
+	if src != "scope" {
+		t.Fatalf("existing asset link source=%q want scope", src)
+	}
+	// Re-running materialization stays idempotent (no upsert/side effects counted).
+	again := &TaskScope{ID: sc.ID, TaskID: task.ID, Kind: "service", Domain: "203.0.113.210", Value: "http://203.0.113.210:8080", State: ScopeStateApproved}
+	if changed, err := assets.EnsureScopeTargetAsset(task.ID, again); err != nil || changed != 0 {
+		t.Fatalf("repeat materialization changed=%d err=%v", changed, err)
+	}
+}
+
+// TestScopeAutoApproveOverridePersistence pins task/project override storage,
+// empty-means-inherit semantics and invalid value rejection.
+func TestScopeAutoApproveOverridePersistence(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+
+	if v, ok := NormalizeScopeAutoApproveOverride(""); !ok || v != "" {
+		t.Fatalf("empty override should mean inherit, got %q ok=%v", v, ok)
+	}
+	for _, raw := range []string{"all", "covered", "off", " COVERED "} {
+		if v, ok := NormalizeScopeAutoApproveOverride(raw); !ok || v != NormalizeScopeAutoApprove(raw) {
+			t.Fatalf("normalize override %q => %q ok=%v", raw, v, ok)
+		}
+	}
+	if _, ok := NormalizeScopeAutoApproveOverride("everything"); ok {
+		t.Fatal("invalid override accepted")
+	}
+
+	p, err := d.CreateProject(CreateProjectInput{Name: "r44 scope policy project", ScopeAutoApprove: "covered"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteProject(p.ID) })
+	if p.ScopeAutoApprove != "covered" {
+		t.Fatalf("project override=%q want covered", p.ScopeAutoApprove)
+	}
+
+	task, err := d.CreateTaskWithOptions("r44 scope policy task", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	got, err := d.GetTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ScopeAutoApprove != "off" {
+		t.Fatalf("task override=%q want off", got.ScopeAutoApprove)
+	}
+
+	// Inherit-from-project task has empty override; invalid creation value rejected.
+	inherit, err := d.CreateTaskWithOptions("r44 scope inherit", "goal", TaskCreateOptions{ProjectID: &p.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(inherit.ID) })
+	if inherit.ScopeAutoApprove != "" {
+		t.Fatalf("inherit override=%q want empty", inherit.ScopeAutoApprove)
+	}
+	if _, err := d.CreateTaskWithOptions("r44 scope bad", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "bogus"}); err == nil {
+		t.Fatal("invalid task override accepted")
+	}
+
+	// Project update can set and clear the override.
+	clear := ""
+	if _, err := d.UpdateProject(p.ID, UpdateProjectPatch{ScopeAutoApprove: &clear}); err != nil {
+		t.Fatal(err)
+	}
+	pp, err := d.GetProject(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pp.ScopeAutoApprove != "" {
+		t.Fatalf("project override not cleared: %q", pp.ScopeAutoApprove)
+	}
+
+	// Task budget patch: nil leaves value alone; empty string clears; enum sets.
+	all := "all"
+	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{ScopeAutoApprove: &all}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "all" {
+		t.Fatalf("budget patch set=%q want all", g.ScopeAutoApprove)
+	}
+	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "all" {
+		t.Fatalf("nil patch changed override: %q", g.ScopeAutoApprove)
+	}
+	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{ScopeAutoApprove: &clear}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "" {
+		t.Fatalf("empty patch did not clear: %q", g.ScopeAutoApprove)
+	}
+}

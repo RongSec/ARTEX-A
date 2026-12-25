@@ -420,6 +420,8 @@ export const api = {
     coverageEnabled?: boolean;
     autoReport?: boolean;
     scopeEnforce?: boolean; // 任务级范围硬边界开关
+    /** 任务级范围扩张审批策略（all/covered/off）；留空继承项目/全局。 */
+    scopeAutoApprove?: "" | "all" | "covered" | "off";
     /** 创建表单「沙箱」「墙钟」开关：默认打开并跟随蜜罐对抗全局参数。 */
     sandboxEnabled?: boolean;
     /** 任务级蜜罐命令对抗模式（off/standard/strict），r37 起与沙箱独立。 */
@@ -454,6 +456,7 @@ export const api = {
       ...(input.sandboxEnabled === undefined ? {} : { sandbox_enabled: input.sandboxEnabled }),
       ...(input.honeypotMode === undefined ? {} : { honeypot_mode: input.honeypotMode }),
       ...(input.wallClockEnabled === undefined ? {} : { wall_clock_enabled: input.wallClockEnabled }),
+      ...(input.scopeAutoApprove === undefined ? {} : { scope_auto_approve: input.scopeAutoApprove }),
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       credentials: input.credentials ?? [], // 建任务时录入的凭据（落目标资产 auth）
       constraints: input.constraints ?? [], // 建任务时录入的操作约束（落 task_constraints）
@@ -587,6 +590,8 @@ export const api = {
     id: string,
     body: {
       scope_enforce?: boolean;
+      /** 任务级范围扩张审批策略覆盖；""=清除覆盖继承项目/全局。 */
+      scope_auto_approve?: "" | "all" | "covered" | "off";
       honeypot_mode?: "off" | "standard" | "strict";
       sandbox_enabled?: boolean;
       budget_exempt?: boolean;
@@ -608,6 +613,7 @@ export const api = {
     project_id?: number;
     all?: boolean;
     scope_enforce?: boolean;
+    scope_auto_approve?: "" | "all" | "covered" | "off";
     honeypot_mode?: "off" | "standard" | "strict";
     sandbox_enabled?: boolean;
     budget_exempt?: boolean;
@@ -1729,6 +1735,7 @@ export const api = {
       reader_enabled: boolean;
       reader_visible: boolean;
       scope_enforce?: boolean;
+      scope_auto_approve?: "" | "all" | "covered" | "off";
       sandbox_enabled?: boolean;
       honeypot_mode?: "off" | "standard" | "strict";
       wall_clock_enabled?: boolean;
@@ -1785,6 +1792,7 @@ export const api = {
     reader_enabled?: boolean;
     reader_visible?: boolean;
     scope_enforce?: boolean;
+    scope_auto_approve?: "" | "all" | "covered" | "off";
     sandbox_enabled?: boolean;
     honeypot_mode?: "off" | "standard" | "strict";
     wall_clock_enabled?: boolean;
@@ -1808,7 +1816,8 @@ export const api = {
       reader_enabled: input.reader_enabled ?? false,
       reader_visible: input.reader_visible ?? false,
       sandbox_enabled: input.sandbox_enabled ?? true,
-      honeypot_mode: input.honeypot_mode ?? "off",
+      ...(input.honeypot_mode === undefined ? {} : { honeypot_mode: input.honeypot_mode }),
+      ...(input.scope_auto_approve === undefined ? {} : { scope_auto_approve: input.scope_auto_approve }),
       wall_clock_enabled: input.wall_clock_enabled ?? true,
       task_template_id: input.task_template_id ?? null,
       targets: input.targets ?? "",
@@ -1833,6 +1842,7 @@ export const api = {
       reader_enabled?: boolean;
       reader_visible?: boolean;
       sandbox_enabled?: boolean;
+      scope_auto_approve?: "" | "all" | "covered" | "off";
       honeypot_mode?: "off" | "standard" | "strict";
       wall_clock_enabled?: boolean;
       /** 三态同 report_template_id：键缺席=不动、null=清除、数字=绑定。 */

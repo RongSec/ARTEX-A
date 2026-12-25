@@ -42,6 +42,23 @@ func NormalizeScopeAutoApprove(raw string) string {
 	}
 }
 
+// NormalizeScopeAutoApproveOverride 归一化任务/项目级覆盖值。
+// 空串表示继承上层（任务→项目→系统全局）；未知值返回 ok=false 供 API 拒绝。
+func NormalizeScopeAutoApproveOverride(raw string) (value string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case ScopeAutoApproveAll:
+		return ScopeAutoApproveAll, true
+	case ScopeAutoApproveCovered:
+		return ScopeAutoApproveCovered, true
+	case ScopeAutoApproveOff:
+		return ScopeAutoApproveOff, true
+	default:
+		return "", false
+	}
+}
+
 // ScopeBaseline 是任务已声明基线的网络摘要：
 //   - 域名按同 root domain（eTLD+1）比较；
 //   - IP 只按已显式声明的 IP/CIDR 比较（单 IP 即 /32，不自动扩同 C 段）；

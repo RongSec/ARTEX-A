@@ -67,6 +67,7 @@ type TaskDTO struct {
 	ReaderVisible bool `json:"reader_visible"`
 	// 蜜罐对抗模式与任务级硬预算（v0.4.48）。
 	ScopeEnforce          bool   `json:"scope_enforce"`
+	ScopeAutoApprove      string `json:"scope_auto_approve"`
 	HoneypotMode          string `json:"honeypot_mode"`
 	SandboxEnabled        bool   `json:"sandbox_enabled"`
 	TimeoutSeconds        int    `json:"timeout_seconds"`
@@ -154,6 +155,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CoverageEnabled:       t.CoverageEnabled,
 		ReaderVisible:         lifecycle.ReaderVisible,
 		ScopeEnforce:          lifecycle.ScopeEnforce,
+		ScopeAutoApprove:      lifecycle.ScopeAutoApprove,
 		HoneypotMode:          lifecycle.HoneypotMode,
 		SandboxEnabled:        lifecycle.SandboxEnabled,
 		TimeoutSeconds:        lifecycle.TimeoutSeconds,

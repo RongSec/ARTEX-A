@@ -1257,8 +1257,9 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      // declared=1：只取任务创建时登记 + 人工新增的资产。测试资产是授权边界，
-      // 不是情报仓库——agent 运行期扫到的域名/接口不在这张表里（它们去资产 tab）。
+      // declared=1：创建时登记 + 人工新增 + 已批准范围自动纳入（source=scope）。
+      // 测试资产是授权边界，不是情报仓库——agent 运行期普通探测扫到的域名/接口
+      // 仍不在这张表里（去资产 tab）；但自动/人工批准进入测试范围的目标会写入这里。
       const r = await api.taskAssets(taskId, "", 200, 0, true);
       const next: TaskAssetRow[] = [];
       const ids: number[] = [];
@@ -1441,7 +1442,7 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
         <CardTitle className="flex items-center gap-2 text-base">
           <TargetIcon className="size-4 text-emerald-500" /> 测试资产
           <span className="text-muted-foreground text-xs font-normal">
-            （创建任务时登记，之后只有人工能改；执行者用 list_assets 读取）
+            （创建任务时登记、人工维护，已批准的范围扩张目标会自动纳入；执行者用 list_assets 读取）
           </span>
         </CardTitle>
       </CardHeader>
@@ -1560,7 +1561,7 @@ function TaskTestAssetsCard({ taskId }: { taskId: string }) {
               </Button>
             </div>
             <p className="text-muted-foreground text-xs">
-              左侧资产只在第一条凭据显示；同一资产多套账号密码点「添加凭据」，新增其他测试资产点下一行最左侧「添加资产」。凭据写入目标资产 auth，执行者用 list_assets 读取。
+              左侧资产只在第一条凭据显示；同一资产多套账号密码点「添加凭据」，新增其他测试资产点下一行最左侧「添加资产」。已批准的范围扩张目标（自动或人工审批）会自动写入本表并参与覆盖度/收官门禁；凭据写入目标资产 auth，执行者用 list_assets 读取。
             </p>
           </>
         )}

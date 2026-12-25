@@ -905,14 +905,15 @@ export default function HoneypotPage() {
               <div className="mb-3">
                 <h3 className="flex items-center gap-1.5 text-sm font-medium">
                   <ShieldCheckIcon className="size-4" />
-                  范围扩张审批策略（off 严格 / covered 基线内自动 / all 合法申请自动）
+                  范围扩张审批策略（系统全局默认；off 严格 / covered 基线内自动 / all 合法申请自动）
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                  基线 = 任务创建时输入和人工声明的范围：域名按同 root domain（eTLD+1，例如声明 a.example.com 则 *.example.com 都算基线内）；IP/CIDR 只按已显式声明的网段（单个 IP 即 /32，不会自动扩同 C 段 /24）。合法申请 = 通过防火墙校验的申请：完整域名/URL、拒绝裸公共后缀与公共基础设施域名、IPv4 不小于 /16、IPv6 不小于 /32；命中阅读者外部资产清单（foreign_hosts）的申请始终人工审批。pending 不进入 egress 白名单与覆盖度分母，批准后 30 秒内生效。
+                  此处是任务与项目都未单独设置时的系统全局默认策略；项目表单和任务详情（蜜罐对抗页）可分别设置项目级/任务级覆盖，优先级：任务 &gt; 项目 &gt; 全局。
+                  基线 = 任务创建时输入和人工声明的范围：域名按同 root domain（eTLD+1，例如声明 a.example.com 则 *.example.com 都算基线内）；IP/CIDR 只按已显式声明的网段（单个 IP 即 /32，不会自动扩同 C 段 /24）。合法申请 = 通过防火墙校验的申请：完整域名/URL、拒绝裸公共后缀与公共基础设施域名、IPv4 不小于 /16、IPv6 不小于 /32；命中阅读者外部资产清单（foreign_hosts）的申请始终人工审批。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标资产会写入任务「测试资产」，并立即进入范围。
                 </p>
               </div>
               <div className="max-w-xl space-y-1.5">
-                <Label htmlFor="pol-scope-auto-approve">范围扩张审批策略</Label>
+                <Label htmlFor="pol-scope-auto-approve">系统全局默认策略（任务/项目未覆盖时生效）</Label>
                 <NativeSelect
                   id="pol-scope-auto-approve"
                   value={policy.scope.auto_approve || "all"}

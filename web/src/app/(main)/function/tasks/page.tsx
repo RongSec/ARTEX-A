@@ -2964,8 +2964,9 @@ export function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [autoReport, setAutoReport] = React.useState(false); // R5: 完成后自动生成任务级报告;默认关
-  // r37：蜜罐命令对抗与运行时沙箱/egress 解耦，各管各的；三项默认值与项目继承。
-  const [honeypotMode, setHoneypotMode] = React.useState<"off" | "standard" | "strict">("off");
+  // r44：任务级范围扩张审批策略覆盖；留空继承所属项目/系统全局策略。
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "all" | "covered" | "off">("");
+  // r37：运行时沙箱/egress 与墙钟开关；默认值与项目继承。
   const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
   const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
@@ -3064,13 +3065,13 @@ export function CreateTaskSheet({
     const id = raw === UNCATEGORIZED_PROJECT_VALUE ? undefined : Number(raw);
     setProjectID(id);
     if (id === undefined) {
-      setHoneypotMode("off");
+      setScopeAutoApprove("");
       setSandboxEnabled(true);
       setWallClockEnabled(true);
       return;
     }
     const p = projects.find((x) => x.id === id);
-    setHoneypotMode((p?.honeypot_mode as "off" | "standard" | "strict") ?? "off");
+    setScopeAutoApprove("");
     setSandboxEnabled(p?.sandbox_enabled ?? true);
     setWallClockEnabled(p?.wall_clock_enabled ?? true);
     const tmplID = p?.task_template_id ?? null;
@@ -3153,7 +3154,9 @@ export function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         autoReport,
-        honeypotMode,
+        // r44 创建表单已移除过时的蜜罐对抗模式设置；新任务固定 off，任务详情仍可改。
+        honeypotMode: "off",
+        scopeAutoApprove,
         sandboxEnabled,
         wallClockEnabled,
         interceptRules: interceptRules
@@ -3185,6 +3188,7 @@ export function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setAutoReport(false);
+      setScopeAutoApprove("");
       setSandboxEnabled(true);
       setWallClockEnabled(true);
       setInterceptRules([]);
@@ -3458,19 +3462,23 @@ export function CreateTaskSheet({
 
             <div className="grid gap-3 rounded-lg border p-3">
               <div className="grid gap-2">
-                <Label className="text-sm">蜜罐对抗（命令层 guard）</Label>
-                <Select value={honeypotMode} onValueChange={(v) => setHoneypotMode(v as "off" | "standard" | "strict")}>
+                <Label className="text-sm">范围扩张审批策略</Label>
+                <Select
+                  value={scopeAutoApprove || "__inherit__"}
+                  onValueChange={(v) => setScopeAutoApprove(v === "__inherit__" ? "" : (v as "all" | "covered" | "off"))}
+                >
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="off">关闭（不启用蜜罐命令对抗）</SelectItem>
-                    <SelectItem value="standard">标准（蜜罐 guard + 墙钟/Token 硬预算）</SelectItem>
-                    <SelectItem value="strict">严格（蜜罐 guard 最严匹配）</SelectItem>
+                    <SelectItem value="__inherit__">跟随所属项目 / 系统全局策略（默认）</SelectItem>
+                    <SelectItem value="all">all · 所有合法申请自动批准</SelectItem>
+                    <SelectItem value="covered">covered · 仅基线内自动批准，超基线转人工</SelectItem>
+                    <SelectItem value="off">off · 严格范围，仅显式目标与人工批准</SelectItem>
                   </SelectContent>
                 </Select>
                 <p className="text-muted-foreground text-xs">
-                  只控制命令层蜜罐对抗 / honeyguard 与硬预算，与下面的沙箱、egress 各自独立、互不联动（可「关蜜罐 + 开沙箱」）。
+                  任务级覆盖：留空继承所属项目，项目未设置时跟随系统全局策略。自动或人工批准的范围目标都会写入任务「测试资产」；公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
                 </p>
               </div>
               <label className="flex items-center justify-between gap-3 text-sm">

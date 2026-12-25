@@ -148,7 +148,8 @@ func (s *Server) projectsBatchTasks(w http.ResponseWriter, r *http.Request) {
 	sandboxEnabled := proj.SandboxEnabled
 	wallClockEnabled := proj.WallClockEnabled
 	hp := s.loadHoneypotPolicy()
-	mode, sandboxEnabled, timeout := resolveTaskSecuritySettings(hp, proj.HoneypotMode, &sandboxEnabled, &wallClockEnabled, req.Common.TimeoutSeconds)
+	// r44 起创建/项目表单不再暴露过时的 honeypot_mode：新批量任务固定 off，沙箱/墙钟仍按项目开关。
+	mode, sandboxEnabled, timeout := resolveTaskSecuritySettings(hp, "off", &sandboxEnabled, &wallClockEnabled, req.Common.TimeoutSeconds)
 	for _, target := range targets {
 		desc := strings.TrimSpace(strings.ReplaceAll(descTmpl, "{target}", target))
 		if tpl != nil && strings.TrimSpace(tpl.PlannerGoal) != "" {

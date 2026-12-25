@@ -17,17 +17,19 @@ import (
 
 // projectSyncReq 是「编辑项目 → 同步」的完整表单（与新建项目同字段）。
 type projectSyncReq struct {
-	Name             string               `json:"name"`
-	Description      string               `json:"description"`
-	Owner            string               `json:"owner"`
-	Concurrency      int                  `json:"concurrency"`
-	ObserverEnabled  bool                 `json:"observer_enabled"`
-	ReaderEnabled    bool                 `json:"reader_enabled"`
-	ReaderVisible    bool                 `json:"reader_visible"`
-	ScopeEnforce     bool                 `json:"scope_enforce"`
-	SandboxEnabled   *bool                `json:"sandbox_enabled"`
-	HoneypotMode     string               `json:"honeypot_mode"`
-	WallClockEnabled *bool                `json:"wall_clock_enabled"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	Owner            string `json:"owner"`
+	Concurrency      int    `json:"concurrency"`
+	ObserverEnabled  bool   `json:"observer_enabled"`
+	ReaderEnabled    bool   `json:"reader_enabled"`
+	ReaderVisible    bool   `json:"reader_visible"`
+	ScopeEnforce     bool   `json:"scope_enforce"`
+	SandboxEnabled   *bool  `json:"sandbox_enabled"`
+	HoneypotMode     string `json:"honeypot_mode"`
+	WallClockEnabled *bool  `json:"wall_clock_enabled"`
+	// ScopeAutoApprove 项目级范围扩张审批策略覆盖；nil=键缺席保持原值，空串=清除继承全局。
+	ScopeAutoApprove *string              `json:"scope_auto_approve"`
 	AutoReport       bool                 `json:"auto_report"`
 	AutoReportTasks  bool                 `json:"auto_report_tasks"`
 	ReportTemplateID *int64               `json:"report_template_id"`
@@ -138,6 +140,15 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "honeypot_mode 仅支持 off/standard/strict")
 		return
 	}
+	var projectScopeAutoApprove *string
+	if req.ScopeAutoApprove != nil {
+		normalized, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
+		if !ok {
+			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			return
+		}
+		projectScopeAutoApprove = &normalized
+	}
 	patch := db.UpdateProjectPatch{
 		Name:                &req.Name,
 		Description:         &req.Description,
@@ -150,6 +161,7 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 		SandboxEnabled:      &sandboxEnabled,
 		HoneypotMode:        &projectHoneypotMode,
 		WallClockEnabled:    &wallClockEnabled,
+		ScopeAutoApprove:    projectScopeAutoApprove,
 		AutoReport:          &req.AutoReport,
 		AutoReportTasks:     &req.AutoReportTasks,
 		ReportTemplateID:    req.ReportTemplateID,
@@ -208,7 +220,7 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	// 之前 projectsSync 只把开关写进项目行，已有任务的 honeypot_mode/timeout_seconds/
 	// scope_enforce 保持旧值，导致同步后任务详情「蜜罐对抗」页仍是旧配置。任务级仍可在
 	// 同步之后单独覆盖，直到下一次项目同步重新按项目开关下发。
-	if hpSynced, hpErr := s.syncProjectHoneypotToTasks(pid, req.ScopeEnforce, sandboxEnabled, projectHoneypotMode, wallClockEnabled); hpErr != nil {
+	if hpSynced, hpErr := s.syncProjectHoneypotToTasks(pid, req.ScopeEnforce, sandboxEnabled, wallClockEnabled); hpErr != nil {
 		log.Printf("[project-sync] project %d 蜜罐对抗设置同步失败: %v", pid, hpErr)
 	} else if hpSynced > 0 {
 		resp["honeypot_synced"] = hpSynced
@@ -326,25 +338,24 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, resp)
 }
 
-// syncProjectHoneypotToTasks 把项目级蜜罐对抗/沙箱/墙钟开关分别下发到项目下所有未删除任务
-// （r37 解耦后三项各管各的，不再用沙箱开关推导 honeypot_mode）：
-//   - 蜜罐模式：直接按项目 honeypot_mode（off/standard/strict）覆盖；
+// syncProjectHoneypotToTasks 把项目级沙箱/墙钟/范围硬边界开关分别下发到项目下所有未删除任务
+// （r37 解耦后各管各的；r44 起创建/项目表单移除过时的 honeypot_mode 设置，项目同步
+// 不再改写任务级 honeypot_mode，任务蜜罐对抗页仍可单独设置）：
 //   - 沙箱：直接按项目 sandbox_enabled 覆盖任务 sandbox_enabled；
 //   - 墙钟：项目关 → timeout_seconds=0；项目开 → 原有自定义秒数保留，原 0 的任务
 //     补全局默认墙钟预算（全局总开关/墙钟策略关闭或默认值<=0 时保持 0）；
 //   - 范围硬边界：项目 scope_enforce 直接覆盖任务 scope_enforce（历史字段，不参与 egress 判定）。
 //
 // 只更新有变化的行，并同步 Manager 内存快照。
-func (s *Server) syncProjectHoneypotToTasks(pid int64, scopeEnforce, sandboxEnabled bool, honeypotMode string, wallClockEnabled bool) (int, error) {
+func (s *Server) syncProjectHoneypotToTasks(pid int64, scopeEnforce, sandboxEnabled bool, wallClockEnabled bool) (int, error) {
 	rows, err := s.m.PG().Query(`
-SELECT id, COALESCE(honeypot_mode,'off'), COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(scope_enforce,false), COALESCE(timeout_seconds,0)
+SELECT id, COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(scope_enforce,false), COALESCE(timeout_seconds,0)
 FROM tasks WHERE project_id=$1 AND deleted_at IS NULL`, pid)
 	if err != nil {
 		return 0, err
 	}
 	type row struct {
 		id      int64
-		mode    string
 		sandbox bool
 		scope   bool
 		timeout int
@@ -352,7 +363,7 @@ FROM tasks WHERE project_id=$1 AND deleted_at IS NULL`, pid)
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.mode, &r.sandbox, &r.scope, &r.timeout); err != nil {
+		if err := rows.Scan(&r.id, &r.sandbox, &r.scope, &r.timeout); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
@@ -371,10 +382,6 @@ FROM tasks WHERE project_id=$1 AND deleted_at IS NULL`, pid)
 	}
 	updated := 0
 	for _, old := range list {
-		newMode := strings.ToLower(strings.TrimSpace(honeypotMode))
-		if newMode != "off" && newMode != "standard" && newMode != "strict" {
-			newMode = "off"
-		}
 		newSandbox := sandboxEnabled
 		newTimeout := old.timeout
 		if !wallClockEnabled {
@@ -382,18 +389,17 @@ FROM tasks WHERE project_id=$1 AND deleted_at IS NULL`, pid)
 		} else if newTimeout == 0 && defaultWall > 0 {
 			newTimeout = defaultWall
 		}
-		if newMode == old.mode && newSandbox == old.sandbox && newTimeout == old.timeout && scopeEnforce == old.scope {
+		if newSandbox == old.sandbox && newTimeout == old.timeout && scopeEnforce == old.scope {
 			continue
 		}
-		modeVal, sandboxVal, timeoutVal, scopeVal := newMode, newSandbox, newTimeout, scopeEnforce
+		sandboxVal, timeoutVal, scopeVal := newSandbox, newTimeout, scopeEnforce
 		patch := db.TaskBudgetPatch{
-			HoneypotMode:   &modeVal,
 			SandboxEnabled: &sandboxVal,
 			TimeoutSeconds: &timeoutVal,
 			ScopeEnforce:   &scopeVal,
 		}
 		if _, err := s.m.PG().UpdateTaskBudget(old.id, patch); err != nil {
-			log.Printf("[project-sync] task %d 蜜罐设置同步失败: %v", old.id, err)
+			log.Printf("[project-sync] task %d 沙箱/墙钟设置同步失败: %v", old.id, err)
 			continue
 		}
 		s.m.ApplyTaskBudgetPatch(strconv.FormatInt(old.id, 10), patch)
@@ -440,12 +446,9 @@ func (s *Server) syncProjectTaskSet(pid int64, added, removed []string, req proj
 	if req.WallClockEnabled != nil {
 		wallClockEnabled = *req.WallClockEnabled
 	}
-	honeypotMode := strings.ToLower(strings.TrimSpace(req.HoneypotMode))
-	if honeypotMode == "" {
-		honeypotMode = proj.HoneypotMode
-	}
+	// r44 起创建/项目表单不再暴露过时的 honeypot_mode：新任务固定 off，沙箱/墙钟仍按项目开关。
 	hp := s.loadHoneypotPolicy()
-	mode, sandboxInherited, timeout := resolveTaskSecuritySettings(hp, honeypotMode, &sandboxEnabled, &wallClockEnabled, 0)
+	mode, sandboxInherited, timeout := resolveTaskSecuritySettings(hp, "off", &sandboxEnabled, &wallClockEnabled, 0)
 	for _, target := range added {
 		if existing[strings.ToLower(target)] {
 			continue

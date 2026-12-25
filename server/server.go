@@ -1835,8 +1835,10 @@ type createTaskReq struct {
 	Targets []string `json:"targets,omitempty"`
 	// 蜜罐对抗模式与任务级硬预算（可选；省略由蜜罐页统一批量设置）。
 	// scope_enforce 是任务级范围硬边界开关；nil=未显式传，按蜜罐模式/项目默认推导。
-	ScopeEnforce *bool  `json:"scope_enforce,omitempty"`
-	HoneypotMode string `json:"honeypot_mode,omitempty"`
+	ScopeEnforce *bool `json:"scope_enforce,omitempty"`
+	// ScopeAutoApprove 任务级范围扩张审批策略（all/covered/off）；留空继承项目/全局。
+	ScopeAutoApprove string `json:"scope_auto_approve,omitempty"`
+	HoneypotMode     string `json:"honeypot_mode,omitempty"`
 	// SandboxEnabled/WallClockEnabled 是创建表单的「沙箱」「墙钟」开关：
 	// 默认打开并按蜜罐对抗全局参数执行；nil 保留旧 API 兼容语义。
 	SandboxEnabled   *bool `json:"sandbox_enabled,omitempty"`
@@ -1857,6 +1859,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "未命名任务"
 	}
+	scopeAutoApprove, scopePolicyOK := db.NormalizeScopeAutoApproveOverride(req.ScopeAutoApprove)
+	if !scopePolicyOK {
+		writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+		return
+	}
+	req.ScopeAutoApprove = scopeAutoApprove
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
@@ -1957,11 +1965,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID, ProjectID: projectID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		AutoReport:      req.AutoReport,
-		InterceptRules:  interceptRules,
-		ScopeEnforce:    &scopeEnforce,
-		HoneypotMode:    req.HoneypotMode, SandboxEnabled: &sandboxEnabled, MaxTotalTokens: req.MaxTotalTokens,
+		CoverageEnabled:  req.CoverageEnabled,
+		AutoReport:       req.AutoReport,
+		InterceptRules:   interceptRules,
+		ScopeEnforce:     &scopeEnforce,
+		ScopeAutoApprove: req.ScopeAutoApprove,
+		HoneypotMode:     req.HoneypotMode, SandboxEnabled: &sandboxEnabled, MaxTotalTokens: req.MaxTotalTokens,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {

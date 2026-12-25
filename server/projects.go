@@ -138,8 +138,11 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		// 跟随蜜罐对抗全局参数。
 		SandboxEnabled *bool `json:"sandbox_enabled"`
 		// HoneypotMode 项目级蜜罐命令对抗开关（off/standard/strict），与沙箱独立。
+		// 仅保留后端兼容；创建/项目表单已移除该设置，新项目默认 off。
 		HoneypotMode     string `json:"honeypot_mode"`
 		WallClockEnabled *bool  `json:"wall_clock_enabled"`
+		// ScopeAutoApprove 项目级范围扩张审批策略覆盖；空串=继承系统全局策略。
+		ScopeAutoApprove string `json:"scope_auto_approve"`
 		// TaskTemplateID 项目默认任务模板；0/null=不预设。校验存在性后落库。
 		TaskTemplateID *int64 `json:"task_template_id"`
 		// Targets/Credentials 项目默认测试资产（原始文本）与凭据行；批量下发
@@ -158,6 +161,12 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "项目名不能为空")
 		return
 	}
+	scopeAutoApprove, scopePolicyOK := db.NormalizeScopeAutoApproveOverride(req.ScopeAutoApprove)
+	if !scopePolicyOK {
+		writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+		return
+	}
+	req.ScopeAutoApprove = scopeAutoApprove
 	// 模板存在性校验（仿 reportgen.go:331-340）：传了 >0 就必须是真的模板行；
 	// 0/null 视为不绑定。
 	if req.ReportTemplateID != nil && *req.ReportTemplateID > 0 {
@@ -196,6 +205,7 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 		SandboxEnabled:   req.SandboxEnabled,
 		HoneypotMode:     req.HoneypotMode,
 		WallClockEnabled: req.WallClockEnabled,
+		ScopeAutoApprove: req.ScopeAutoApprove,
 		TaskTemplateID:   req.TaskTemplateID,
 		Targets:          req.Targets,
 		Credentials:      req.Credentials,
@@ -582,6 +592,19 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.HoneypotMode = &mode
+	}
+	if v, has := raw["scope_auto_approve"]; has {
+		var policy string
+		if err := json.Unmarshal(v, &policy); err != nil {
+			writeErr(w, 400, "scope_auto_approve 须为字符串")
+			return
+		}
+		normalized, ok := db.NormalizeScopeAutoApproveOverride(policy)
+		if !ok {
+			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			return
+		}
+		patch.ScopeAutoApprove = &normalized
 	}
 	if v, has := raw["wall_clock_enabled"]; has {
 		var b bool

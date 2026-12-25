@@ -708,7 +708,6 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 	return out, total, rows.Err()
 }
 
-
 // ---------------------------------------------------------------------------
 // Approved scope → concrete asset materialization and scope-gap detection
 // (aligned with Pojun's RegisterTaskAssetScopes: an approved scope must become
@@ -778,17 +777,8 @@ ORDER BY id LIMIT 1`,
 		}
 		ts.ID = id
 	}
-	var exists bool
-	if err := s.scopeQueryRow(`SELECT EXISTS(
-		SELECT 1 FROM assets a
-		JOIN task_scope ts ON ts.id=$1 AND ts.task_id=$2
-		WHERE `+taskScopeAssetMatchSQL+`
-	)`, ts.ID, taskID).Scan(&exists); err != nil {
-		return 0, err
-	}
-	if exists {
-		return 0, nil
-	}
+	var assetID int64
+	var err error
 	switch ts.Kind {
 	case "service", "url":
 		raw := normalizeURL(strings.TrimSpace(ts.Value))
@@ -806,26 +796,24 @@ ORDER BY id LIMIT 1`,
 		if scheme == "http" || scheme == "https" {
 			// Do not pass IP here: UpsertHTTPService would record the scope-declared
 			// port as an open port on the IP asset before any probe confirms it.
-			return s.UpsertHTTPService(UpsertHTTPServiceReq{URL: raw, TaskID: taskID})
+			assetID, err = s.UpsertHTTPService(UpsertHTTPServiceReq{URL: raw, TaskID: taskID})
+		} else if scheme != "" {
+			assetID, err = s.UpsertOtherService(UpsertOtherServiceReq{
+				Domain: host, Port: port, ServiceName: scheme, URL: raw, TaskID: taskID,
+			})
 		}
-		if scheme == "" {
-			return 0, nil
-		}
-		return s.UpsertOtherService(UpsertOtherServiceReq{
-			Domain: host, Port: port, ServiceName: scheme, URL: raw, TaskID: taskID,
-		})
 	case "root_domain":
 		domain := DomainKey(ts.Domain)
 		if domain == "" {
 			return 0, nil
 		}
-		return s.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskID})
+		assetID, err = s.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskID})
 	case "subdomain":
 		domain := DomainKey(ts.Domain)
 		if domain == "" {
 			return 0, nil
 		}
-		return s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+		assetID, err = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
 	case "ip":
 		ip := strings.TrimSpace(ts.Net)
 		if i := strings.IndexByte(ip, '/'); i >= 0 {
@@ -837,9 +825,49 @@ ORDER BY id LIMIT 1`,
 		if net.ParseIP(ip) == nil {
 			return 0, nil
 		}
-		return s.UpsertIP(UpsertIPReq{IP: ip, TaskID: taskID})
+		assetID, err = s.UpsertIP(UpsertIPReq{IP: ip, TaskID: taskID})
 	}
-	return 0, nil
+	if err != nil || assetID <= 0 {
+		return 0, err
+	}
+	// Make the approved scope target visible in the task's "测试资产" card:
+	// attach the concrete asset to the task and mark the link source='scope'.
+	// Existing task/manual/scope links are left untouched (idempotent); generic
+	// system/agent links are upgraded so approved auto/manual scope targets show
+	// up here just like planner add_task_scope additions in Pojun.
+	var linked bool
+	var source string
+	err = s.scopeQueryRow(`SELECT $2 = ANY(a.task_ids), COALESCE(l.source,'')
+FROM assets a
+LEFT JOIN task_asset_links l ON l.task_id=$2 AND l.asset_id=a.id
+WHERE a.id=$1`, assetID, taskID).Scan(&linked, &source)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if linked && (source == "task" || source == "manual" || source == scopeTaskAssetSource) {
+		return 0, nil
+	}
+	if !linked {
+		if _, err := s.scopeExec(`UPDATE assets
+SET task_ids = CASE WHEN $1 = ANY(task_ids) THEN task_ids ELSE array_append(task_ids, $1) END
+WHERE id=$2`, taskID, assetID); err != nil {
+			return 0, err
+		}
+	}
+	if err := s.SetTaskAssetSource(taskID, assetID, scopeTaskAssetSource, scopeTaskAssetSummary, nil); err != nil {
+		return 0, err
+	}
+	return assetID, nil
+}
+
+func (s *AssetStore) scopeExec(query string, args ...any) (sql.Result, error) {
+	if s.tx != nil {
+		return s.tx.Exec(query, args...)
+	}
+	return s.db.Exec(query, args...)
 }
 
 // ListApprovedScopeGaps returns explicitly approved scopes (source agent/manual)
