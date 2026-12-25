@@ -269,14 +269,14 @@ type TaskStatusFilter = TaskStatus | "contained" | "all";
 // 统一用这个哨兵值,提交时再翻译成后端的 null。
 const UNCATEGORIZED_VALUE = "uncategorized";
 
-// 可暂停 = 非终态且未暂停,与后端 applyTaskControlWithCause 的门控一致
-// (done/failed/timeout 为终态);paused 才可继续。行内按钮与批量控制共用此判断,
+// 可暂停 = 非终态且未暂停；paused 或 timeout 可继续（timeout 需要后端确认
+// 仍有 open 目标/open/running 意图才会真正复活）。行内按钮与批量控制共用此判断,
 // 两边不会出现一个可点、另一个不可点的分歧。
 const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
 const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout"]);
 
 function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
-  if (status === "paused") return "resume";
+  if (status === "paused" || status === "timeout") return "resume";
   if (PAUSABLE_STATUSES.has(status)) return "pause";
   return null;
 }

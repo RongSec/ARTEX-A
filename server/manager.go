@@ -1784,6 +1784,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.Paused = false
+			state.Queued = false
+			state.QueuedAt = 0
 			if state.CompletedAt == 0 {
 				state.CompletedAt = time.Now().Unix()
 			}
@@ -1814,6 +1817,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 			// Mirror the DB's completed_at stamp on the live handle so the DTO shows
 			// the finish time without a reload (terminal -> stamp once; else clear).
 			if pgdb.IsTerminal(status) {
+				state.Paused = false
+				state.Queued = false
+				state.QueuedAt = 0
 				if state.CompletedAt == 0 {
 					state.CompletedAt = time.Now().Unix()
 				}

@@ -267,6 +267,43 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 	}
 }
 
+func TestTimeoutTaskResumeChecksResumableWorkAndRevives(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	task, err := m.CreateTask("timed out resume", "continue unfinished work", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	if err := m.SetTaskStatus(task.ID, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	s := newAdmissionTestServer(m, nil)
+
+	// 无 open 目标、无 open/running 意图：不能假复活，否则 goalless 分支会立即落 done。
+	if _, err := s.applyTaskControl(task, "resume"); err == nil {
+		t.Fatal("timeout task without resumable work must reject resume")
+	}
+
+	if _, err := task.Store.AddIntent(map[string]any{"summary": "leftover work"}, 10, nil, "human"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.applyTaskControl(task, "resume")
+	if err != nil {
+		t.Fatalf("timeout task with open intent should resume: %v", err)
+	}
+	if res.Status != "running" {
+		t.Fatalf("resume returned status %q, want running", res.Status)
+	}
+	state := task.lifecycleSnapshot()
+	if state.Status != "running" || state.Paused || state.Queued {
+		t.Fatalf("timeout task not cleanly revived: %+v", state)
+	}
+}
+
 func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

@@ -94,6 +94,10 @@ function statusText(t: Task): string {
   if (isTaskContained(t)) return "已遏制";
   // 待发车：从未跑过（first_run_at=0）且被置停 —— 与「跑过再暂停」区分开。
   if (t.status === "queued_departure") return "待发车";
+  // 终态优先于残留 paused 标记：任务可能在暂停期间到墙钟截止线而被收尾，状态就是超时/完成/失败。
+  if (t.status === "done" || t.status === "failed" || t.status === "timeout") {
+    return STATUS_LABEL[t.status] ?? t.status;
+  }
   if (t.queued) return "排队";
   if (t.paused) return "已暂停";
   return STATUS_LABEL[t.status] ?? t.status;
@@ -755,15 +759,15 @@ export function ProjectTaskTree({
                                 <ExternalLinkIcon className="size-4" />
                               </Link>
                             </Button>
-                            {(t.status === "running" || t.paused || t.queued) && t.status !== "queued_departure" ? (
+                            {(t.status === "running" || t.queued || t.status === "timeout" || (t.paused && t.status !== "done" && t.status !== "failed")) && t.status !== "queued_departure" ? (
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                aria-label={t.paused ? "继续任务" : "暂停任务"}
+                                aria-label={t.status === "timeout" || t.paused ? "继续任务" : "暂停任务"}
                                 disabled={busyTask === t.id}
-                                onClick={() => void controlTask(t, t.paused ? "resume" : "pause")}
+                                onClick={() => void controlTask(t, t.status === "timeout" || t.paused ? "resume" : "pause")}
                               >
-                                {t.paused ? <PlayIcon className="size-4" /> : <PauseIcon className="size-4" />}
+                                {t.status === "timeout" || t.paused ? <PlayIcon className="size-4" /> : <PauseIcon className="size-4" />}
                               </Button>
                             ) : null}
                             {t.queued || t.status === "queued_departure" ? (

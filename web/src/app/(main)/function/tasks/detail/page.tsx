@@ -290,12 +290,12 @@ function TaskDetailInner() {
   }, [load]);
 
   async function togglePause() {
-    if (task && ["done", "failed", "timeout"].includes(task.status)) return;
-    const next = !paused;
+    if (!task || task.status === "done" || task.status === "failed") return;
+    const shouldResume = task.status === "timeout" || paused;
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
-      setPaused(next);
-      toast.success(next ? "已暂停探索" : "已恢复探索");
+      await api.controlTask(id, shouldResume ? "resume" : "pause");
+      setPaused(!shouldResume);
+      toast.success(shouldResume ? "已恢复探索" : "已暂停探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
     }
@@ -348,6 +348,7 @@ function TaskDetailInner() {
 
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const resumableTimeout = task.status === "timeout";
   const contained = isTaskContained(task);
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
@@ -359,7 +360,11 @@ function TaskDetailInner() {
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
   let controlLabel = "暂停";
-  if (terminal) {
+  if (resumableTimeout) {
+    controlVariant = "default";
+    controlIcon = <PlayIcon data-icon="inline-start" />;
+    controlLabel = "继续";
+  } else if (terminal) {
     controlVariant = "secondary";
     controlIcon = <CheckIcon data-icon="inline-start" />;
     controlLabel = completed ? "已完成" : "已结束";
@@ -457,7 +462,7 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
-          <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
+          <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal && !resumableTimeout}>
             {controlIcon}
             {controlLabel}
           </Button>

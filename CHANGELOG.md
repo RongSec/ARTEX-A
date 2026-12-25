@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### r42：超时终态可继续（按剩余可执行工作判定）+ 终态清理残留 paused
+- 新增 `ExplorationStore.HasResumableWork`：存在 open 目标或 open/running 意图才认为有继续执行空间。
+- 任务控制 `resume` 支持 `status=timeout`：有可执行工作则走 `admitTask` 复活（重置首跑时间/deadline 与 timeout 收尾标记）；无剩余工作返回明确错误，不假复活。
+- 终态写入（`SetStatus` / `SetTerminalStatusGuarded` / Manager 内存同步）清理残留 `paused`/`queued`，避免超时任务显示成“已暂停”。
+- 任务列表、项目任务树、任务详情页对 timeout 任务显示“继续”按钮并调用 resume；状态徽标优先显示终态而非残留 paused。
+
 ### r41：修复预算豁免未跳过墙钟超时
 - `Engine.taskDeadline` 在 `budget_exempt=true` 时返回 0，使 deadline coordinator 不再触发墙钟收尾；`startDeadlineCoordinator` 保持轮询，取消豁免后自动恢复原 deadline。
 - 蜜罐预算概览 API 对豁免任务返回 `effective.timeout_seconds=0`、`effective.max_total_tokens=0`，与页面“不限（预算豁免）”和任务详情说明一致。

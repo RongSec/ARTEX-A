@@ -195,14 +195,32 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 				return out, fmt.Errorf("所属项目已暂停，无法继续任务（先恢复项目）")
 			}
 		}
-		// 2026-12-14 修复：项目暂停/继续后，引擎的 planner/worker session 可能
-		// 已被关闭（重启、或长时间暂停），此时 admitTaskWhen 里 ReadyFor(t)=false
-		// 会判 shouldQueue=true，把「继续」变成「重新入队」——用户看到任务停在
-		// 排队、且因为并发槽占满再也不启动。先 Run 把 session 建起来再准入。
-		// 但待发车首启（bootstrap）不能先 Run：空图会被 goalless 分支抢先落 done，
-		// 必须由 startTaskEngine 先做第 0 轮目标拆解再启动引擎。
-		s.prepareResumeAdmission(t)
-		queued, err := s.admitPausedTask(t)
+		// 被墙钟超时结束的任务属于可赦免终态：预算豁免或重新设置限制后，只要
+		// 图里还有 open 目标或 open/running 意图，点击继续就直接走 revive 路径，
+		// 由 admitTask 重置首跑时间/deadline 并清掉 timeout 收尾标记；没有剩余
+		// 工作则不假复活，避免拉起后立刻又被 goalless 分支落 done。
+		lifecycle := t.lifecycleSnapshot()
+		var queued bool
+		var err error
+		if lifecycle.Status == "timeout" {
+			hasWork, werr := t.Store.HasResumableWork()
+			if werr != nil {
+				return out, werr
+			}
+			if !hasWork {
+				return out, fmt.Errorf("任务已没有可继续执行的目标或意图")
+			}
+			queued, err = s.admitTask(t, "resume")
+		} else {
+			// 2026-12-14 修复：项目暂停/继续后，引擎的 planner/worker session 可能
+			// 已被关闭（重启、或长时间暂停），此时 admitTaskWhen 里 ReadyFor(t)=false
+			// 会判 shouldQueue=true，把「继续」变成「重新入队」——用户看到任务停在
+			// 排队、且因为并发槽占满再也不启动。先 Run 把 session 建起来再准入。
+			// 但待发车首启（bootstrap）不能先 Run：空图会被 goalless 分支抢先落 done，
+			// 必须由 startTaskEngine 先做第 0 轮目标拆解再启动引擎。
+			s.prepareResumeAdmission(t)
+			queued, err = s.admitPausedTask(t)
+		}
 		if err != nil {
 			return out, err
 		}

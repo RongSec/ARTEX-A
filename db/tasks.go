@@ -603,7 +603,10 @@ func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
+       paused = CASE WHEN $1 IN ('done','failed','timeout') THEN false ELSE paused END,
+       queued = CASE WHEN $1 IN ('done','failed','timeout') THEN false ELSE queued END,
+       queued_at = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE queued_at END
  WHERE id = $2`, status, id)
 	return err
 }
@@ -616,7 +619,10 @@ func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err er
 	res, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = COALESCE(completed_at, now())
+       completed_at = COALESCE(completed_at, now()),
+       paused = false,
+       queued = false,
+       queued_at = NULL
  WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
 	if err != nil {
 		return false, err
