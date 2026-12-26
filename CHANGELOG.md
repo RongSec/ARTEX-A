@@ -2,6 +2,13 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.51] - 2026-12-26
+
+### r46b：修复正式镜像构建时基础底座外部 apt 源导致失败
+- **问题**：v0.4.50 在应用 Dockerfile 增加 `apt-get install bubblewrap` 后，GitHub Actions 多架构镜像构建在 arm64 QEMU 阶段失败：底座内置的 metasploit apt 外部源 InRelease 校验报 `provides only weak security information`，导致 `apt-get update` 退出 100，DockerHub 未生成 v0.4.50 镜像。
+- **修复**：应用镜像安装 bubblewrap 时只读取底座 `/etc/apt/sources.list.d/debian.sources`（隔离到临时 apt 源目录，不修改镜像原有源配置），避免触发 metasploit/nodesource 外部源；安装后清理 apt lists 并校验 `bwrap --version`。
+- **发布**：v0.4.51 为包含完整修复的正式版本；DockerHub 推送 `v0.4.51` 与 `latest`，生产验证镜像内 bwrap 与容器沙箱探针通过后切换。
+
 ## [v0.4.50] - 2026-12-26
 
 ### r46：正式发布镜像内置 bubblewrap 运行时（修复沙箱不可用）

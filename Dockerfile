@@ -24,10 +24,14 @@ ARG TARGETARCH
 COPY --chmod=0755 dist/${TARGETARCH}/artex /app/artex
 # 运行时隔离沙箱 fail-closed 依赖 bubblewrap；底座 20261209 未内置，在应用层显式安装，
 # 保证 amd64/arm64 正式发布镜像都带 /usr/bin/bwrap，避免 planner/worker 因缺少运行时整体 blocked。
+# 仅使用 Debian 主源更新，绕过底座的 metasploit/nodesource 外部源（arm64 QEMU 下其 InRelease 会导致 apt 失败）。
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends bubblewrap; \
-    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /tmp/apt-src; \
+    cp /etc/apt/sources.list.d/debian.sources /tmp/apt-src/debian.sources; \
+    : > /tmp/apt-src/sources.list; \
+    apt-get -o Dir::Etc::sourcelist=/tmp/apt-src/sources.list -o Dir::Etc::sourceparts=/tmp/apt-src update; \
+    apt-get -o Dir::Etc::sourcelist=/tmp/apt-src/sources.list -o Dir::Etc::sourceparts=/tmp/apt-src install -y --no-install-recommends bubblewrap; \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-src; \
     bwrap --version
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起。
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
