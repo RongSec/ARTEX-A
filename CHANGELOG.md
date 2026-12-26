@@ -2,6 +2,13 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.50] - 2026-12-26
+
+### r46：正式发布镜像内置 bubblewrap 运行时（修复沙箱不可用）
+- **问题**：v0.4.49 正式发布镜像基于底座 `rongsec/artex-base:20261209`，底座未内置 `bubblewrap`，导致启用运行时沙箱的任务在部署后 planner 报 `runtime sandbox enabled but unavailable: bwrap runtime not found (install bubblewrap)`、worker 意图批量 blocked。
+- **修复**：应用 `Dockerfile` 在拷贝二进制后显式 `apt-get install bubblewrap` 并执行 `bwrap --version` 校验，确保 amd64/arm64 正式镜像均内置 `/usr/bin/bwrap`，保持容器内沙箱 fail-closed 语义不变；生产先回滚到已验证的 r45 镜像，待 v0.4.50 镜像线上验证通过后再切换。
+- **预防**：发布流程部署前增加镜像内 `bwrap` 存在性检查；部署后核验容器沙箱探针与 planner/worker 无 `runtime sandbox ... unavailable` 报错。
+
 ## [v0.4.49] - 2026-12-26
 
 ### r45：egress 两源模型 + standard/strict 范围策略 + egress 事件聚合 + task-intel 异步增强

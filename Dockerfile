@@ -22,6 +22,13 @@ ARG TARGETARCH
 
 # 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
 COPY --chmod=0755 dist/${TARGETARCH}/artex /app/artex
+# 运行时隔离沙箱 fail-closed 依赖 bubblewrap；底座 20261209 未内置，在应用层显式安装，
+# 保证 amd64/arm64 正式发布镜像都带 /usr/bin/bwrap，避免 planner/worker 因缺少运行时整体 blocked。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends bubblewrap; \
+    rm -rf /var/lib/apt/lists/*; \
+    bwrap --version
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起。
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
