@@ -62,9 +62,9 @@ type HoneypotRetryConfig struct {
 // itself and fail-closed behavior are fixed baseline items; only the approval
 // auto-approve switch is configurable.
 type HoneypotScopeConfig struct {
-	// AutoApprove 控制 add_task_scope 的审批策略（r37）：
-	// all=所有合法 Agent 申请直接 approved；covered=仅基线覆盖自动批准，超基线 pending；
-	// off=Agent 申请一律 pending（worker 自动登记的基线内精确范围不受影响）。
+	// AutoApprove 控制范围扩张审批策略（r45）：
+	// standard=标准（基线内自动扩张：域名到根域、IPv4 单 IP 到 /24、CIDR 原样），
+	// strict=严格（仅给定域名/当前 IP，CIDR 原样）；两种策略下显式端口只允许 host:port。
 	AutoApprove string `json:"auto_approve"`
 	// AutoApproveBaseline 是旧版占位字段，保留兼容读取，不再参与判定。
 	AutoApproveBaseline  bool `json:"auto_approve_baseline,omitempty"`
@@ -99,9 +99,9 @@ type HoneypotPolicy struct {
 	Scope            HoneypotScopeConfig   `json:"scope"`
 	Circuit          HoneypotCircuitConfig `json:"circuit"`
 	Sandbox          HoneypotSandboxConfig `json:"sandbox"`
-	// NetworkEgressExtraAllowlist 是 egress 白名单之外的公共外网域名白名单
-	// （逗号/换行分隔，如漏洞情报要访问的 github.com、nvd.nist.gov）。这些域名
-	// 及其双 DNS 解析 IP 允许从沙箱访问（默认只放 80/443；带 :port 可显式写端口）。
+	// NetworkEgressExtraAllowlist 是 egress 的预设公共白名单（对齐 Pojun
+	// base-domains，逗号/换行分隔，如 pypi.org、github.com、nvd.nist.gov）。
+	// 裸域名按域名后缀（本域及子域）全端口放行；显式 host:port 才限制端口。
 	NetworkEgressExtraAllowlist string `json:"network_egress_extra_allowlist"`
 	UpdatedAt                   string `json:"updated_at,omitempty"`
 }
@@ -177,7 +177,7 @@ func defaultHoneypotPolicy() HoneypotPolicy {
 			Methods:              []string{"GET", "HEAD"},
 			HostCooldownSeconds:  600,
 		},
-		Scope: HoneypotScopeConfig{AutoApprove: db.ScopeAutoApproveAll, MaxViolations: 3, PauseOnMaxViolations: true},
+		Scope: HoneypotScopeConfig{AutoApprove: db.ScopeAutoApproveStandard, MaxViolations: 3, PauseOnMaxViolations: true},
 		Circuit: HoneypotCircuitConfig{
 			Enabled:                 true,
 			WindowSeconds:           900,
@@ -745,7 +745,7 @@ func (s *Server) honeypotTasksBatch(w http.ResponseWriter, r *http.Request) {
 		if req.ScopeAutoApprove != nil {
 			v, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
 			if !ok {
-				writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+				writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 				return
 			}
 			patch.ScopeAutoApprove = &v
@@ -872,7 +872,7 @@ func (s *Server) honeypotTaskBudget(w http.ResponseWriter, r *http.Request) {
 	if req.ScopeAutoApprove != nil {
 		v, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
 		if !ok {
-			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 			return
 		}
 		patch.ScopeAutoApprove = &v
@@ -1013,7 +1013,7 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		if err != nil {
 			return guard.ScopeAllowlist{}, false, err
 		}
-		if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 {
+		if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 && len(allow.HostPorts) == 0 {
 			return guard.ScopeAllowlist{}, false, fmt.Errorf("approved scope is empty")
 		}
 		return allow, true, nil
@@ -1070,35 +1070,26 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		}
 		if useFinding && findingID > 0 && s.m.assets != nil {
 			// 原任务已删除/没有任务级范围记录时退回漏洞关联资产（findings.asset_ids
-			// 持久存在），仍只采信资产自身的域名/IP/URL 与公共白名单。
+			// 持久存在），仍按当前生效范围策略展开并合并公共白名单。
 			if f, err := s.m.pg.GetFinding(findingID); err == nil && f != nil && len(f.AssetIDs) > 0 {
 				assets, aerr := s.m.assets.GetByIDs(f.AssetIDs)
 				if aerr != nil {
 					return guard.ScopeAllowlist{}, false, aerr
 				}
-				allow = guard.ScopeAllowlist{HostPorts: map[string][]int{}}
+				pol := resolver.autoApprovePolicy(taskID)
+				rs := db.ScopeRuleSet{HostPorts: map[string][]int{}}
 				for _, a := range assets {
 					if a == nil {
 						continue
 					}
-					if a.Type == "root_domain" && a.Domain != "" {
-						allow.RootDomains = append(allow.RootDomains, a.Domain)
-					} else if a.Domain != "" {
-						allow.Hosts = append(allow.Hosts, a.Domain)
-					}
-					if a.IP != "" {
-						allow.Hosts = append(allow.Hosts, a.IP)
-					}
-					if a.URL != "" {
-						allow.Hosts = append(allow.Hosts, a.URL)
-						addScopeURLPorts(&allow, a.URL)
-					}
+					rs.AddAsset(pol, a.Type, a.Domain, a.URL, a.IP)
 				}
+				allow = scopeRuleSetToAllowlist(rs)
 				applyExtraEgressAllowlist(&allow, p.NetworkEgressExtraAllowlist)
-				finalizeAllowedScope(ctx, nil, &allow)
+				finalizeAllowedScope(ctx, &allow)
 			}
 		}
-		if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 {
+		if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 && len(allow.HostPorts) == 0 {
 			return guard.ScopeAllowlist{}, false, fmt.Errorf("approved scope is empty")
 		}
 		return allow, true, nil
@@ -1114,14 +1105,37 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		host, _ := meta["host"].(string)
 		port := meta["port"]
 		reason, _ := meta["reason"].(string)
+		count := int64(1)
+		if c, ok := meta["count"].(int64); ok && c > 0 {
+			count = c
+		} else if c, ok := meta["count"].(int); ok && c > 0 {
+			count = int64(c)
+		}
+		portDesc := fmt.Sprintf("%v", port)
+		if pmin, ok := meta["port_min"].(int); ok {
+			if pmax, ok2 := meta["port_max"].(int); ok2 && pmax > 0 {
+				if pmin == pmax {
+					portDesc = fmt.Sprintf("%d", pmin)
+				} else if count > 1 {
+					portDesc = fmt.Sprintf("%d-%d", pmin, pmax)
+				}
+			}
+		}
+		agg := ""
+		if count > 1 || meta["aggregated"] == true {
+			agg = fmt.Sprintf(" [聚合 %d 次] ", count)
+		} else {
+			agg = " "
+		}
 		switch kind {
 		case "egress_blocked":
 			// 对齐 Pojun：egress-guard/代理拒绝属于网络层工具白名单审计，记录到
 			// honeypot_events（egress_blocked），不写入任务 scope_violations 台账，
 			// 也不触发任务自动暂停（范围硬边界已移除，网络层 egress 是唯一出口边界）。
-			_ = s.m.PG().RecordHoneypotEvent(taskID, kind, fmt.Sprintf("egress 代理拦截目标 %s:%v：%s", host, port, reason), meta)
+			// r45 起代理按时间窗聚合写摘要，避免扫描大量端口时逐连接写库。
+			_ = s.m.PG().RecordHoneypotEvent(taskID, kind, fmt.Sprintf("egress 代理拦截目标 %s:%s：%s%s", host, portDesc, reason, agg), meta)
 		case "egress_request":
-			_ = s.m.PG().RecordHoneypotEvent(taskID, kind, fmt.Sprintf("egress 代理放行目标 %s:%v", host, port), meta)
+			_ = s.m.PG().RecordHoneypotEvent(taskID, kind, fmt.Sprintf("egress 代理放行目标 %s:%s%s", host, portDesc, agg), meta)
 		default:
 			_ = s.m.PG().RecordHoneypotEvent(taskID, kind, "egress event", meta)
 		}

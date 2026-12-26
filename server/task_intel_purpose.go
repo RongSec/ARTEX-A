@@ -32,13 +32,210 @@ import (
 
 const (
 	// intelPurposeMaxEndpoints 是单任务单次最多送模型的接口数；其余保留规则值。
-	intelPurposeMaxEndpoints = 30
+	intelPurposeMaxEndpoints = 60
 	// intelPurposeMaxRunes 是一句用途的长度上限（字符，不是字节）。
 	intelPurposeMaxRunes = 24
+	// intelPurposeMaxTokens 给足输出预算（60 条 * 约 40-60 token），避免模型写到
+	// 一半被截断导致 JSON 解析失败。
+	intelPurposeMaxTokens = 4096
 )
 
-// intelPurposeTimeout 是单次模型调用的超时预算。变量形式便于测试注入短超时。
-var intelPurposeTimeout = 30 * time.Second
+// intelPurposeTimeout 是单次模型调用的超时预算；intelPurposeJobTimeout 是异步
+// 增强任务的独立总预算（含最多两次尝试）。变量形式便于测试注入短超时。
+var (
+	intelPurposeTimeout    = 60 * time.Second
+	intelPurposeJobTimeout = 150 * time.Second
+)
+
+// intelPurposeJob 是 server 内按 taskID 去重的异步增强状态。
+type intelPurposeJob struct {
+	force        bool
+	pendingForce bool
+}
+
+// enqueueIntelPurposeEnhancement 启动（或合并进）某任务的接口用途异步增强。
+// 立即返回，不占用主链请求/构建 context；增强只在完成后按 key 更新 endpoint
+// 的 purpose 字段，失败保留规则值。
+func (s *Server) enqueueIntelPurposeEnhancement(taskID int64, force bool) {
+	if s == nil || taskID <= 0 {
+		return
+	}
+	s.intelPurpMu.Lock()
+	if s.intelPurpJobs == nil {
+		s.intelPurpJobs = map[int64]*intelPurposeJob{}
+	}
+	if s.intelPurpSem == nil {
+		s.intelPurpSem = make(chan struct{}, 2)
+	}
+	if job := s.intelPurpJobs[taskID]; job != nil {
+		if force {
+			job.pendingForce = true
+		}
+		s.intelPurpMu.Unlock()
+		return
+	}
+	job := &intelPurposeJob{force: force}
+	s.intelPurpJobs[taskID] = job
+	s.intelPurpWG.Add(1)
+	s.intelPurpMu.Unlock()
+	go func() {
+		defer s.intelPurpWG.Done()
+		s.runIntelPurposeJob(taskID, job)
+	}()
+}
+
+// waitIntelPurposes 等待当前已排队的异步增强全部结束（测试/优雅退出用）。
+func (s *Server) waitIntelPurposes() {
+	if s == nil {
+		return
+	}
+	s.intelPurpWG.Wait()
+}
+
+func (s *Server) runIntelPurposeJob(taskID int64, job *intelPurposeJob) {
+	base := context.Background()
+	if s.ctx != nil {
+		base = s.ctx
+	}
+	for {
+		select {
+		case s.intelPurpSem <- struct{}{}:
+		case <-base.Done():
+			s.finishIntelPurposeJob(taskID, job)
+			return
+		}
+		ctx, cancel := context.WithTimeout(base, intelPurposeJobTimeout)
+		s.enhanceTaskIntelPurposes(ctx, taskID, job.force)
+		cancel()
+		<-s.intelPurpSem
+		if s.finishIntelPurposeJob(taskID, job) {
+			continue
+		}
+		return
+	}
+}
+
+// finishIntelPurposeJob 返回 true 表示运行期间有新的 force 请求，需要再跑一轮。
+func (s *Server) finishIntelPurposeJob(taskID int64, job *intelPurposeJob) bool {
+	s.intelPurpMu.Lock()
+	defer s.intelPurpMu.Unlock()
+	if job.pendingForce && !job.force {
+		job.force = true
+		job.pendingForce = false
+		return true
+	}
+	delete(s.intelPurpJobs, taskID)
+	return false
+}
+
+// enhanceTaskIntelPurposes 是异步增强的实际工作：读最新情报表/任务/findings →
+// 选尚未模型化的 endpoint → 一次批量模型调用 → 仅更新 endpoint 的 purpose。
+// 使用独立 context；任何失败只记最终 WARN，保留规则值。
+func (s *Server) enhanceTaskIntelPurposes(ctx context.Context, taskID int64, force bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	t, err := s.m.pg.GetTask(taskID)
+	if err != nil || t == nil || t.ProjectID == nil || *t.ProjectID <= 0 {
+		return
+	}
+	findings, err := s.m.pg.TaskFindingsForIntel(ctx, taskID)
+	if err != nil {
+		log.Printf("[task-intel] task %d WARN 异步增强读取 findings 失败，保留规则值: %v", taskID, err)
+		return
+	}
+	rows, err := s.m.pg.TaskIntelForTask(ctx, taskID)
+	if err != nil {
+		log.Printf("[task-intel] task %d WARN 异步增强读取情报表失败，保留规则值: %v", taskID, err)
+		return
+	}
+	titles := intelFindingTitles(findings)
+	var cands []intelPurposeCandidate
+	for i := range rows {
+		if rows[i].Kind != db.IntelKindEndpoint {
+			continue
+		}
+		d := intelDetailMapOf(rows[i])
+		if !force {
+			if src, _ := d["purpose_source"].(string); src == "model" {
+				continue
+			}
+		}
+		key := rows[i].Key
+		method, path := splitEndpointKey(key)
+		var hint []string
+		for _, id := range intelDetailInt64Slice(d["finding_ids"]) {
+			if title := titles[id]; title != "" {
+				hint = append(hint, title)
+			}
+		}
+		cands = append(cands, intelPurposeCandidate{
+			index: i,
+			ep: intelPurposeEndpoint{
+				Key: key, Method: method, Path: path,
+				Params:      intelDetailStringSlice(d["params"]),
+				StatusCodes: intelDetailIntSlice(d["status_codes"]),
+				Auth:        intelDetailBool(d["auth_required"]),
+				VulnTitles:  hint,
+			},
+		})
+	}
+	if len(cands) == 0 {
+		return
+	}
+	if len(cands) > intelPurposeMaxEndpoints {
+		cands = cands[:intelPurposeMaxEndpoints]
+	}
+	prov, ok := s.intelPurposeProvider(t)
+	if !ok {
+		log.Printf("[task-intel] task %d 未找到可用 LLM 配置，接口用途保留规则值", taskID)
+		return
+	}
+	goal := strings.TrimSpace(t.Goal)
+	answers, err := callIntelPurposeModel(ctx, prov, intelPurposeUserPrompt(goal, cands))
+	if err != nil {
+		log.Printf("[task-intel] task %d WARN 接口用途异步增强失败，保留规则值: %v", taskID, err)
+		return
+	}
+	updates := make(map[string]string, len(cands))
+	for _, c := range cands {
+		if p := answers[strings.ToLower(strings.TrimSpace(c.ep.Key))]; p != "" {
+			updates[c.ep.Key] = p
+		}
+	}
+	if len(updates) == 0 {
+		log.Printf("[task-intel] task %d WARN 接口用途异步增强无可用结果，保留规则值", taskID)
+		return
+	}
+	n, err := s.m.pg.UpdateTaskIntelEndpointPurposes(ctx, taskID, updates, force)
+	if err != nil {
+		log.Printf("[task-intel] task %d WARN 接口用途异步增强写回失败，保留规则值: %v", taskID, err)
+		return
+	}
+	log.Printf("[task-intel] task %d 接口用途异步增强完成：更新 %d/%d 条", taskID, n, len(cands))
+}
+
+// applyIntelModelPurposes 在主链写表前沿用旧表已模型化的用途（rebuild 幂等），
+// force=true 时不沿用（由随后的异步增强重新请求模型）。纯函数。
+func applyIntelModelPurposes(prev, rows []db.TaskIntel, force bool) {
+	prevModel := intelModelPurposes(prev)
+	for i := range rows {
+		if rows[i].Kind != db.IntelKindEndpoint {
+			continue
+		}
+		d := intelDetailMapOf(rows[i])
+		if !force {
+			if p := prevModel[strings.ToLower(strings.TrimSpace(rows[i].Key))]; p != "" {
+				d["purpose"] = p
+				d["purpose_source"] = "model"
+				rows[i].Detail = intelDetailJSON(d)
+				continue
+			}
+		}
+		d["purpose_source"] = "rule"
+		rows[i].Detail = intelDetailJSON(d)
+	}
+}
 
 // intelPurposePrompt 是接口用途归纳的系统提示词。单独常量，便于审计与调参。
 const intelPurposePrompt = `你是渗透测试任务情报的「接口用途归纳器」。输入是任务目标，以及一批接口的客观属性（方法/路径/参数/状态码/是否需登录）和关联漏洞标题（仅作线索）。
@@ -200,21 +397,32 @@ func (s *Server) intelPurposeProvider(t *db.Task) (llm.Provider, bool) {
 	return prov, ok
 }
 
-// callIntelPurposeModel 调一次模型（解析失败重试 1 次）。每次调用独立超时，
-// 避免第二次重试复用已耗尽的时间预算。调用错误（含超时）不重试，直接回退。
+// callIntelPurposeModel 调一次模型（解析失败或临时调用错误重试 1 次）。每次调用
+// 独立超时，避免第二次重试复用已耗尽的时间预算。总预算由调用方 context 控制。
 func callIntelPurposeModel(ctx context.Context, prov llm.Provider, prompt string) (map[string]string, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
 		callCtx, cancel := context.WithTimeout(ctx, intelPurposeTimeout)
 		req := llm.CompletionRequest{
 			System:    []string{intelPurposePrompt},
 			Messages:  []llm.Message{llm.UserText(prompt)},
-			MaxTokens: 1200,
+			MaxTokens: intelPurposeMaxTokens,
 			Thinking:  "disabled",
 		}
 		msg, _, _, err := prov.Complete(callCtx, req)
 		cancel()
 		if err != nil {
+			lastErr = err
+			if attempt == 0 && ctx.Err() == nil {
+				log.Printf("[task-intel] WARN 接口用途模型调用失败，重试一次: %v", err)
+				continue
+			}
 			return nil, err
 		}
 		if m, ok := parseIntelPurposes(msg.Text()); ok {
@@ -261,9 +469,9 @@ func intelPurposeUserPrompt(goal string, cands []intelPurposeCandidate) string {
 	return b.String()
 }
 
-// parseIntelPurposes 解析模型输出。容忍 Markdown 围栏/前后废话，只认合法
-// JSON 数组；purpose 截到 24 字，空 key/空用途丢弃。返回 ok=false 表示整段
-// 不可用（调用方据此重试/回退）。
+// parseIntelPurposes 解析模型输出。容忍 Markdown 围栏/前后废话，先按完整 JSON
+// 数组解析；被 max_tokens 截断时用流式解码逐个抢救已经完整的对象，避免整批
+// 回退规则值。purpose 截到 24 字，空 key/空用途丢弃。
 func parseIntelPurposes(raw string) (map[string]string, bool) {
 	body, ok := extractIntelPurposeJSON(raw)
 	if !ok {
@@ -271,7 +479,7 @@ func parseIntelPurposes(raw string) (map[string]string, bool) {
 	}
 	var items []intelPurposeAnswer
 	if err := json.Unmarshal([]byte(body), &items); err != nil {
-		return nil, false
+		items = salvageIntelPurposeItems(body)
 	}
 	out := make(map[string]string, len(items))
 	for _, it := range items {
@@ -288,8 +496,30 @@ func parseIntelPurposes(raw string) (map[string]string, bool) {
 	return out, true
 }
 
+// salvageIntelPurposeItems 从截断/尾部残缺的 JSON 数组里逐个解码完整的
+// {"key","purpose"} 元素；遇到第一个残缺元素即停止，前面的有效结果保留。
+func salvageIntelPurposeItems(body string) []intelPurposeAnswer {
+	dec := json.NewDecoder(strings.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil
+	}
+	var out []intelPurposeAnswer
+	for dec.More() {
+		var it intelPurposeAnswer
+		if err := dec.Decode(&it); err != nil {
+			break
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // extractIntelPurposeJSON 从自由文本里取 JSON 数组：优先围栏块，其次首个 '['
-// 到末个 ']'。围栏未闭合时取到结尾抢救（模型被 max_tokens 截断的常见形态）。
+// 到末个 ']'；围栏/数组未闭合时取到结尾交给 parseIntelPurposes 做截断抢救。
 func extractIntelPurposeJSON(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	for {
@@ -310,19 +540,29 @@ func extractIntelPurposeJSON(raw string) (string, bool) {
 			block = strings.TrimSpace(rest)
 			s = ""
 		}
-		if strings.HasPrefix(block, "[") && json.Valid([]byte(block)) {
-			return block, true
-		}
-	}
-	if start := strings.IndexByte(s, '['); start >= 0 {
-		if end := strings.LastIndexByte(s, ']'); end > start {
-			body := strings.TrimSpace(s[start : end+1])
-			if json.Valid([]byte(body)) {
+		if strings.HasPrefix(block, "[") {
+			if body, ok := trimIntelJSONArray(block); ok {
 				return body, true
 			}
 		}
 	}
+	if start := strings.IndexByte(s, '['); start >= 0 {
+		if body, ok := trimIntelJSONArray(strings.TrimSpace(s[start:])); ok {
+			return body, true
+		}
+	}
 	return "", false
+}
+
+func trimIntelJSONArray(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "[") {
+		return "", false
+	}
+	if end := strings.LastIndexByte(s, ']'); end > 0 {
+		s = strings.TrimSpace(s[:end+1])
+	}
+	return s, true
 }
 
 // intelModelPurposes 取旧表里 purpose_source=model 的接口 → 用途，用于 rebuild
@@ -413,6 +653,29 @@ func intelDetailIntSlice(v any) []int {
 	for _, item := range raw {
 		if f, ok := item.(float64); ok {
 			out = append(out, int(f))
+		}
+	}
+	return out
+}
+
+func intelDetailInt64Slice(v any) []int64 {
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int64, 0, len(raw))
+	for _, item := range raw {
+		switch n := item.(type) {
+		case float64:
+			out = append(out, int64(n))
+		case int64:
+			out = append(out, n)
+		case int:
+			out = append(out, int64(n))
+		case json.Number:
+			if v, err := n.Int64(); err == nil {
+				out = append(out, v)
+			}
 		}
 	}
 	return out

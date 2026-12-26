@@ -166,6 +166,15 @@ type Server struct {
 	judgeTestOnce sync.Once
 	judgeTestRate *judgeTestRateLimiter
 
+	// r45：task-intel 接口用途模型增强异步执行（主链只做规则抽取与写表，模型
+	// 调用使用独立 context，完成后只按 endpoint key 更新 purpose 字段，避免写表
+	// 超时与解析失败拖垮主链）。按 taskID 去重，同一任务最多一个在跑；运行中
+	// 再次触发（尤其 force）合并为跑完后再跑一轮。
+	intelPurpMu   sync.Mutex
+	intelPurpJobs map[int64]*intelPurposeJob
+	intelPurpSem  chan struct{}
+	intelPurpWG   sync.WaitGroup
+
 	// 短路规则重启端点（V6-CFG）的测试缝：nil = 真实重启（spawn sh -> os.Exit）。
 	// 测试只验证「已排程 + 审计落库」，用这两个钩子避免真的结束测试进程。
 	restartFunc  func() error
@@ -1836,7 +1845,7 @@ type createTaskReq struct {
 	// 蜜罐对抗模式与任务级硬预算（可选；省略由蜜罐页统一批量设置）。
 	// scope_enforce 是任务级范围硬边界开关；nil=未显式传，按蜜罐模式/项目默认推导。
 	ScopeEnforce *bool `json:"scope_enforce,omitempty"`
-	// ScopeAutoApprove 任务级范围扩张审批策略（all/covered/off）；留空继承项目/全局。
+	// ScopeAutoApprove 任务级范围扩张审批策略（standard/strict）；留空继承项目/全局。
 	ScopeAutoApprove string `json:"scope_auto_approve,omitempty"`
 	HoneypotMode     string `json:"honeypot_mode,omitempty"`
 	// SandboxEnabled/WallClockEnabled 是创建表单的「沙箱」「墙钟」开关：
@@ -1861,7 +1870,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	scopeAutoApprove, scopePolicyOK := db.NormalizeScopeAutoApproveOverride(req.ScopeAutoApprove)
 	if !scopePolicyOK {
-		writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+		writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 		return
 	}
 	req.ScopeAutoApprove = scopeAutoApprove

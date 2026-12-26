@@ -144,7 +144,7 @@ func (s *Server) projectsSync(w http.ResponseWriter, r *http.Request) {
 	if req.ScopeAutoApprove != nil {
 		normalized, ok := db.NormalizeScopeAutoApproveOverride(*req.ScopeAutoApprove)
 		if !ok {
-			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 			return
 		}
 		projectScopeAutoApprove = &normalized

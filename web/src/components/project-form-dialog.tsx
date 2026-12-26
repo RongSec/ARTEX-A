@@ -65,7 +65,7 @@ export function ProjectFormDialog({
   const [autoReport, setAutoReport] = React.useState(false);
   const [autoReportTasks, setAutoReportTasks] = React.useState(true);
   // r44：范围扩张审批策略（任务级可覆盖）；项目值留空时继承系统全局策略。
-  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "all" | "covered" | "off">("");
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "standard" | "strict">("");
   const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
   const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
   const [templateId, setTemplateId] = React.useState<string>(""); // "" = 默认链
@@ -121,7 +121,7 @@ export function ProjectFormDialog({
     setVisible(project.reader_visible);
     setAutoReport(project.auto_report);
     setAutoReportTasks(project.auto_report_tasks);
-    setScopeAutoApprove((project.scope_auto_approve as "" | "all" | "covered" | "off") ?? "");
+    setScopeAutoApprove((project.scope_auto_approve as "" | "standard" | "strict") ?? "");
     setSandboxEnabled(project.sandbox_enabled ?? true);
     setWallClockEnabled(project.wall_clock_enabled ?? true);
     setTemplateId(project.report_template_id ? String(project.report_template_id) : "");
@@ -449,15 +449,14 @@ export function ProjectFormDialog({
               <NativeSelect
                 id="p-scope-auto-approve"
                 value={scopeAutoApprove}
-                onChange={(e) => setScopeAutoApprove(e.target.value as "" | "all" | "covered" | "off")}
+                onChange={(e) => setScopeAutoApprove(e.target.value as "" | "standard" | "strict")}
               >
                 <NativeSelectOption value="">跟随系统全局策略（默认）</NativeSelectOption>
-                <NativeSelectOption value="all">all · 所有合法申请自动批准</NativeSelectOption>
-                <NativeSelectOption value="covered">covered · 仅基线内自动批准，超基线转人工</NativeSelectOption>
-                <NativeSelectOption value="off">off · 严格范围，仅显式目标与人工批准</NativeSelectOption>
+                <NativeSelectOption value="standard">standard · 标准（基线内自动扩张：域名到根域、IP 到 /24、CIDR 原样）</NativeSelectOption>
+                <NativeSelectOption value="strict">strict · 严格（仅给定域名 / 当前 IP，不发散）</NativeSelectOption>
               </NativeSelect>
               <p className="text-muted-foreground text-xs">
-                项目默认：本项目新建/批量/同步新增任务未单独设置时继承本值；任务详情可单独覆盖。留空则跟随系统全局策略。公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
+                项目默认：本项目新建/批量/同步新增任务未单独设置时继承本值；任务详情可单独覆盖。留空则跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。
               </p>
             </div>
             <label className="flex items-center justify-between gap-3 text-sm">

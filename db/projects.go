@@ -41,7 +41,7 @@ type Project struct {
 	// sandbox_enabled 独立（各管各的）。
 	HoneypotMode     string `json:"honeypot_mode"`
 	WallClockEnabled bool   `json:"wall_clock_enabled"`
-	// ScopeAutoApprove 是项目级范围扩张审批策略覆盖（all/covered/off）；
+	// ScopeAutoApprove 是项目级范围扩张审批策略覆盖（standard/strict）；
 	// 空串=继承系统全局策略。任务未设置任务级覆盖时继承本值。
 	ScopeAutoApprove string `json:"scope_auto_approve"`
 	// TaskTemplateID 是项目默认任务模板（task_templates.id）；nil=未预设。
@@ -125,7 +125,7 @@ type CreateProjectInput struct {
 	SandboxEnabled   *bool
 	HoneypotMode     string
 	WallClockEnabled *bool
-	// ScopeAutoApprove 项目级范围扩张审批策略（all/covered/off）；空=继承全局。
+	// ScopeAutoApprove 项目级范围扩张审批策略（standard/strict）；空=继承全局。
 	ScopeAutoApprove string
 	TaskTemplateID   *int64 // 项目默认任务模板；nil=未预设
 	Targets          string // 项目默认测试资产文本

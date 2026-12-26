@@ -39,7 +39,6 @@ func TestEgressProxyAllowBlock(t *testing.T) {
 
 	sock := filepath.Join(t.TempDir(), "egress.sock")
 	allow := guard.ScopeAllowlist{
-		Hosts:     []string{host},
 		HostPorts: map[string][]int{host: {port}},
 	}
 	p, err := StartEgressProxy(1, 1, sock, "", allow)

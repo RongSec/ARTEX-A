@@ -26,10 +26,13 @@ import (
 	"github.com/Autumn-27/norma/hook"
 )
 
-// ScopeAllowlist 是 fail-closed 授权范围白名单：hosts 精确匹配，
-// RootDomains 匹配自身及子域，CIDRs 匹配 IP/CIDR；ResolvedIPs 是批准 host 的
-// 解析产物（允许直接访问目标自身解析出的 IP）；HostPorts 对指定 host 施加端口
-// 限制（只有列出的端口允许访问，用于避免同主机管理端口被扫到）。
+// ScopeAllowlist 是 fail-closed 授权范围白名单（Pojun 两源模型）：
+//   - Hosts 精确主机无端口限制（全端口）；
+//   - RootDomains 匹配自身及子域（无端口限制）；
+//   - CIDRs 匹配网段（无端口限制）；
+//   - ResolvedIPs 是批准 host 的解析产物（无端口限制，允许直接访问目标自身解析出的 IP）；
+//   - HostPorts 仅用于策略明确给出的 host:port（显式端口输入/显式端口白名单），
+//     只允许列出的端口。同一 host 命中无限制规则时无限制规则优先。
 type ScopeAllowlist struct {
 	Hosts       []string
 	RootDomains []string
@@ -107,16 +110,17 @@ func (g *Guard) checkWebFetch(ctx context.Context, ev hook.Event) *hook.Result {
 	if err != nil {
 		return g.denyWebFetch(ev, "授权范围查询失败，已按 fail-closed 拒绝执行")
 	}
-	if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 {
+	if len(allow.Hosts) == 0 && len(allow.RootDomains) == 0 && len(allow.CIDRs) == 0 && len(allow.ResolvedIPs) == 0 && len(allow.HostPorts) == 0 {
 		return g.denyWebFetch(ev, "当前任务没有已批准测试范围，已按 fail-closed 拒绝执行")
 	}
 	if !hostAllowedByScope(ep.Host, allow) {
 		return g.denyWebFetch(ev, "WebFetch 目标 host 不在本任务已批准范围内： "+ep.Host)
 	}
-	if ep.Port > 0 {
-		if ports, restricted := allowedPortsForHost(ep.Host, allow.HostPorts); restricted && !portInList(ep.Port, ports) {
+	if ok, reason := allow.CheckHostPort(ep.Host, ep.Port); !ok {
+		if reason == "port_not_allowed" {
 			return g.denyWebFetch(ev, "WebFetch 目标端口不在本任务已批准范围内："+ep.Host+":"+strconv.Itoa(ep.Port))
 		}
+		return g.denyWebFetch(ev, "WebFetch 目标 host 不在本任务已批准范围内： "+ep.Host)
 	}
 	return nil
 }
@@ -138,12 +142,19 @@ func hostAllowedByScope(host string, allow ScopeAllowlist) bool {
 	} else {
 		bare = strings.Trim(bare, "[]")
 	}
+	bare = normalizeHost(bare)
 	for _, h := range allow.Hosts {
 		hh := normalizeHost(h)
 		if hh == "" {
 			continue
 		}
 		if hh == bare || hh == host {
+			return true
+		}
+	}
+	// HostPorts 的 key 也是被允许的 host（仅端口受限）。
+	for h := range allow.HostPorts {
+		if normalizeHost(h) == bare {
 			return true
 		}
 	}
@@ -159,12 +170,44 @@ func hostAllowedByScope(host string, allow ScopeAllowlist) bool {
 	if ip := net.ParseIP(bare); ip != nil {
 		for _, c := range allow.CIDRs {
 			_, n, err := net.ParseCIDR(c)
-			if err == nil && n.Contains(ip) {
+			if err == nil && n != nil && n.Contains(ip) {
 				return true
 			}
 		}
 		for _, rip := range allow.ResolvedIPs {
 			if normalizeHost(rip) == bare {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hostUnrestrictedByScope 判断 host 是否命中“无端口限制”的规则（全端口）。
+func hostUnrestrictedByScope(host string, allow ScopeAllowlist) bool {
+	host = normalizeHost(host)
+	if host == "" {
+		return false
+	}
+	for _, h := range allow.Hosts {
+		if normalizeHost(h) == host {
+			return true
+		}
+	}
+	for _, root := range allow.RootDomains {
+		r := strings.ToLower(strings.Trim(strings.TrimSpace(root), "."))
+		if r != "" && (host == r || strings.HasSuffix(host, "."+r)) {
+			return true
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, c := range allow.CIDRs {
+			if _, n, err := net.ParseCIDR(c); err == nil && n != nil && n.Contains(ip) {
+				return true
+			}
+		}
+		for _, rip := range allow.ResolvedIPs {
+			if normalizeHost(rip) == host {
 				return true
 			}
 		}
@@ -185,21 +228,45 @@ func allowedPortsForHost(host string, hostPorts map[string][]int) ([]int, bool) 
 }
 
 // PermitsHostPort 是网络层 egress 代理的核心判定：按真实连接目标 host:port
-// 回答是否在已批准范围内（不再信任命令文本）。
+// 回答是否在已批准范围内（不再信任命令文本）。无端口限制规则（Host/RootDomain/
+// CIDR/ResolvedIP）优先；仅 HostPorts 命中的 host 才按端口列表限制。
 func (a ScopeAllowlist) PermitsHostPort(host string, port int) bool {
+	ok, _ := a.CheckHostPort(host, port)
+	return ok
+}
+
+// CheckHostPort 返回拒绝原因，便于 egress 事件按 host_not_in_scope /
+// port_not_allowed 聚合。
+func (a ScopeAllowlist) CheckHostPort(host string, port int) (bool, string) {
 	h := normalizeHost(host)
 	if h == "" {
-		return false
+		return false, "invalid_host"
 	}
 	if !hostAllowedByScope(h, a) {
-		return false
+		return false, "host_not_in_scope"
 	}
-	if port > 0 {
-		if ports, restricted := allowedPortsForHost(h, a.HostPorts); restricted && !portInList(port, ports) {
-			return false
+	if hostUnrestrictedByScope(h, a) {
+		return true, ""
+	}
+	if port <= 0 {
+		return portInList(0, a.HostPorts[normalizeHostKey(h, a.HostPorts)]), "port_not_allowed"
+	}
+	if ports, restricted := allowedPortsForHost(h, a.HostPorts); restricted {
+		if !portInList(port, ports) {
+			return false, "port_not_allowed"
+		}
+		return true, ""
+	}
+	return true, ""
+}
+
+func normalizeHostKey(h string, m map[string][]int) string {
+	for k := range m {
+		if normalizeHost(k) == h {
+			return k
 		}
 	}
-	return true
+	return h
 }
 
 func portInList(port int, ports []int) bool {

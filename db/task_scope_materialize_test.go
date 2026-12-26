@@ -153,9 +153,18 @@ func TestServiceScopeMaterializationAndCoverage(t *testing.T) {
 		t.Fatalf("gaps after path fact total=%d err=%v, want 0", total, err)
 	}
 
-	// Non-HTTP service scope under auto-approve policy materializes as 'other'
-	// service with its URL preserved and is independently gated.
-	tcpScope, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "tcp://203.0.113.202:2375", "docker", "agent", ScopeAutoApproveAll)
+	// Non-HTTP service scope under an approved baseline (standard /24 from task
+	// input 203.0.113.202) auto-approves and materializes as 'other' service with
+	// its URL preserved, independently gated.
+	baseIP, err := assets.UpsertIP(UpsertIPReq{IP: "203.0.113.202", TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("seed baseline ip: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
+VALUES ($1,$2,'task','task input') ON CONFLICT (task_id, asset_id) DO UPDATE SET source='task'`, task.ID, baseIP); err != nil {
+		t.Fatalf("attach baseline ip as task input: %v", err)
+	}
+	tcpScope, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "tcp://203.0.113.202:2375", "docker", "agent", ScopeAutoApproveStandard)
 	if err != nil {
 		t.Fatalf("add tcp scope: %v", err)
 	}
@@ -296,8 +305,17 @@ func TestApprovedScopeTargetAppearsInDeclaredAssets(t *testing.T) {
 		t.Fatalf("scope source downgraded: %+v err=%v", declared, err)
 	}
 
-	// 2) Auto-approved tcp service scope shows up immediately.
-	tcp, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "tcp://203.0.113.211:2375", "auto approval", "agent", ScopeAutoApproveAll)
+	// 2) Seed a task-input IP 203.0.113.211 (standard → /24 baseline), then an
+	// auto-approved tcp service scope in that /24 shows up immediately.
+	baselineIP, err := assets.UpsertIP(UpsertIPReq{IP: "203.0.113.211", TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("seed baseline ip: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
+VALUES ($1,$2,'task','task input') ON CONFLICT (task_id, asset_id) DO UPDATE SET source='task'`, task.ID, baselineIP); err != nil {
+		t.Fatalf("attach baseline ip as task input: %v", err)
+	}
+	tcp, err := assets.AddAgentScopeWithPolicy(task.ID, "service", "tcp://203.0.113.211:2375", "auto approval", "agent", ScopeAutoApproveStandard)
 	if err != nil || tcp.State != ScopeStateApproved {
 		t.Fatalf("auto scope state=%v err=%v", tcp, err)
 	}
@@ -311,7 +329,7 @@ func TestApprovedScopeTargetAppearsInDeclaredAssets(t *testing.T) {
 			foundTCP = true
 		}
 	}
-	if total != 2 || !foundTCP {
+	if total != 3 || !foundTCP {
 		t.Fatalf("auto-approved scope missing from declared assets: total=%d %+v", total, declared)
 	}
 
@@ -324,7 +342,7 @@ func TestApprovedScopeTargetAppearsInDeclaredAssets(t *testing.T) {
 	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip='203.0.113.212'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := assets.AddAgentScopeWithPolicy(task.ID, "ip", "203.0.113.212", "existing ip", "agent", ScopeAutoApproveAll); err != nil {
+	if _, err := assets.AddAgentScopeWithPolicy(task.ID, "ip", "203.0.113.212", "existing ip", "agent", ScopeAutoApproveStandard); err != nil {
 		t.Fatal(err)
 	}
 	var after int
@@ -357,25 +375,27 @@ func TestScopeAutoApproveOverridePersistence(t *testing.T) {
 	if v, ok := NormalizeScopeAutoApproveOverride(""); !ok || v != "" {
 		t.Fatalf("empty override should mean inherit, got %q ok=%v", v, ok)
 	}
-	for _, raw := range []string{"all", "covered", "off", " COVERED "} {
+	for _, raw := range []string{"standard", "strict", " STRICT "} {
 		if v, ok := NormalizeScopeAutoApproveOverride(raw); !ok || v != NormalizeScopeAutoApprove(raw) {
 			t.Fatalf("normalize override %q => %q ok=%v", raw, v, ok)
 		}
 	}
-	if _, ok := NormalizeScopeAutoApproveOverride("everything"); ok {
-		t.Fatal("invalid override accepted")
+	for _, raw := range []string{"all", "covered", "off", "everything"} {
+		if _, ok := NormalizeScopeAutoApproveOverride(raw); ok {
+			t.Fatalf("invalid/legacy override %q accepted", raw)
+		}
 	}
 
-	p, err := d.CreateProject(CreateProjectInput{Name: "r44 scope policy project", ScopeAutoApprove: "covered"})
+	p, err := d.CreateProject(CreateProjectInput{Name: "r45 scope policy project", ScopeAutoApprove: "standard"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteProject(p.ID) })
-	if p.ScopeAutoApprove != "covered" {
-		t.Fatalf("project override=%q want covered", p.ScopeAutoApprove)
+	if p.ScopeAutoApprove != "standard" {
+		t.Fatalf("project override=%q want standard", p.ScopeAutoApprove)
 	}
 
-	task, err := d.CreateTaskWithOptions("r44 scope policy task", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "off"})
+	task, err := d.CreateTaskWithOptions("r45 scope policy task", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "strict"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,12 +404,12 @@ func TestScopeAutoApproveOverridePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ScopeAutoApprove != "off" {
-		t.Fatalf("task override=%q want off", got.ScopeAutoApprove)
+	if got.ScopeAutoApprove != "strict" {
+		t.Fatalf("task override=%q want strict", got.ScopeAutoApprove)
 	}
 
 	// Inherit-from-project task has empty override; invalid creation value rejected.
-	inherit, err := d.CreateTaskWithOptions("r44 scope inherit", "goal", TaskCreateOptions{ProjectID: &p.ID})
+	inherit, err := d.CreateTaskWithOptions("r45 scope inherit", "goal", TaskCreateOptions{ProjectID: &p.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,8 +417,11 @@ func TestScopeAutoApproveOverridePersistence(t *testing.T) {
 	if inherit.ScopeAutoApprove != "" {
 		t.Fatalf("inherit override=%q want empty", inherit.ScopeAutoApprove)
 	}
-	if _, err := d.CreateTaskWithOptions("r44 scope bad", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "bogus"}); err == nil {
+	if _, err := d.CreateTaskWithOptions("r45 scope bad", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "bogus"}); err == nil {
 		t.Fatal("invalid task override accepted")
+	}
+	if _, err := d.CreateTaskWithOptions("r45 scope legacy", "goal", TaskCreateOptions{ProjectID: &p.ID, ScopeAutoApprove: "all"}); err == nil {
+		t.Fatal("legacy all override accepted")
 	}
 
 	// Project update can set and clear the override.
@@ -415,17 +438,17 @@ func TestScopeAutoApproveOverridePersistence(t *testing.T) {
 	}
 
 	// Task budget patch: nil leaves value alone; empty string clears; enum sets.
-	all := "all"
-	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{ScopeAutoApprove: &all}); err != nil {
+	strict := "strict"
+	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{ScopeAutoApprove: &strict}); err != nil {
 		t.Fatal(err)
 	}
-	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "all" {
-		t.Fatalf("budget patch set=%q want all", g.ScopeAutoApprove)
+	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "strict" {
+		t.Fatalf("budget patch set=%q want strict", g.ScopeAutoApprove)
 	}
 	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{}); err != nil {
 		t.Fatal(err)
 	}
-	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "all" {
+	if g, _ := d.GetTask(task.ID); g.ScopeAutoApprove != "strict" {
 		t.Fatalf("nil patch changed override: %q", g.ScopeAutoApprove)
 	}
 	if _, err := d.UpdateTasksBudget([]int64{task.ID}, TaskBudgetPatch{ScopeAutoApprove: &clear}); err != nil {

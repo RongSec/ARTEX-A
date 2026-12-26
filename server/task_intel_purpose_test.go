@@ -140,6 +140,7 @@ func TestIntelPurposeModelFillsAllEndpoints(t *testing.T) {
 	if _, err := s.buildTaskIntel(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
+	s.waitIntelPurposes()
 	rows := intelEndpointRows(t, pg, task.ID)
 	eps := endpointKeys(rows)
 	if len(eps) != 6 {
@@ -190,6 +191,7 @@ func TestIntelPurposeInvalidJSONFallsBack(t *testing.T) {
 	if _, err := s.buildTaskIntel(context.Background(), task.ID); err != nil {
 		t.Fatalf("模型解析失败不应让情报表生成失败: %v", err)
 	}
+	s.waitIntelPurposes()
 	rows := intelEndpointRows(t, pg, task.ID)
 	for _, key := range endpointKeys(rows) {
 		d := intelEndpointDetail(t, rows, key)
@@ -219,19 +221,11 @@ func TestIntelPurposeTimeoutFallsBack(t *testing.T) {
 	intelPurposeTimeout = 50 * time.Millisecond
 	defer func() { intelPurposeTimeout = prevTimeout }()
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := s.buildTaskIntel(context.Background(), task.ID)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("超时不应让情报表生成失败: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("模型超时后 buildTaskIntel 未返回")
+	if _, err := s.buildTaskIntel(context.Background(), task.ID); err != nil {
+		t.Fatalf("模型超时不应让情报表生成失败: %v", err)
 	}
+	// 模型在独立异步 context 里运行，第一次 50ms 超时后按新策略重试一次。
+	s.waitIntelPurposes()
 
 	rows := intelEndpointRows(t, pg, task.ID)
 	for _, key := range endpointKeys(rows) {
@@ -240,8 +234,59 @@ func TestIntelPurposeTimeoutFallsBack(t *testing.T) {
 			t.Errorf("%s purpose=%v source=%v, want rule fallback", key, d["purpose"], d["purpose_source"])
 		}
 	}
-	if got := fake.count(); got != 1 {
-		t.Errorf("model calls=%d, want 1（超时不重试）", got)
+	if got := fake.count(); got != 2 {
+		t.Errorf("model calls=%d, want 2（超时后重试 1 次）", got)
+	}
+}
+
+// TestIntelPurposeAsyncDoesNotBlockBuild 模型调用阻塞时主链构建应立即返回，
+// 完成后异步写回 model 用途；同时验证 MaxTokens 足够大。
+func TestIntelPurposeAsyncDoesNotBlockBuild(t *testing.T) {
+	s, pg, task, fake := intelPurposeFixture(t)
+	release := make(chan struct{})
+	var gotMaxTokens int
+	fake.fn = func(ctx context.Context, req llm.CompletionRequest) (string, error) {
+		if req.MaxTokens > gotMaxTokens {
+			gotMaxTokens = req.MaxTokens
+		}
+		select {
+		case <-release:
+			return intelPurposeAnswerFromPrompt(req), nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	start := time.Now()
+	if _, err := s.buildTaskIntel(context.Background(), task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("buildTaskIntel 被模型调用阻塞: %v", time.Since(start))
+	}
+	close(release)
+	s.waitIntelPurposes()
+	rows := intelEndpointRows(t, pg, task.ID)
+	for _, key := range endpointKeys(rows) {
+		d := intelEndpointDetail(t, rows, key)
+		if d["purpose_source"] != "model" {
+			t.Errorf("%s source=%v, want model（异步增强应写回）", key, d["purpose_source"])
+		}
+	}
+	if gotMaxTokens < 4096 {
+		t.Errorf("MaxTokens=%d, want >=4096", gotMaxTokens)
+	}
+}
+
+// TestParseIntelPurposesTruncated 模型输出被截断时，保留已经完整的对象，
+// 不再整批回退规则值。
+func TestParseIntelPurposesTruncated(t *testing.T) {
+	raw := `[{"key":"get /a","purpose":"登录入口"},{"key":"post /b","purpose":"命令执行验证点"},{"key":"get /c","purpose":"被截`
+	m, ok := parseIntelPurposes(raw)
+	if !ok {
+		t.Fatal("截断 JSON 应抢救已完整元素")
+	}
+	if m["get /a"] != "登录入口" || m["post /b"] != "命令执行验证点" || len(m) != 2 {
+		t.Fatalf("salvaged=%v", m)
 	}
 }
 
@@ -252,6 +297,7 @@ func TestIntelPurposeRebuildIdempotent(t *testing.T) {
 	if _, err := s.buildTaskIntel(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
+	s.waitIntelPurposes()
 	if got := fake.count(); got != 1 {
 		t.Fatalf("首轮 model calls=%d, want 1", got)
 	}
@@ -259,6 +305,7 @@ func TestIntelPurposeRebuildIdempotent(t *testing.T) {
 		if _, err := s.rebuildTaskIntel(ctx, task.ID); err != nil {
 			t.Fatal(err)
 		}
+		s.waitIntelPurposes()
 	}
 	if got := fake.count(); got != 1 {
 		t.Errorf("rebuild 两次后 model calls=%d, want 1（已模型化的行不重复请求）", got)
@@ -275,8 +322,16 @@ func TestIntelPurposeRebuildIdempotent(t *testing.T) {
 	if _, err := s.rebuildTaskIntelForcePurpose(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
+	s.waitIntelPurposes()
 	if got := fake.count(); got != 2 {
 		t.Errorf("force rebuild model calls=%d, want 2", got)
+	}
+	rows = intelEndpointRows(t, pg, task.ID)
+	for _, key := range endpointKeys(rows) {
+		d := intelEndpointDetail(t, rows, key)
+		if d["purpose_source"] != "model" {
+			t.Errorf("force rebuild 后 %s source=%v, want model", key, d["purpose_source"])
+		}
 	}
 }
 
@@ -382,8 +437,8 @@ func TestIntelPurposePureFallbackAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestIntelPurposePureCap30(t *testing.T) {
-	rows := pureIntelPurposeRows(35)
+func TestIntelPurposePureCap60(t *testing.T) {
+	rows := pureIntelPurposeRows(65)
 	annotateIntelPurposeRules(rows)
 	fake := &fakeIntelPurposeProvider{fn: func(ctx context.Context, req llm.CompletionRequest) (string, error) {
 		return intelPurposeAnswerFromPrompt(req), nil
@@ -400,8 +455,8 @@ func TestIntelPurposePureCap30(t *testing.T) {
 			ruleCount++
 		}
 	}
-	if modelCount != 30 || ruleCount != 5 {
-		t.Errorf("model=%d rule=%d, want 30/5", modelCount, ruleCount)
+	if modelCount != 60 || ruleCount != 5 {
+		t.Errorf("model=%d rule=%d, want 60/5", modelCount, ruleCount)
 	}
 	if fake.count() != 1 {
 		t.Errorf("calls=%d, want 1（超出部分不额外调用）", fake.count())
@@ -416,6 +471,7 @@ func TestIntelPurposeNoLLMConfigSkips(t *testing.T) {
 	if _, err := s.buildTaskIntel(context.Background(), task.ID); err != nil {
 		t.Fatal(err)
 	}
+	s.waitIntelPurposes()
 	rows := intelEndpointRows(t, pg, task.ID)
 	if len(endpointKeys(rows)) != 6 {
 		t.Fatalf("无 LLM 时情报表仍应生成: %v", endpointKeys(rows))

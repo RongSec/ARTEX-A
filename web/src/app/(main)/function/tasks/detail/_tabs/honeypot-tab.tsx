@@ -20,11 +20,14 @@ const SECONDS_PER_MINUTE = 60;
 const TOKENS_PER_M = 1_000_000;
 
 type HoneypotMode = "off" | "standard" | "strict";
-type ScopeAutoApprove = "" | "all" | "covered" | "off";
+type ScopeAutoApprove = "" | "standard" | "strict";
 
 function normalizeScopeAutoApprove(value?: string): ScopeAutoApprove {
   const v = (value ?? "").trim().toLowerCase();
-  if (v === "all" || v === "covered" || v === "off") return v;
+  if (v === "standard" || v === "strict") return v;
+  // 兼容尚未刷新到最新值的旧枚举：all/covered -> standard，off -> strict。
+  if (v === "all" || v === "covered") return "standard";
+  if (v === "off") return "strict";
   return "";
 }
 
@@ -212,12 +215,11 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
                 disabled={saving}
               >
                 <NativeSelectOption value="">跟随所属项目 / 系统全局策略（默认）</NativeSelectOption>
-                <NativeSelectOption value="all">all · 所有合法申请自动批准</NativeSelectOption>
-                <NativeSelectOption value="covered">covered · 仅基线内自动批准，超基线转人工</NativeSelectOption>
-                <NativeSelectOption value="off">off · 严格范围，仅显式目标与人工批准</NativeSelectOption>
+                <NativeSelectOption value="standard">standard · 标准（基线内自动扩张：域名到根域、IP 到 /24、CIDR 原样）</NativeSelectOption>
+                <NativeSelectOption value="strict">strict · 严格（仅给定域名 / 当前 IP，不发散）</NativeSelectOption>
               </NativeSelect>
               <p className="text-xs text-muted-foreground">
-                任务级覆盖：留空继承所属项目设置，项目未设置时跟随系统全局策略。无论自动批准还是人工批准，纳入的新范围目标都会写入任务「测试资产」并参与覆盖度与收官门禁；公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
+                任务级覆盖：留空继承所属项目设置，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。无论自动批准还是人工批准，纳入的新范围目标都会写入任务「测试资产」并参与覆盖度与收官门禁；超基线申请转人工审批。
               </p>
             </div>
           </div>
@@ -324,7 +326,7 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
           </div>
           <div className="flex items-center justify-between rounded-md border px-3 py-2">
             <span className="text-muted-foreground">全局默认范围扩张审批策略</span>
-            <span>{policy ? (policy.scope?.auto_approve ?? "all") : "加载中…"}</span>
+            <span>{policy ? (policy.scope?.auto_approve === "strict" ? "strict（严格）" : "standard（标准）") : "加载中…"}</span>
           </div>
           <div className="flex items-center justify-between rounded-md border px-3 py-2">
             <span className="text-muted-foreground">沙箱出站白名单（egress）</span>

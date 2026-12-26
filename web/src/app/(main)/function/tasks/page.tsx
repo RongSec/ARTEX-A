@@ -2965,7 +2965,7 @@ export function CreateTaskSheet({
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [autoReport, setAutoReport] = React.useState(false); // R5: 完成后自动生成任务级报告;默认关
   // r44：任务级范围扩张审批策略覆盖；留空继承所属项目/系统全局策略。
-  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "all" | "covered" | "off">("");
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState<"" | "standard" | "strict">("");
   // r37：运行时沙箱/egress 与墙钟开关；默认值与项目继承。
   const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
   const [wallClockEnabled, setWallClockEnabled] = React.useState(true);
@@ -3465,20 +3465,19 @@ export function CreateTaskSheet({
                 <Label className="text-sm">范围扩张审批策略</Label>
                 <Select
                   value={scopeAutoApprove || "__inherit__"}
-                  onValueChange={(v) => setScopeAutoApprove(v === "__inherit__" ? "" : (v as "all" | "covered" | "off"))}
+                  onValueChange={(v) => setScopeAutoApprove(v === "__inherit__" ? "" : (v as "standard" | "strict"))}
                 >
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__inherit__">跟随所属项目 / 系统全局策略（默认）</SelectItem>
-                    <SelectItem value="all">all · 所有合法申请自动批准</SelectItem>
-                    <SelectItem value="covered">covered · 仅基线内自动批准，超基线转人工</SelectItem>
-                    <SelectItem value="off">off · 严格范围，仅显式目标与人工批准</SelectItem>
+                    <SelectItem value="standard">standard · 标准（基线内自动扩张：域名到根域、IP 到 /24、CIDR 原样）</SelectItem>
+                    <SelectItem value="strict">strict · 严格（仅给定域名 / 当前 IP，不发散）</SelectItem>
                   </SelectContent>
                 </Select>
                 <p className="text-muted-foreground text-xs">
-                  任务级覆盖：留空继承所属项目，项目未设置时跟随系统全局策略。自动或人工批准的范围目标都会写入任务「测试资产」；公共基础设施域名、超宽网段与外部资产清单仍拒绝或转人工审批。
+                  任务级覆盖：留空继承所属项目，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。自动或人工批准的范围目标都会写入任务「测试资产」。
                 </p>
               </div>
               <label className="flex items-center justify-between gap-3 text-sm">

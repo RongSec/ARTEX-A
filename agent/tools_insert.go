@@ -132,10 +132,10 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
-// ScopeAutoApproveForTask 由 server 注入全局范围扩张审批策略（all/covered/off）；
-// 默认 all。add_task_scope 按该策略决定 approved 或 pending，
+// ScopeAutoApproveForTask 由 server 注入任务生效范围扩张策略（standard/strict）；
+// 默认 standard。add_task_scope 按该策略决定 approved 或 pending，
 // 由 egress/覆盖度只采信 state=approved 的行。
-var ScopeAutoApproveForTask = func(taskID int64) string { return db.ScopeAutoApproveAll }
+var ScopeAutoApproveForTask = func(taskID int64) string { return db.ScopeAutoApproveStandard }
 
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
@@ -426,7 +426,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							// 非 HTTP 服务没有完整 URL，不自动扩端口范围。
 							scopeAssetType = "endpoint"
 						}
-						if _, added, state, aerr := t.as.AddAutoScopeIfBaseline(taskID, scopeAssetType, scopeDomain, scopeURL, scopeIP); aerr == nil {
+						if _, added, state, aerr := t.as.AddAutoScopeIfBaseline(taskID, scopeAssetType, scopeDomain, scopeURL, scopeIP, ScopeAutoApproveForTask(taskID)); aerr == nil {
 							if added {
 								scopeState = state
 							} else if state != "not_scope_asset" && state != "unsupported" && state != "empty" {
@@ -507,7 +507,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 		"把测试范围加入【本任务】——这是本任务的授权边界，也是资产测试覆盖度的分母。\n"+
 			"kind 支持：service(一个具体 URL) / company(整个公司名下资产) / root_domain(整个根域，含所有子域) / subdomain(单个精确子域) / ip / cidr / icp / keyword。\n"+
 			"★最小范围：目标/描述给的是 URL（带 http(s):// 或端口/路径）时，必须用 service 传【完整 URL】，不要降级成 ip 或 subdomain——降级＝把「这个站点的这个入口」放大成「这个 IP/域名的所有端口所有路径」。\n"+
-			"★范围扩张规则（r40）：策略 off=严格范围，只允许任务明确输入/人工添加或批准的目标，worker 不按根域/网段自动扩范围，add_task_scope 申请一律 pending 人工审批；URL 目标仅放行该 URL 的 host:port，其他端口和其他主机都不在范围。covered=基线内自动：域名按同 root domain、IP/CIDR 仅按任务已声明网段为基线，基线内 worker 发现资产自动登记、add_task_scope 自动批准，超出基线转 pending。all=所有合法 Agent 申请自动批准（在 covered 基础上允许合法超基线申请；公共基础设施域名/过宽网段/命中阅读者外部资产清单仍拒绝或转人工）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
+			"★范围扩张审批策略（r45，两档）：standard=标准，基线内自动扩——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict=严格，仅给定域名/当前 IP，显式 CIDR 原样。两种策略下：输入无显式端口时允许展开范围的全端口；输入带显式端口（http://host:port 或 host:port）时仅允许该 host:port。add_task_scope 申请被当前策略基线覆盖则自动批准；超基线一律转 pending 人工审批（不再存在旧 all 自动批准）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
 			"value：company 传公司名或 id(公司须已存在)；service 传完整 URL；root_domain/subdomain 传域名；ip/cidr 传 IP 或网段；icp/keyword 传备案号或企业关键词。\n"+
 			"务必给 reason 说明依据(可审计)。多条用 entries 数组。",
 		obj(map[string]any{
@@ -541,7 +541,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			if source == "" {
 				source = "agent"
 			}
-			policy := db.ScopeAutoApproveAll
+			policy := db.ScopeAutoApproveStandard
 			if source == "agent" && ScopeAutoApproveForTask != nil {
 				policy = ScopeAutoApproveForTask(t.taskID)
 			}
@@ -734,7 +734,8 @@ func splitLines(s string) []string {
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
-		t.listFindings(),
+		// r45：worker 工具集没有 list_facts，按角色覆盖描述，避免引导模型调用不存在的工具。
+		withDescription(t.listFindings(), "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；worker 没有 list_facts，探索事实摘要可看 graph_overview，节点完整内容用 node_detail(id)。"),
 		t.addFinding(), t.recordFact(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
@@ -746,7 +747,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// get_worker_trace：锁定某条 work 后列步骤/就地搜/取完整内容。
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
-		t.nodeDetail(),
+		// worker 无 list_facts：覆盖描述，去掉对不可见工具的引用。
+		withDescription(t.nodeDetail(), "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。id 来自 graph_overview / list_findings / worker trace（worker 没有 list_facts）；资产请用 list_assets/asset_neighbors。"),
 		// ask_reader：执行者也能向阅读者下钻参考任务的脱敏细节——只在“本条意图
 		// 要测的接口/组件在采纳任务里出现过”时用，拿回请求构造/步骤/判据；
 		// 工具在 worker 模式下会拒绝 host/IP/URL，并限制每意图调用次数。

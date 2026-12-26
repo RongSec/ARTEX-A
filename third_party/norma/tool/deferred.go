@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -253,7 +254,13 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			}
 			t, ok := reg.Get(args.ToolName)
 			if !ok {
-				return Errorf("Error: unknown tool " + args.ToolName), nil
+				names := make([]string, 0, len(reg.List()))
+				for _, avail := range reg.List() {
+					names = append(names, avail.Name())
+				}
+				msg := "Error: unknown tool " + args.ToolName + "; available tools: " + strings.Join(names, ", ")
+				log.Printf("[tools] WARN deferred unknown tool %q requested; available=%s", args.ToolName, strings.Join(names, ","))
+				return Errorf(msg), nil
 			}
 			if unlock != nil && !unlock.Has(args.ToolName) {
 				return Errorf("Error: tool " + args.ToolName +

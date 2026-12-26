@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -101,19 +102,50 @@ type EgressProxy struct {
 	metaMu    sync.RWMutex
 	auditMeta map[string]any
 
+	// 事件聚合限流：每个 proxy 在内存按 (kind, host, method, reason) 聚合一个
+	// 时间窗内的连接，再低频写一条摘要；阻塞扫描数万端口也只产生少数审计行。
+	auditMu   sync.Mutex
+	auditAgg  map[egressAuditAggKey]*egressAuditBucket
+	auditStop chan struct{}
+	auditDone chan struct{}
+
 	once sync.Once
 }
 
-// permits checks host:port against the current allowlist. Every 30s it refreshes
-// the allowlist from the server callback so DNS changes and newly added task
-// assets become usable during a long-running sandbox without restarting it.
-// Refresh failures keep the previous allowlist (fail-closed against widening).
-func (p *EgressProxy) permits(host string, port int) bool {
+const egressAuditMaxBuckets = 64
+
+// EgressAuditFlushInterval 控制 egress 审计事件聚合后写库的窗口；测试可调小。
+var EgressAuditFlushInterval = 10 * time.Second
+
+type egressAuditAggKey struct {
+	kind   string
+	host   string
+	method string
+	reason string
+}
+
+type egressAuditBucket struct {
+	count       int64
+	first       time.Time
+	last        time.Time
+	portMin     int
+	portMax     int
+	samplePorts []int
+	sampleHosts []string
+}
+
+// permitReason checks host:port and returns the deny reason for aggregation.
+func (p *EgressProxy) permitReason(host string, port int) (bool, string) {
 	p.maybeRefreshAllow()
 	p.allowMu.RLock()
 	allow := p.allow
 	p.allowMu.RUnlock()
-	return allow.PermitsHostPort(host, port)
+	return allow.CheckHostPort(host, port)
+}
+
+func (p *EgressProxy) permits(host string, port int) bool {
+	ok, _ := p.permitReason(host, port)
+	return ok
 }
 
 func (p *EgressProxy) maybeRefreshAllow() {
@@ -171,7 +203,9 @@ func startEgressProxy(taskID, intentID int64, sockPath, upstream string, allow g
 		return nil, err
 	}
 	_ = os.Chmod(sockPath, 0o600)
-	p := &EgressProxy{taskID: taskID, intentID: intentID, path: sockPath, ln: ln, allow: allow, upstream: upstream, lastRefresh: time.Now(), policyFn: policyFn}
+	p := &EgressProxy{taskID: taskID, intentID: intentID, path: sockPath, ln: ln, allow: allow, upstream: upstream, lastRefresh: time.Now(), policyFn: policyFn,
+		auditAgg: map[egressAuditAggKey]*egressAuditBucket{}, auditStop: make(chan struct{}), auditDone: make(chan struct{})}
+	go p.auditLoop()
 	go p.serve()
 	return p, nil
 }
@@ -192,12 +226,20 @@ func (p *EgressProxy) SetAuditMeta(meta map[string]any) {
 	p.metaMu.Unlock()
 }
 
-// Close stops the listener and removes the socket file.
+// Close stops the listener and removes the socket file, flushing pending
+// aggregated egress audit events first.
 func (p *EgressProxy) Close() {
 	if p == nil {
 		return
 	}
 	p.once.Do(func() {
+		if p.auditStop != nil {
+			close(p.auditStop)
+			select {
+			case <-p.auditDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		_ = p.ln.Close()
 		_ = os.Remove(p.path)
 	})
@@ -213,22 +255,166 @@ func (p *EgressProxy) serve() {
 	}
 }
 
+func (p *EgressProxy) auditLoop() {
+	interval := EgressAuditFlushInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	defer close(p.auditDone)
+	for {
+		select {
+		case <-t.C:
+			p.flushAudit()
+		case <-p.auditStop:
+			p.flushAudit()
+			return
+		}
+	}
+}
+
+// audit records one allowed/blocked connection into the in-memory window
+// aggregate. Never blocks the proxy path on DB/hook I/O.
 func (p *EgressProxy) audit(kind, host string, port int, method string, reason string) {
 	if EgressAuditHook == nil {
 		return
 	}
-	meta := map[string]any{"host": host, "port": port, "method": method, "runtime": "bubblewrap-egress"}
-	if reason != "" {
-		meta["reason"] = reason
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "<unknown>"
 	}
-	p.metaMu.RLock()
-	for k, v := range p.auditMeta {
-		if _, exists := meta[k]; !exists {
-			meta[k] = v
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = "OTHER"
+	}
+	now := time.Now()
+	p.auditMu.Lock()
+	if p.auditAgg == nil {
+		p.auditAgg = map[egressAuditAggKey]*egressAuditBucket{}
+	}
+	key := egressAuditAggKey{kind: kind, host: host, method: method, reason: reason}
+	b := p.auditAgg[key]
+	overflowHost := false
+	if b == nil && len(p.auditAgg) >= egressAuditMaxBuckets {
+		// 限制单窗口基数：多余 host 归入 overflow bucket，避免扫描随机网段把内存
+		// 撑爆；保留 sample_hosts 供取证。
+		key = egressAuditAggKey{kind: kind, host: "__overflow__", method: method, reason: reason}
+		b = p.auditAgg[key]
+		overflowHost = true
+	}
+	if b == nil {
+		b = &egressAuditBucket{first: now}
+		p.auditAgg[key] = b
+	}
+	b.count++
+	b.last = now
+	if port > 0 {
+		if b.portMin == 0 || port < b.portMin {
+			b.portMin = port
+		}
+		if port > b.portMax {
+			b.portMax = port
+		}
+		if len(b.samplePorts) < 16 && !intInSlice(b.samplePorts, port) {
+			b.samplePorts = append(b.samplePorts, port)
 		}
 	}
+	if overflowHost {
+		if len(b.sampleHosts) < 8 && !stringInSlice(b.sampleHosts, host) {
+			b.sampleHosts = append(b.sampleHosts, host)
+		}
+	}
+	p.auditMu.Unlock()
+}
+
+func intInSlice(xs []int, v int) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func stringInSlice(xs []string, v string) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// flushAudit writes one aggregated event per bucket for the current window.
+func (p *EgressProxy) flushAudit() {
+	if EgressAuditHook == nil {
+		return
+	}
+	p.auditMu.Lock()
+	buckets := p.auditAgg
+	p.auditAgg = map[egressAuditAggKey]*egressAuditBucket{}
+	p.auditMu.Unlock()
+	if len(buckets) == 0 {
+		return
+	}
+	p.metaMu.RLock()
+	baseMeta := make(map[string]any, len(p.auditMeta)+10)
+	for k, v := range p.auditMeta {
+		baseMeta[k] = v
+	}
 	p.metaMu.RUnlock()
-	EgressAuditHook(p.taskID, p.intentID, kind, meta)
+
+	keys := make([]egressAuditAggKey, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.kind != b.kind {
+			return a.kind < b.kind
+		}
+		if a.host != b.host {
+			return a.host < b.host
+		}
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		return a.reason < b.reason
+	})
+	for _, k := range keys {
+		b := buckets[k]
+		meta := make(map[string]any, len(baseMeta)+14)
+		for mk, mv := range baseMeta {
+			meta[mk] = mv
+		}
+		meta["host"] = k.host
+		meta["method"] = k.method
+		meta["runtime"] = "bubblewrap-egress"
+		if k.reason != "" {
+			meta["reason"] = k.reason
+		}
+		meta["count"] = b.count
+		meta["aggregated"] = true
+		meta["first_seen"] = b.first.UTC().Format(time.RFC3339Nano)
+		meta["last_seen"] = b.last.UTC().Format(time.RFC3339Nano)
+		port := 0
+		if b.portMin > 0 {
+			if b.portMin == b.portMax {
+				port = b.portMin
+			}
+			meta["port_min"] = b.portMin
+			meta["port_max"] = b.portMax
+		}
+		meta["port"] = port
+		if len(b.samplePorts) > 1 {
+			meta["ports_sample"] = append([]int(nil), b.samplePorts...)
+		}
+		if len(b.sampleHosts) > 0 {
+			meta["hosts_sample"] = append([]string(nil), b.sampleHosts...)
+		}
+		EgressAuditHook(p.taskID, p.intentID, k.kind, meta)
+	}
 }
 
 func splitTarget(req *http.Request) (host string, port int, hostport string) {
@@ -276,9 +462,12 @@ func (p *EgressProxy) handle(c net.Conn) {
 		return
 	}
 	host, port, hostport := splitTarget(req)
-	if !p.permits(host, port) {
-		p.audit("egress_blocked", host, port, req.Method, "target not in task scope")
-		body := fmt.Sprintf("egress blocked: %s:%d not in task scope\n", host, port)
+	if ok, reason := p.permitReason(host, port); !ok {
+		if reason == "" {
+			reason = "host_not_in_scope"
+		}
+		p.audit("egress_blocked", host, port, req.Method, reason)
+		body := fmt.Sprintf("egress blocked: %s:%d not in task scope (%s)\n", host, port, reason)
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 		return
 	}

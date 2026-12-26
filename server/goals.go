@@ -105,6 +105,11 @@ func classifyTarget(raw string) (kind, value string) {
 	if net.ParseIP(v) != nil {
 		return "ip", v
 	}
+	if strings.Contains(v, "/") {
+		if _, _, err := net.ParseCIDR(v); err == nil {
+			return "cidr", v
+		}
+	}
 	// host:port（无 scheme）：规范化为 http(s)://host:port 的 service 资产，
 	// 保留端口用于 egress/范围硬边界的端口绑定；否则会被误判成带冒号的域名。
 	if h, p, err := net.SplitHostPort(v); err == nil && h != "" {
@@ -146,15 +151,25 @@ func (s *Server) seedTargetAsset(t *Task, raw string, auth []map[string]any) {
 	if as == nil {
 		return
 	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if kind == "cidr" {
+		// 资产表没有网段类型；CIDR 作为人工声明的任务范围写入 task_scope，
+		// 由 egress allowlist / 范围基线按策略读取（CIDR 原样、不扩）。
+		if _, e := as.AddAgentScopeWithPolicy(taskID, "cidr", value, "创建任务时登记（CIDR 原样透传）", "manual", db.ScopeAutoApproveStandard); e != nil {
+			log.Printf("[seed] task %s: CIDR 范围 %q 登记失败: %v", t.ID, value, e)
+			return
+		}
+		log.Printf("[seed] task %s: 测试范围 cidr %s（原样透传）", t.ID, value)
+		return
+	}
 	if kind == "" {
-		log.Printf("[seed] task %s: 资产 %q 形态无法归类（只支持 URL / IP / 域名），未登记", t.ID, raw)
+		log.Printf("[seed] task %s: 资产 %q 形态无法归类（只支持 URL / IP / CIDR / 域名），未登记", t.ID, raw)
 		return
 	}
 	if gw := s.llmHost(); gw != "" && strings.EqualFold(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(value), "https://"), "http://"), gw) {
 		log.Printf("[seed] task %s: 资产 %q 是 LLM 网关，拒绝作为渗透目标", t.ID, value)
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	var id int64
 	switch kind {
 	case "service":

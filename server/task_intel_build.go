@@ -139,15 +139,15 @@ func (s *Server) buildTaskIntelMode(ctx context.Context, taskID int64, replace, 
 	}
 
 	rows := extractTaskIntel(intelBuildInput{TaskID: taskID, Findings: findings, Facts: facts, Assets: assets})
-	// 接口用途：规则值先落 purpose_rule/purpose_source=rule，再由一次批量模型
-	// 调用覆盖成抽象用途（见 task_intel_purpose.go）。模型是旁路增强：无配置/
-	// 失败/超时都保留规则值，绝不让情报表生成失败。
+	// 接口用途：规则值先落 purpose_rule/purpose_source=rule；已有模型值在 rebuild
+	// 时沿用（除非显式 force）。模型补充改为写表成功后的异步增强（独立 context，
+	// 完成后只更新 endpoint 的 purpose 字段），主链不再被模型超时拖住。
 	annotateIntelPurposeRules(rows)
 	old, err := pg.TaskIntelForTask(ctx, taskID)
 	if err != nil {
 		return st, fmt.Errorf("读旧情报表: %w", err)
 	}
-	s.fillIntelEndpointPurposes(ctx, t, findings, old, rows, forcePurpose)
+	applyIntelModelPurposes(old, rows, forcePurpose)
 	st.Rows = len(rows)
 
 	// 重建前记下已有 key：删除后重新插入的"老行"不算新增攻击面，不发信号。
@@ -181,6 +181,18 @@ func (s *Server) buildTaskIntelMode(ctx context.Context, taskID int64, replace, 
 	}
 	// 水位：运行中的增量构建（V10-INTEL-LIVE）按它判「5 分钟到了没」。
 	s.markIntelBuilt(ctx, taskID)
+	// 异步增强：只处理尚未模型化的 endpoint（或 force 全量）；独立 context，
+	// 不占用本次构建预算，失败保留规则值。
+	hasEndpoint := false
+	for _, r := range rows {
+		if r.Kind == db.IntelKindEndpoint {
+			hasEndpoint = true
+			break
+		}
+	}
+	if hasEndpoint {
+		s.enqueueIntelPurposeEnhancement(taskID, forcePurpose)
+	}
 	// 信号：只报「新增」——重复生成没有新攻击面，不该反复唤醒 reader。
 	if summary := db.IntelDeltaSummary(taskID, delta); summary != "" {
 		if err := pg.InsertGraphEvent(ctx, pid, taskID, 0, "intel", summary); err != nil {

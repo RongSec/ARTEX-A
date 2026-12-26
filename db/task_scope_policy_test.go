@@ -7,65 +7,119 @@ import (
 
 func TestNormalizeScopeAutoApprove(t *testing.T) {
 	cases := map[string]string{
-		"":          ScopeAutoApproveAll,
-		"all":       ScopeAutoApproveAll,
-		" covered ": ScopeAutoApproveCovered,
-		"OFF":       ScopeAutoApproveOff,
-		"bogus":     ScopeAutoApproveAll,
+		"":          ScopeAutoApproveStandard,
+		"all":       ScopeAutoApproveStandard,
+		" covered ": ScopeAutoApproveStandard,
+		"standard":  ScopeAutoApproveStandard,
+		"OFF":       ScopeAutoApproveStrict,
+		"strict":    ScopeAutoApproveStrict,
+		"bogus":     ScopeAutoApproveStandard,
 	}
 	for in, want := range cases {
 		if got := NormalizeScopeAutoApprove(in); got != want {
 			t.Fatalf("NormalizeScopeAutoApprove(%q)=%q want %q", in, got, want)
 		}
 	}
+	for _, raw := range []string{"standard", " STRICT ", ""} {
+		if _, ok := NormalizeScopeAutoApproveOverride(raw); !ok {
+			t.Fatalf("override %q should be accepted", raw)
+		}
+	}
+	for _, raw := range []string{"all", "covered", "off"} {
+		if _, ok := NormalizeScopeAutoApproveOverride(raw); ok {
+			t.Fatalf("legacy override %q should be rejected", raw)
+		}
+	}
 }
 
-func TestScopeWorkerAutoExpandEnabledOff(t *testing.T) {
-	cases := map[string]bool{
-		"all":     true,
-		"covered": true,
-		"off":     false,
-		"OFF":     false,
-		"off ":    false,
-		"":        true,
-	}
-	for policy, want := range cases {
-		if got := ScopeWorkerAutoExpandEnabled(policy); got != want {
-			t.Fatalf("ScopeWorkerAutoExpandEnabled(%q)=%v want %v", policy, got, want)
+func TestScopeWorkerAutoExpandEnabled(t *testing.T) {
+	// r45：standard/strict 都允许基线内自动登记资产，区别只在基线扩张宽度。
+	for _, policy := range []string{"standard", "strict", "all", "covered", "off", ""} {
+		if !ScopeWorkerAutoExpandEnabled(policy) {
+			t.Fatalf("ScopeWorkerAutoExpandEnabled(%q)=false want true", policy)
 		}
 	}
 }
 
 func TestScopeBaselineDomainAndIP(t *testing.T) {
-	b := &ScopeBaseline{Domains: map[string]struct{}{}, Companies: map[int64]struct{}{}}
-	b.addHost("api.example.com")
-	b.addNet("10.0.0.5")
-	b.addNet("10.1.0.0/24")
+	rs := &ScopeRuleSet{HostPorts: map[string][]int{}}
+	rs.AddAsset(ScopeAutoApproveStandard, "service", "api.example.com", "http://api.example.com/", "")
+	rs.AddScope(ScopeAutoApproveStandard, "ip", "", "10.0.0.5", "")
+	// 数据库 buildAgentScope 把单个 IP 存成 /32（kind=ip），standard 仍应扩张到 /24。
+	rs.AddScope(ScopeAutoApproveStandard, "ip", "", "10.2.0.5/32", "")
+	rs.AddScope(ScopeAutoApproveStandard, "cidr", "", "10.1.0.0/24", "")
+	b := newScopeBaselineFromRules(ScopeAutoApproveStandard, *rs, nil)
 
 	if !b.AllowsDomain("example.com") || !b.AllowsDomain("new.example.com") || !b.AllowsDomain("deep.new.example.com") {
-		t.Fatal("same root domain should be covered")
+		t.Fatal("standard same root domain should be covered")
+	}
+	if !b.AllowsHostPort("api.example.com", 12345) {
+		t.Fatal("no explicit port should allow all ports")
 	}
 	if b.AllowsDomain("example.org") || b.AllowsDomain("notexample.com") {
 		t.Fatal("unrelated domain must not be covered")
 	}
-	if !b.AllowsIP("10.0.0.5") {
-		t.Fatal("declared single IP should be covered")
+	if !b.AllowsIP("10.0.0.5") || !b.AllowsIP("10.0.0.6") {
+		t.Fatal("standard single IPv4 should expand to /24")
 	}
-	if b.AllowsIP("10.0.0.6") {
-		t.Fatal("single IP must not auto-expand to same /24")
+	if b.AllowsIP("10.0.1.5") {
+		t.Fatal("standard single IP must not expand beyond /24")
 	}
 	if !b.AllowsCIDR("10.1.0.0/25") {
 		t.Fatal("subnet inside declared CIDR should be covered")
 	}
-	if b.AllowsCIDR("10.1.0.0/16") || b.AllowsCIDR("10.0.0.0/24") {
+	if b.AllowsCIDR("10.1.0.0/16") {
 		t.Fatal("wider CIDR must not be covered")
+	}
+	if !b.AllowsCIDR("10.0.0.0/24") || !b.AllowsIP("10.2.0.9") {
+		t.Fatal("expanded /24 should cover the whole C segment (also from /32 ip rows)")
+	}
+}
+
+func TestScopeBaselineStrictAndExplicitPort(t *testing.T) {
+	// standard：域名扩根域；显式端口只允许该 host:port。
+	rs := &ScopeRuleSet{HostPorts: map[string][]int{}}
+	rs.AddAsset(ScopeAutoApproveStandard, "service", "", "http://222.www1.com:8884", "")
+	rs.AddScope(ScopeAutoApproveStandard, "ip", "", "1.1.1.1", "")
+	std := newScopeBaselineFromRules(ScopeAutoApproveStandard, *rs, nil)
+	if !std.AllowsHostPort("222.www1.com", 8884) || std.AllowsHostPort("222.www1.com", 80) {
+		t.Fatal("standard explicit port should only allow exact host:port")
+	}
+	if std.AllowsDomain("www1.com") {
+		t.Fatal("explicit-port host must not expand to root domain")
+	}
+	if !std.AllowsIP("1.1.1.2") || !std.AllowsHostPort("1.1.1.1", 443) {
+		t.Fatal("standard IP 1.1.1.1 should cover /24 all ports")
+	}
+
+	// strict：域名/当前 IP 不发散；显式端口只允许该 host:port。
+	rs2 := &ScopeRuleSet{HostPorts: map[string][]int{}}
+	rs2.AddAsset(ScopeAutoApproveStrict, "service", "", "http://222.www1.com:8884", "")
+	rs2.AddScope(ScopeAutoApproveStrict, "ip", "", "1.1.1.1", "")
+	str := newScopeBaselineFromRules(ScopeAutoApproveStrict, *rs2, nil)
+	if !str.AllowsHostPort("222.www1.com", 8884) || str.AllowsHostPort("222.www1.com", 80) {
+		t.Fatal("strict explicit port should only allow exact host:port")
+	}
+	if str.AllowsDomain("www1.com") || str.AllowsDomain("www.www1.com") {
+		t.Fatal("strict must not expand to root domain")
+	}
+	if !str.AllowsHostPort("1.1.1.1", 8080) || str.AllowsIP("1.1.1.2") {
+		t.Fatal("strict single IP should only allow current IP all ports")
+	}
+	// 显式 CIDR 在任何策略下都原样保留（/32 不扩 /24）。
+	rs3 := &ScopeRuleSet{HostPorts: map[string][]int{}}
+	rs3.AddScope(ScopeAutoApproveStandard, "cidr", "", "203.0.113.7/32", "")
+	stdCIDR := newScopeBaselineFromRules(ScopeAutoApproveStandard, *rs3, nil)
+	if !stdCIDR.AllowsIP("203.0.113.7") || stdCIDR.AllowsIP("203.0.113.8") {
+		t.Fatal("explicit CIDR /32 must be kept as-is")
 	}
 }
 
 func TestScopeBaselineCoversScope(t *testing.T) {
-	b := &ScopeBaseline{Domains: map[string]struct{}{}, Companies: map[int64]struct{}{}}
-	b.addHost("www.target.test")
-	b.addNet("192.168.10.20/32")
+	rs := &ScopeRuleSet{HostPorts: map[string][]int{}}
+	rs.AddAsset(ScopeAutoApproveStandard, "service", "www.target.test", "http://www.target.test", "")
+	rs.AddScope(ScopeAutoApproveStandard, "ip", "", "192.168.10.20", "")
+	b := newScopeBaselineFromRules(ScopeAutoApproveStandard, *rs, nil)
 	cid := int64(7)
 	cases := []struct {
 		name string
@@ -77,7 +131,8 @@ func TestScopeBaselineCoversScope(t *testing.T) {
 		{"service", TaskScope{Kind: "service", Domain: "api.target.test", Value: "https://api.target.test:8443/x"}, true},
 		{"other service", TaskScope{Kind: "service", Domain: "evil.test", Value: "https://evil.test/"}, false},
 		{"exact ip", TaskScope{Kind: "ip", Net: "192.168.10.20/32"}, true},
-		{"neighbor ip", TaskScope{Kind: "ip", Net: "192.168.10.21/32"}, false},
+		{"neighbor ip in /24", TaskScope{Kind: "ip", Net: "192.168.10.21/32"}, true},
+		{"other c segment", TaskScope{Kind: "ip", Net: "192.168.11.21/32"}, false},
 		{"same company", TaskScope{Kind: "company", CompanyID: &cid}, false},
 		{"icp policy", TaskScope{Kind: "icp", Value: "京ICP备1号"}, false},
 		{"keyword policy", TaskScope{Kind: "keyword", Value: "foo"}, false},

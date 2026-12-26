@@ -8,7 +8,7 @@ func TestAllowlistPermitsHostPort(t *testing.T) {
 		RootDomains: []string{"corp.test"},
 		CIDRs:       []string{"10.10.0.0/16"},
 		ResolvedIPs: []string{"192.0.2.23"},
-		HostPorts:   map[string][]int{"192.168.225.28": {8080}},
+		HostPorts:   map[string][]int{"192.168.225.28": {8080}, "198.51.100.20": {8080}},
 	}
 	cases := []struct {
 		host string
@@ -19,7 +19,10 @@ func TestAllowlistPermitsHostPort(t *testing.T) {
 		{"a.b.corp.test", 443, true},
 		{"10.10.3.4", 8080, true},
 		{"192.168.225.28", 8080, true},
-		{"192.168.225.28", 8443, false},
+		// 无端口限制规则（Hosts）与 HostPorts 并集：无限制优先。
+		{"192.168.225.28", 8443, true},
+		{"198.51.100.20", 8080, true},
+		{"198.51.100.20", 8443, false},
 		{"192.0.2.23", 8080, true},
 		{"evil.example.org", 443, false},
 	}

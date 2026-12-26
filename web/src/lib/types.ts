@@ -55,7 +55,7 @@ export interface Task {
   // 蜜罐对抗模式与任务级硬预算（v0.4.48）。
   scope_enforce?: boolean; // 任务级范围硬边界开关（历史字段）
   /** 任务级范围扩张审批策略覆盖；空/缺省=继承所属项目，再继承系统全局策略。 */
-  scope_auto_approve?: "" | "all" | "covered" | "off" | string;
+  scope_auto_approve?: "" | "standard" | "strict" | string;
   honeypot_mode?: "off" | "standard" | "strict" | string;
   /** 任务级运行时沙箱/egress 开关（r37 起与 honeypot_mode 解耦，各管各的）。 */
   sandbox_enabled?: boolean;
@@ -135,7 +135,7 @@ export interface HoneypotPolicy {
     host_cooldown_seconds: number;
   };
   scope: {
-    auto_approve: "all" | "covered" | "off" | string;
+    auto_approve: "standard" | "strict" | string;
     auto_approve_baseline?: boolean;
     max_violations: number;
     pause_on_max_violations: boolean;
@@ -2031,7 +2031,7 @@ export interface Project {
   /** 项目默认范围硬边界开关：新建/批量下发的任务默认继承，任务级可单独覆盖。 */
   scope_enforce?: boolean;
   /** 项目级范围扩张审批策略覆盖；空=继承系统全局策略；任务未设置时继承本值。 */
-  scope_auto_approve?: "" | "all" | "covered" | "off" | string;
+  scope_auto_approve?: "" | "standard" | "strict" | string;
   /** 项目默认运行时沙箱/egress 开关：新建/批量/同步新增任务默认继承，与蜜罐模式独立。 */
   sandbox_enabled?: boolean;
   /** 项目级蜜罐命令对抗开关（off/standard/strict），与沙箱独立；r44 起仅兼容保留。 */

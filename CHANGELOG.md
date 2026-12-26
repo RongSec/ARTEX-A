@@ -2,7 +2,17 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [v0.4.49] - 2026-12-26
+
+### r45：egress 两源模型 + standard/strict 范围策略 + egress 事件聚合 + task-intel 异步增强
+- **egress 两源模型（对齐 Pojun）**：预设公共白名单（base-domains 语义，裸域名按根域后缀全端口，显式 host:port 仅该端口）+ 任务已批准资产范围（创建任务输入/manual/scope approved）；域名走当前环境 DNS + 公网 DNS 双解析，IP 字面量直接使用不走 DNS；不再按历史 service URL 端口钉死同 IP/同域名其他端口。
+- **范围扩张审批策略收敛两档**：取消旧 all，仅保留 `standard`（标准：基线内域名→根域、IPv4 单 IP→/24、显式 CIDR 原样）与 `strict`（严格：仅给定域名/当前 IP、CIDR 原样）；两种策略下输入带显式端口仅允许该 host:port，无端口允许展开范围全端口。父级配置、任务/项目/全局配置、Schema 迁移、提示词与前端下拉同步；旧 all/covered 迁移为 standard、off 迁移为 strict。
+- **任务输入 CIDR**：创建任务时 CIDR 不再被丢弃，以 manual approved 范围写入 task_scope（原样透传），进入基线/egress CIDR 集合与范围缺口查询。
+- **批准范围进入测试资产**：自动/人工批准的 service/root_domain/subdomain/ip 范围统一物化/关联任务资产（source=scope），进入覆盖度、未测清单、收官门禁；仅 host:port 范围不再被空范围判定误拒。
+- **egress 事件聚合限流**：代理内按 `(kind,host,method,reason)` 10s 窗口聚合（单窗口上限 64 桶，超出归并 overflow 并保留样本），以 count/port 范围/首末时间写一条摘要，解决逐连接写库膨胀。
+- **task-intel 情报表异步增强**：主链只做规则抽取与落库，不阻塞；后台独立 context、并发上限 2、MaxTokens=4096、60s 超时 + 重试 1 次，支持截断 JSON 抢救已完整条目，仅按 endpoint key 增量写回 model 用途，不覆盖已有模型结果（force 除外）。
+- **list_facts 未知工具修复**：worker 工具集不再暴露 list_facts，描述去除误导引用并覆盖工具描述；norma 对未知工具返回 `unknown tool "x"; available tools: ...` 并记录 WARN，避免模型靠猜工具名空转。
+- **测试**：VM Ubuntu + 本地 PG 跑通 db/guard/server/agent/norma 的 r45 定向用例（范围策略、物化、两源 allowlist、事件聚合、intel 异步/截断/幂等、未知工具、CIDR 分类）；前端 `next build` 通过。
 
 ### r44：已批准范围纳入「测试资产」+ 任务/项目级范围扩张策略 + 移除表单蜜罐模式
 - **测试资产同源（对齐 Pojun `add_task_scope` 增长语义）**：`EnsureScopeTargetAsset` 不再因全局已有匹配资产就提前返回，始终为自动/人工批准的 service/url/root_domain/subdomain/ip 范围确保具体代表资产并挂到任务，`task_asset_links.source` 记为 `scope`（已有全局资产直接关联，不重复造行）。`DeclaredTaskAssetSources` 改为 `task/manual/scope`：批准后的新目标自动出现在总览「测试资产」卡并参与覆盖度/收官门禁；`SetTaskAssetSource` 保护 `scope` 不被 agent/system 覆盖；启动回填会把存量 approved 范围关联并升级为 `scope`。

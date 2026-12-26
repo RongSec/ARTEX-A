@@ -167,58 +167,75 @@ func dualResolveHost(host string) dualDNSResult {
 	return res
 }
 
+type parsedAllowEntry struct {
+	Host  string
+	Root  string
+	CIDR  string
+	Ports []int
+}
+
 // parseExtraAllowlistEntry parses one line/token from network_egress_extra_allowlist.
-// Supported: host, host:port, http(s)://host[:port], and *.rootdomain.
-func parseExtraAllowlistEntry(raw string) (host string, root string, ports []int, ok bool) {
+// Pojun base-domain 语义：裸域名 = 该域名及子域后缀（全端口），*.domain 同义；
+// 只有显式 host:port / http(s)://host:port 才限制端口；裸 IP/CIDR 全端口。
+func parseExtraAllowlistEntry(raw string) (parsedAllowEntry, bool) {
 	tok := strings.TrimSpace(raw)
 	if tok == "" || strings.HasPrefix(tok, "#") {
-		return "", "", nil, false
+		return parsedAllowEntry{}, false
 	}
-	if strings.HasPrefix(strings.ToLower(tok), "http://") || strings.HasPrefix(strings.ToLower(tok), "https://") {
+	if strings.Contains(tok, "://") {
 		u, err := url.Parse(tok)
-		if err != nil {
-			return "", "", nil, false
+		if err != nil || u == nil {
+			return parsedAllowEntry{}, false
 		}
 		h := guard.NormalizeHost(u.Hostname())
 		if h == "" {
-			return "", "", nil, false
+			return parsedAllowEntry{}, false
 		}
-		port := 0
-		if p := u.Port(); p != "" {
-			port, _ = strconv.Atoi(p)
-		}
-		if port <= 0 {
-			if strings.EqualFold(u.Scheme, "https") {
-				port = 443
-			} else {
-				port = 80
+		if p := strings.TrimSpace(u.Port()); p != "" {
+			port, perr := strconv.Atoi(p)
+			if perr != nil || port <= 0 || port > 65535 {
+				return parsedAllowEntry{}, false
 			}
+			return parsedAllowEntry{Host: h, Ports: []int{port}}, true
 		}
-		return h, "", []int{port}, true
+		if net.ParseIP(h) != nil {
+			return parsedAllowEntry{Host: h}, true
+		}
+		return parsedAllowEntry{Root: h}, true
 	}
 	if strings.HasPrefix(tok, "*.") {
-		root := strings.ToLower(strings.Trim(strings.TrimPrefix(tok, "*."), "."))
-		if root == "" || !strings.Contains(root, ".") {
-			return "", "", nil, false
+		root := guard.NormalizeHost(strings.TrimPrefix(tok, "*."))
+		if root == "" || net.ParseIP(root) != nil || !strings.Contains(root, ".") {
+			return parsedAllowEntry{}, false
 		}
-		return "", root, nil, true
+		return parsedAllowEntry{Root: root}, true
+	}
+	if strings.Contains(tok, "/") {
+		if _, n, err := net.ParseCIDR(tok); err == nil && n != nil {
+			return parsedAllowEntry{CIDR: n.String()}, true
+		}
+		return parsedAllowEntry{}, false
 	}
 	if h, p, err := net.SplitHostPort(tok); err == nil {
-		host = guard.NormalizeHost(h)
-		port, _ := strconv.Atoi(p)
-		if host == "" || port <= 0 || port > 65535 {
-			return "", "", nil, false
+		host := guard.NormalizeHost(h)
+		port, perr := strconv.Atoi(p)
+		if host == "" || perr != nil || port <= 0 || port > 65535 {
+			return parsedAllowEntry{}, false
 		}
-		return host, "", []int{port}, true
+		return parsedAllowEntry{Host: host, Ports: []int{port}}, true
 	}
-	host = guard.NormalizeHost(tok)
-	if host == "" || net.ParseIP(host) != nil {
-		return host, "", nil, host != "" // IP literal: allow all ports
+	host := guard.NormalizeHost(tok)
+	if host == "" {
+		return parsedAllowEntry{}, false
+	}
+	if net.ParseIP(host) != nil {
+		return parsedAllowEntry{Host: host}, true
 	}
 	if !strings.Contains(host, ".") {
-		return "", "", nil, false
+		return parsedAllowEntry{}, false
 	}
-	return host, "", []int{80, 443}, true
+	// 裸域名按 Pojun base-domain 处理：自身及子域后缀、全端口。
+	return parsedAllowEntry{Root: host}, true
 }
 
 func unionPorts(dst []int, ports []int) []int {
@@ -254,10 +271,63 @@ func hostPortsFor(host string, hostPorts map[string][]int) ([]int, bool) {
 	return nil, false
 }
 
-// applyExtraEgressAllowlist merges the policy's public internet whitelist (github,
-// NVD, CVE...) into the task allowlist. Entries are exact hosts unless prefixed
-// with "*." (root-domain wildcard). Default ports are 80/443 unless explicitly
-// pinned with :port. Host and resolved-IP restrictions are applied in finalize.
+// scopeRuleUnrestrictedHost 检查 host 是否已被无端口限制规则覆盖（Hosts/
+// RootDomains/CIDRs/ResolvedIPs）。命中时显式端口限制不生效（并集语义）。
+func scopeRuleUnrestrictedHost(out *guard.ScopeAllowlist, host string) bool {
+	if out == nil {
+		return false
+	}
+	h := guard.NormalizeHost(host)
+	if h == "" {
+		return false
+	}
+	for _, x := range out.Hosts {
+		if guard.NormalizeHost(x) == h {
+			return true
+		}
+	}
+	for _, r := range out.RootDomains {
+		nr := strings.ToLower(strings.Trim(strings.TrimSpace(r), "."))
+		if nr != "" && (h == nr || strings.HasSuffix(h, "."+nr)) {
+			return true
+		}
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		for _, c := range out.CIDRs {
+			if _, n, err := net.ParseCIDR(c); err == nil && n != nil && n.Contains(ip) {
+				return true
+			}
+		}
+		for _, rip := range out.ResolvedIPs {
+			if guard.NormalizeHost(rip) == h {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scopeHostRestriction returns the effective port rule for an allowed host:
+// restricted=false means all ports; allowed=false means host is not in scope.
+func scopeHostRestriction(out *guard.ScopeAllowlist, host string) (ports []int, restricted bool, allowed bool) {
+	if out == nil {
+		return nil, false, false
+	}
+	h := guard.NormalizeHost(host)
+	if h == "" {
+		return nil, false, false
+	}
+	if scopeRuleUnrestrictedHost(out, h) {
+		return nil, false, true
+	}
+	if ports, ok := hostPortsFor(h, out.HostPorts); ok {
+		return ports, true, true
+	}
+	return nil, false, false
+}
+
+// applyExtraEgressAllowlist merges the policy's preset public whitelist (Pojun
+// base-domain semantics) into the task allowlist.
 func applyExtraEgressAllowlist(out *guard.ScopeAllowlist, raw string) {
 	if out == nil || strings.TrimSpace(raw) == "" {
 		return
@@ -268,41 +338,95 @@ func applyExtraEgressAllowlist(out *guard.ScopeAllowlist, raw string) {
 	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
 	}) {
-		host, root, ports, ok := parseExtraAllowlistEntry(tok)
+		ent, ok := parseExtraAllowlistEntry(tok)
 		if !ok {
 			continue
 		}
-		if root != "" {
-			out.RootDomains = append(out.RootDomains, root)
-			continue
-		}
-		if host == "" {
-			continue
-		}
-		out.Hosts = append(out.Hosts, host)
-		if len(ports) > 0 {
-			out.HostPorts[host] = unionPorts(out.HostPorts[host], ports)
-		} else {
-			// Explicit IP literal without port: unrestricted, remove any pin.
-			delete(out.HostPorts, host)
+		switch {
+		case ent.CIDR != "":
+			out.CIDRs = append(out.CIDRs, ent.CIDR)
+		case ent.Root != "":
+			out.RootDomains = append(out.RootDomains, ent.Root)
+		case ent.Host != "":
+			if len(ent.Ports) == 0 {
+				if !scopeRuleUnrestrictedHost(out, ent.Host) {
+					out.Hosts = append(out.Hosts, ent.Host)
+				}
+				delete(out.HostPorts, ent.Host)
+			} else if !scopeRuleUnrestrictedHost(out, ent.Host) {
+				out.HostPorts[ent.Host] = unionPorts(out.HostPorts[ent.Host], ent.Ports)
+			}
 		}
 	}
 }
 
-// finalizeAllowedScope resolves every approved hostname with both the current
-// environment DNS and public DNS, merges recorded resolutions, and binds each
-// resolved IP to the same port restrictions as its host (e.g. a target pinned to
-// :8801 allows only 10.x:8801 and public-ip:8801, never :8443 on that host).
-func finalizeAllowedScope(ctx context.Context, recorded map[string][]int, out *guard.ScopeAllowlist) {
-	if out == nil {
+func scopeIPInCIDRs(out *guard.ScopeAllowlist, ip net.IP) bool {
+	if out == nil || ip == nil {
+		return false
+	}
+	for _, c := range out.CIDRs {
+		if _, n, err := net.ParseCIDR(c); err == nil && n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyRecordedScopeResolutions 把持久化的 host→IP 记录纳入 allowlist；端口规则
+// 只按当前 host 的 allowlist 规则决定（不信任旧 asset_network_resolutions.port，
+// 避免历史 service URL 的端口把同 IP/同域名的其他端口钉死）。
+func applyRecordedScopeResolutions(out *guard.ScopeAllowlist, records []db.TaskNetworkResolutionRecord) {
+	if out == nil || len(records) == 0 {
 		return
 	}
 	if out.HostPorts == nil {
 		out.HostPorts = map[string][]int{}
 	}
-	// Remove duplicate/empty Hosts and RootDomains first.
+	for _, rec := range records {
+		ip := net.ParseIP(strings.TrimSpace(rec.IP))
+		if ip == nil || rec.IP == "" {
+			continue
+		}
+		host := guard.NormalizeHost(rec.Host)
+		if host == "" {
+			continue
+		}
+		ports, restricted, allowed := scopeHostRestriction(out, host)
+		if !allowed {
+			continue
+		}
+		s := ip.String()
+		if restricted {
+			if scopeRuleUnrestrictedHost(out, s) || scopeIPInCIDRs(out, ip) {
+				continue
+			}
+			out.HostPorts[s] = unionPorts(out.HostPorts[s], ports)
+		} else {
+			dup := false
+			for _, rip := range out.ResolvedIPs {
+				if guard.NormalizeHost(rip) == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out.ResolvedIPs = append(out.ResolvedIPs, s)
+			}
+			delete(out.HostPorts, s)
+		}
+	}
+}
+
+// finalizeAllowedScope canonicalizes the allowlist, resolves approved domain
+// hosts (and base-domain roots) with current environment + public DNS, and
+// applies the host's unrestricted/restricted rule to their resolved IPs.
+func finalizeAllowedScope(ctx context.Context, out *guard.ScopeAllowlist) {
+	if out == nil {
+		return
+	}
+	// 1) Normalize host / root / CIDR.
 	hostSeen := map[string]bool{}
-	hosts := make([]string, 0, len(out.Hosts)+len(out.HostPorts))
+	hosts := make([]string, 0, len(out.Hosts))
 	for _, h := range out.Hosts {
 		nh := guard.NormalizeHost(h)
 		if nh == "" || hostSeen[nh] {
@@ -310,19 +434,6 @@ func finalizeAllowedScope(ctx context.Context, recorded map[string][]int, out *g
 		}
 		hostSeen[nh] = true
 		hosts = append(hosts, nh)
-	}
-	// Every port-pinned host must also be an allowed host (some legacy assets
-	// stored only url without domain).
-	hpKeys := make([]string, 0, len(out.HostPorts))
-	for k := range out.HostPorts {
-		hpKeys = append(hpKeys, guard.NormalizeHost(k))
-	}
-	for _, h := range hpKeys {
-		if h == "" || hostSeen[h] {
-			continue
-		}
-		hostSeen[h] = true
-		hosts = append(hosts, h)
 	}
 	rootSeen := map[string]bool{}
 	roots := make([]string, 0, len(out.RootDomains))
@@ -337,107 +448,28 @@ func finalizeAllowedScope(ctx context.Context, recorded map[string][]int, out *g
 	cidrSeen := map[string]bool{}
 	cidrs := make([]string, 0, len(out.CIDRs))
 	for _, c := range out.CIDRs {
-		c = strings.TrimSpace(c)
-		if c == "" || cidrSeen[c] {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(c))
+		if err != nil || n == nil {
 			continue
 		}
-		cidrSeen[c] = true
-		cidrs = append(cidrs, c)
+		key := n.String()
+		if cidrSeen[key] {
+			continue
+		}
+		cidrSeen[key] = true
+		cidrs = append(cidrs, key)
 	}
+	sort.Strings(hosts)
+	sort.Strings(roots)
+	sort.Strings(cidrs)
 	out.Hosts, out.RootDomains, out.CIDRs = hosts, roots, cidrs
 
-	resolvedSeen := map[string]bool{}
-	unrestrictedIP := map[string]bool{}
-	var resolved []string
-	applyIP := func(rawIP string, ports []int, restricted bool) {
-		ip := net.ParseIP(strings.TrimSpace(rawIP))
-		if ip == nil {
-			return
-		}
-		s := ip.String()
-		if !resolvedSeen[s] {
-			resolvedSeen[s] = true
-			resolved = append(resolved, s)
-		}
-		if restricted {
-			if unrestrictedIP[s] {
-				return
-			}
-			out.HostPorts[s] = unionPorts(out.HostPorts[s], ports)
-		} else {
-			unrestrictedIP[s] = true
-			delete(out.HostPorts, s)
-		}
-	}
-	// 1) Persisted records (also survive transient DNS failure).
-	recordedKeys := make([]string, 0, len(recorded))
-	for ip := range recorded {
-		recordedKeys = append(recordedKeys, ip)
-	}
-	sort.Strings(recordedKeys)
-	for _, ip := range recordedKeys {
-		ports := recorded[ip]
-		any := false
-		var concrete []int
-		for _, p := range ports {
-			if p <= 0 {
-				any = true
-			} else {
-				concrete = append(concrete, p)
-			}
-		}
-		if any {
-			applyIP(ip, nil, false)
-		} else if len(concrete) > 0 {
-			applyIP(ip, concrete, true)
-		}
-	}
-	// 2) Fresh dual DNS resolution for every approved hostname. 并发解析并限制
-	// 并发度：guard 每次工具调用都会走到这里（有 5min 缓存），串行解析 15+ 个
-	// 外网白名单域名在 DNS 慢时会明显拖慢工具调用。
-	type resolveOutcome struct {
-		host       string
-		ports      []int
-		restricted bool
-		res        dualDNSResult
-	}
-	outcomes := make([]resolveOutcome, 0, len(out.Hosts))
-	var omu sync.Mutex
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	for _, h := range out.Hosts {
-		if containsWildcard(h) {
-			continue
-		}
-		h := h
-		ports, restricted := hostPortsFor(h, out.HostPorts)
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			res := dualResolveHost(h)
-			omu.Lock()
-			outcomes = append(outcomes, resolveOutcome{host: h, ports: ports, restricted: restricted, res: res})
-			omu.Unlock()
-		}()
-	}
-	wg.Wait()
-	sort.Slice(outcomes, func(i, j int) bool { return outcomes[i].host < outcomes[j].host })
-	for _, oc := range outcomes {
-		for _, ip := range append(append([]string{}, oc.res.Local...), oc.res.Public...) {
-			applyIP(ip, oc.ports, oc.restricted)
-		}
-	}
-	sort.Strings(resolved)
-	out.ResolvedIPs = resolved
-	// Clean HostPorts keys normalized and dedupe ports.
-	cleaned := map[string][]int{}
+	// 2) Split existing HostPorts into hostname restrictions and already-resolved
+	// IP restrictions; unrestricted rules win over explicit-port pins.
+	hostRestricted := map[string][]int{}
+	ipRestricted := map[string][]int{}
 	for k, ports := range out.HostPorts {
 		nk := guard.NormalizeHost(k)
-		if nk == "" {
-			nk = strings.TrimSpace(k)
-		}
 		if nk == "" {
 			continue
 		}
@@ -445,7 +477,125 @@ func finalizeAllowedScope(ctx context.Context, recorded map[string][]int, out *g
 		if len(ports) == 0 {
 			continue
 		}
-		cleaned[nk] = unionPorts(cleaned[nk], ports)
+		if ip := net.ParseIP(nk); ip != nil {
+			if scopeIPInCIDRs(out, ip) || scopeRuleUnrestrictedHost(out, nk) {
+				continue
+			}
+			ipRestricted[nk] = unionPorts(ipRestricted[nk], ports)
+		} else {
+			if scopeRuleUnrestrictedHost(out, nk) {
+				continue
+			}
+			hostRestricted[nk] = unionPorts(hostRestricted[nk], ports)
+		}
+	}
+
+	// 3) Seed unrestricted resolved IPs from recorded / existing ResolvedIPs.
+	unrestrictedIP := map[string]bool{}
+	for _, rip := range out.ResolvedIPs {
+		ip := net.ParseIP(strings.TrimSpace(rip))
+		if ip == nil {
+			continue
+		}
+		s := ip.String()
+		unrestrictedIP[s] = true
+		delete(ipRestricted, s)
+	}
+	for s := range ipRestricted {
+		if ip := net.ParseIP(s); ip != nil && scopeIPInCIDRs(out, ip) {
+			delete(ipRestricted, s)
+		}
+	}
+
+	// 4) Resolve unrestricted hosts/roots and restricted hostnames with both
+	// current-environment and public DNS; IP literals short-circuit in dualResolveHost.
+	type resolveOutcome struct {
+		host       string
+		ports      []int
+		restricted bool
+		res        dualDNSResult
+	}
+	tasks := make([]resolveOutcome, 0, len(out.Hosts)+len(out.RootDomains)+len(hostRestricted))
+	for _, h := range out.Hosts {
+		if containsWildcard(h) {
+			continue
+		}
+		tasks = append(tasks, resolveOutcome{host: h})
+	}
+	for _, r := range out.RootDomains {
+		if containsWildcard(r) {
+			continue
+		}
+		tasks = append(tasks, resolveOutcome{host: r})
+	}
+	for h, ports := range hostRestricted {
+		if containsWildcard(h) || scopeRuleUnrestrictedHost(out, h) {
+			continue
+		}
+		tasks = append(tasks, resolveOutcome{host: h, ports: ports, restricted: true})
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].host < tasks[j].host })
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i := range tasks {
+		i := i
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			tasks[i].res = dualResolveHost(tasks[i].host)
+		}()
+	}
+	wg.Wait()
+
+	applyIP := func(rawIP string, ports []int, restricted bool) {
+		ip := net.ParseIP(strings.TrimSpace(rawIP))
+		if ip == nil {
+			return
+		}
+		s := ip.String()
+		if restricted {
+			if unrestrictedIP[s] || scopeIPInCIDRs(out, ip) {
+				return
+			}
+			ipRestricted[s] = unionPorts(ipRestricted[s], ports)
+			return
+		}
+		unrestrictedIP[s] = true
+		delete(ipRestricted, s)
+	}
+	for _, oc := range tasks {
+		for _, ip := range append(append([]string{}, oc.res.Local...), oc.res.Public...) {
+			applyIP(ip, oc.ports, oc.restricted)
+		}
+	}
+
+	resolved := make([]string, 0, len(unrestrictedIP))
+	for ip := range unrestrictedIP {
+		resolved = append(resolved, ip)
+	}
+	sort.Strings(resolved)
+	out.ResolvedIPs = resolved
+
+	cleaned := map[string][]int{}
+	for h, ports := range hostRestricted {
+		ports = unionPorts(nil, ports)
+		if len(ports) > 0 && !scopeRuleUnrestrictedHost(out, h) {
+			cleaned[h] = ports
+		}
+	}
+	for ip, ports := range ipRestricted {
+		if unrestrictedIP[ip] {
+			continue
+		}
+		if parsed := net.ParseIP(ip); parsed != nil && scopeIPInCIDRs(out, parsed) {
+			continue
+		}
+		ports = unionPorts(nil, ports)
+		if len(ports) > 0 {
+			cleaned[ip] = ports
+		}
 	}
 	out.HostPorts = cleaned
 }
@@ -462,7 +612,7 @@ func (s *Server) refreshTaskAssetResolutions(ctx context.Context, taskID int64) 
 		return nil
 	}
 	rows, err := s.m.pg.QueryContext(ctx, `
-		SELECT a.id, COALESCE(a.domain,''), COALESCE(a.url,''), COALESCE(a.port,0)
+		SELECT a.id, COALESCE(a.domain,''), COALESCE(a.url,'')
 		FROM task_asset_links l JOIN assets a ON a.id=l.asset_id
 		WHERE l.task_id=$1 AND l.source IN ('task','manual')
 		ORDER BY a.id`, taskID)
@@ -479,25 +629,20 @@ func (s *Server) refreshTaskAssetResolutions(ctx context.Context, taskID int64) 
 	for rows.Next() {
 		var id int64
 		var domain, rawURL string
-		var port int
-		if err := rows.Scan(&id, &domain, &rawURL, &port); err != nil {
+		if err := rows.Scan(&id, &domain, &rawURL); err != nil {
 			rows.Close()
 			return err
 		}
 		host := ""
-		hport := port
+		// port 仅用于页面展示“允许请求范围”；只有输入带显式端口才记录端口，
+		// 无端口输入的端口策略是全端口，记录 0 表示 any。
+		hport := 0
 		if rawURL != "" {
 			if u, perr := url.Parse(rawURL); perr == nil {
 				host = guard.NormalizeHost(u.Hostname())
-				if p := u.Port(); p != "" {
-					if n, e := strconv.Atoi(p); e == nil {
+				if p := strings.TrimSpace(u.Port()); p != "" {
+					if n, e := strconv.Atoi(p); e == nil && n > 0 && n <= 65535 {
 						hport = n
-					}
-				} else if hport <= 0 {
-					if strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss") {
-						hport = 443
-					} else if strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "ws") {
-						hport = 80
 					}
 				}
 			}

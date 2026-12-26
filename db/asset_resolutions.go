@@ -86,6 +86,35 @@ func (d *DB) ListTaskAssetResolutions(taskID int64) ([]AssetNetworkResolution, e
 	return out, rows.Err()
 }
 
+// TaskNetworkResolutionRecord is one persisted host→IP DNS answer for a task
+// (with the asset-side service port used for display only; egress port rules
+// come from the scope policy / allowlist, not from this display port).
+type TaskNetworkResolutionRecord struct {
+	Host string
+	Port int
+	IP   string
+}
+
+// ListTaskNetworkResolutionRecords returns persisted host→IP answers for
+// egress allowlist bootstrapping when fresh DNS is unavailable. Host is kept so
+// the caller can apply the same restricted/unrestricted rule as the hostname.
+func (d *DB) ListTaskNetworkResolutionRecords(taskID int64) ([]TaskNetworkResolutionRecord, error) {
+	rows, err := d.Query(`SELECT DISTINCT COALESCE(host,''), COALESCE(port,0), COALESCE(ip,'') FROM asset_network_resolutions WHERE task_id=$1 AND COALESCE(ip,'') <> ''`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskNetworkResolutionRecord
+	for rows.Next() {
+		var r TaskNetworkResolutionRecord
+		if err := rows.Scan(&r.Host, &r.Port, &r.IP); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // ListTaskNetworkResolvedIPs returns a lightweight ip -> ports map for egress
 // enforcement. port 0 means "any port" for that IP.
 func (d *DB) ListTaskNetworkResolvedIPs(taskID int64) (map[string][]int, error) {

@@ -64,7 +64,7 @@ type Task struct {
 	// 蜜罐对抗模式与任务级硬预算（v0.4.48）。timeout_seconds 复用为墙钟上限。
 	// ScopeEnforce 是任务级「范围硬边界」开关（独立于 honeypot_mode）。
 	ScopeEnforce bool `json:"scope_enforce"`
-	// ScopeAutoApprove 是任务级范围扩张审批策略覆盖（all/covered/off）；
+	// ScopeAutoApprove 是任务级范围扩张审批策略覆盖（standard/strict）；
 	// 空串=继承所属项目，项目为空再继承系统全局策略。
 	ScopeAutoApprove string `json:"scope_auto_approve"`
 	HoneypotMode     string `json:"honeypot_mode"`
@@ -313,7 +313,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	scopeAutoApprove, ok := NormalizeScopeAutoApproveOverride(opts.ScopeAutoApprove)
 	if !ok {
-		return nil, fmt.Errorf("invalid scope_auto_approve: must be all, covered, off or empty")
+		return nil, fmt.Errorf("invalid scope_auto_approve: must be standard, strict or empty")
 	}
 	opts.ScopeAutoApprove = scopeAutoApprove
 	scopeEnforce := opts.HoneypotMode != "off"

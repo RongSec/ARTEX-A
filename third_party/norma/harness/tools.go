@@ -3,6 +3,8 @@ package harness
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -28,7 +30,14 @@ func acceptsRawInput(t tool.CoreTool) bool {
 func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo)) (llm.ContentBlock, []llm.Message) {
 	t, ok := l.in.Tools.Get(use.Name)
 	if !ok {
-		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
+		names := make([]string, 0, 16)
+		if l.in.Tools != nil {
+			for _, avail := range l.in.Tools.List() {
+				names = append(names, avail.Name())
+			}
+		}
+		log.Printf("[tools] WARN unknown tool %q requested; available=%s", use.Name, strings.Join(names, ","))
+		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q; available tools: %s", use.Name, strings.Join(names, ", ")), true), nil
 	}
 	input := use.Input
 

@@ -2205,7 +2205,7 @@ CREATE INDEX IF NOT EXISTS idx_cleanup_jobs_state
   ON cleanup_jobs(state, run_after, id);
 
 -- 2026-12-25 r44：任务/项目级范围扩张审批策略（scope_auto_approve）。
--- 空串=继承：任务为空继承所属项目，项目为空继承系统全局策略；显式值 all/covered/off 覆盖上层。
+-- 空串=继承：任务为空继承所属项目，项目为空继承系统全局策略；r45 已把取值收敛为 standard/strict。
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS scope_auto_approve TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_auto_approve TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects DROP CONSTRAINT IF EXISTS projects_scope_auto_approve_check;
@@ -2214,3 +2214,20 @@ ALTER TABLE projects ADD CONSTRAINT projects_scope_auto_approve_check
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_scope_auto_approve_check;
 ALTER TABLE tasks ADD CONSTRAINT tasks_scope_auto_approve_check
     CHECK (scope_auto_approve IN ('','all','covered','off'));
+
+-- 2026-12-26 r45：范围扩张策略收敛为 standard/strict（旧 all/covered/off 迁移：
+-- all/covered -> standard，off -> strict；不再接受旧值）。
+ALTER TABLE projects DROP CONSTRAINT IF EXISTS projects_scope_auto_approve_check;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_scope_auto_approve_check;
+UPDATE projects SET scope_auto_approve = CASE scope_auto_approve
+    WHEN 'all' THEN 'standard' WHEN 'covered' THEN 'standard' WHEN 'off' THEN 'strict'
+    ELSE scope_auto_approve END
+WHERE scope_auto_approve IN ('all','covered','off');
+UPDATE tasks SET scope_auto_approve = CASE scope_auto_approve
+    WHEN 'all' THEN 'standard' WHEN 'covered' THEN 'standard' WHEN 'off' THEN 'strict'
+    ELSE scope_auto_approve END
+WHERE scope_auto_approve IN ('all','covered','off');
+ALTER TABLE projects ADD CONSTRAINT projects_scope_auto_approve_check
+    CHECK (scope_auto_approve IN ('','standard','strict'));
+ALTER TABLE tasks ADD CONSTRAINT tasks_scope_auto_approve_check
+    CHECK (scope_auto_approve IN ('','standard','strict'));

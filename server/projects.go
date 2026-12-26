@@ -163,7 +163,7 @@ func (s *Server) projectsCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	scopeAutoApprove, scopePolicyOK := db.NormalizeScopeAutoApproveOverride(req.ScopeAutoApprove)
 	if !scopePolicyOK {
-		writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+		writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 		return
 	}
 	req.ScopeAutoApprove = scopeAutoApprove
@@ -601,7 +601,7 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		normalized, ok := db.NormalizeScopeAutoApproveOverride(policy)
 		if !ok {
-			writeErr(w, 400, "scope_auto_approve 仅支持 all|covered|off 或留空继承")
+			writeErr(w, 400, "scope_auto_approve 仅支持 standard|strict 或留空继承")
 			return
 		}
 		patch.ScopeAutoApprove = &normalized

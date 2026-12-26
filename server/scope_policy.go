@@ -5,7 +5,7 @@ import "github.com/Autumn-27/artex/db"
 // effectiveScopeAutoApprove resolves the scope expansion policy for one task:
 // task override > project override > system global policy. Empty override means
 // inherit; unknown stored values fall back to the global policy after
-// NormalizeScopeAutoApprove's default (all).
+// NormalizeScopeAutoApprove's default (standard).
 func effectiveScopeAutoApprove(pg *db.DB, taskID int64, globalDefault string) string {
 	if pg != nil && taskID > 0 {
 		var policy string

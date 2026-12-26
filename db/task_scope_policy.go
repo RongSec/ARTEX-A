@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
@@ -17,140 +20,486 @@ const (
 )
 
 // 范围扩张审批策略（scope_auto_approve）。
+//   - standard（标准，默认）：基线内自动扩张；域名扩张到根域，IPv4 单 IP 扩张到 /24，
+//     显式 CIDR 原样保留；无显式端口时允许全端口。
+//   - strict（严格）：仅给定域名 / 当前 IP；显式 CIDR 原样保留；无显式端口时允许全端口。
+//   - 两种策略下，输入若带显式端口（http://host:port 或 host:port），仅允许该 host:port。
 const (
-	ScopeAutoApproveAll     = "all"     // 合法 Agent 申请一律 approved
-	ScopeAutoApproveCovered = "covered" // 仅基线覆盖自动 approved，其余 pending
-	ScopeAutoApproveOff     = "off"     // 严格范围：仅显式声明/人工批准；不自动扩，申请一律 pending
+	ScopeAutoApproveStandard = "standard"
+	ScopeAutoApproveStrict   = "strict"
+)
+
+// 兼容别名：只用于旧代码引用编译过渡，实际值已收敛到 standard/strict。
+const (
+	ScopeAutoApproveCovered = ScopeAutoApproveStandard
+	ScopeAutoApproveOff     = ScopeAutoApproveStrict
+	ScopeAutoApproveAll     = ScopeAutoApproveStandard
 )
 
 // ScopeWorkerAutoExpandEnabled 报告该策略下 worker 是否允许按基线自动登记资产。
-// off 模式下只有任务创建/人工声明的目标与人工批准的范围有效，不再按同根域/
-// 网段自动扩展，也不自动批准 Agent 申请。
+// standard/strict 都只允许登记“基线内”的目标；区别在于基线扩张宽度，而不是是否允许登记。
 func ScopeWorkerAutoExpandEnabled(policy string) bool {
-	return NormalizeScopeAutoApprove(policy) != ScopeAutoApproveOff
+	_ = policy
+	return true
 }
 
-// NormalizeScopeAutoApprove 归一化策略枚举；空值/未知值按 all（默认）。
+// NormalizeScopeAutoApprove 归一化策略枚举；旧存储值按语义迁移：
+// all/covered -> standard，off -> strict；空值/未知值默认 standard。
 func NormalizeScopeAutoApprove(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case ScopeAutoApproveCovered:
-		return ScopeAutoApproveCovered
-	case ScopeAutoApproveOff:
-		return ScopeAutoApproveOff
+	case ScopeAutoApproveStrict, "off":
+		return ScopeAutoApproveStrict
+	case ScopeAutoApproveStandard, "covered", "all":
+		return ScopeAutoApproveStandard
 	default:
-		return ScopeAutoApproveAll
+		return ScopeAutoApproveStandard
 	}
 }
 
 // NormalizeScopeAutoApproveOverride 归一化任务/项目级覆盖值。
-// 空串表示继承上层（任务→项目→系统全局）；未知值返回 ok=false 供 API 拒绝。
+// 空串表示继承上层（任务→项目→系统全局）；仅接受 standard/strict，旧 all/covered/off 明确拒绝。
 func NormalizeScopeAutoApproveOverride(raw string) (value string, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return "", true
-	case ScopeAutoApproveAll:
-		return ScopeAutoApproveAll, true
-	case ScopeAutoApproveCovered:
-		return ScopeAutoApproveCovered, true
-	case ScopeAutoApproveOff:
-		return ScopeAutoApproveOff, true
+	case ScopeAutoApproveStandard:
+		return ScopeAutoApproveStandard, true
+	case ScopeAutoApproveStrict:
+		return ScopeAutoApproveStrict, true
 	default:
 		return "", false
 	}
 }
 
-// ScopeBaseline 是任务已声明基线的网络摘要：
-//   - 域名按同 root domain（eTLD+1）比较；
-//   - IP 只按已显式声明的 IP/CIDR 比较（单 IP 即 /32，不自动扩同 C 段）；
+// ScopeRuleSet 是任务允许范围展开后的网络规则集合（由显式端口规则与无端口
+// 扩张规则组成）。语义：Hosts/RootDomains/CIDRs 为无端口限制（全端口）；
+// HostPorts 为显式端口限制（只允许列出的端口）。同一 host 同时命中无限制
+// 规则与端口限制时，无限制规则优先（例如任务单独给出 IP 1.1.1.1 时，不应
+// 被另一个 service URL 的端口钉死）。
+type ScopeRuleSet struct {
+	Hosts       []string
+	RootDomains []string
+	CIDRs       []string
+	HostPorts   map[string][]int
+}
+
+func (rs *ScopeRuleSet) ensure() {
+	if rs.HostPorts == nil {
+		rs.HostPorts = map[string][]int{}
+	}
+}
+
+// AddAsset 按策略展开一条资产记录。
+func (rs *ScopeRuleSet) AddAsset(policy, typ, domain, rawURL, ip string) {
+	rs.addInput(policy, typ, domain, rawURL, ip, "")
+}
+
+// AddScope 按策略展开一条 task_scope 记录。
+func (rs *ScopeRuleSet) AddScope(policy, kind, domain, netStr, value string) {
+	rs.addInput(policy, kind, domain, value, "", netStr)
+}
+
+func (rs *ScopeRuleSet) addInput(policy, kind, domain, rawURL, ip, netStr string) {
+	if rs == nil {
+		return
+	}
+	rs.ensure()
+	pol := NormalizeScopeAutoApprove(policy)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "root_domain", "subdomain", "domain":
+		raw := strings.TrimSpace(domain)
+		if raw == "" {
+			raw = strings.TrimSpace(rawURL)
+		}
+		host, port, hasPort := parseScopeTarget(raw, "")
+		if host == "" {
+			return
+		}
+		rs.addHostRule(host, port, hasPort, pol)
+	case "service", "url":
+		raw := strings.TrimSpace(rawURL)
+		if raw == "" {
+			raw = strings.TrimSpace(domain)
+		}
+		host, port, hasPort := parseScopeTarget(raw, domain)
+		if host == "" {
+			return
+		}
+		rs.addHostRule(host, port, hasPort, pol)
+	case "ip":
+		raw := strings.TrimSpace(netStr)
+		if raw == "" {
+			raw = strings.TrimSpace(ip)
+		}
+		rs.addNetworkRule(raw, pol, false)
+	case "cidr":
+		raw := strings.TrimSpace(netStr)
+		if raw == "" {
+			raw = strings.TrimSpace(ip)
+		}
+		rs.addNetworkRule(raw, pol, true)
+	}
+}
+
+// parseScopeTarget 提取 host 和显式端口。只有输入本身带显式端口才算 hasPort
+// （http://host 不隐式补 80/443；IP 字面量不走 DNS，但这里只做语法拆分）。
+func parseScopeTarget(raw, fallbackDomain string) (host string, port int, hasPort bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = strings.TrimSpace(fallbackDomain)
+	}
+	if raw == "" {
+		return "", 0, false
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u == nil {
+			return "", 0, false
+		}
+		h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if p := strings.TrimSpace(u.Port()); p != "" {
+			n, perr := strconv.Atoi(p)
+			if perr == nil && n > 0 && n <= 65535 {
+				port, hasPort = n, true
+			}
+		}
+		h = strings.Trim(h, "[]")
+		if h == "" {
+			h, _, _ = parseScopeTarget(fallbackDomain, "")
+		}
+		return canonicalScopeHost(h), port, hasPort
+	}
+	// 去掉可能的 path/query（非 URL 的 host:port/path 输入）。
+	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		n, _ := strconv.Atoi(strings.TrimSpace(p))
+		h = strings.Trim(h, "[]")
+		if n > 0 && n <= 65535 {
+			return canonicalScopeHost(h), n, true
+		}
+		return canonicalScopeHost(h), 0, false
+	}
+	raw = strings.Trim(raw, "[]")
+	return canonicalScopeHost(raw), 0, false
+}
+
+func canonicalScopeHost(raw string) string {
+	h := DomainKey(strings.TrimSpace(raw))
+	if h == "" {
+		return ""
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return h
+}
+
+func (rs *ScopeRuleSet) addHostRule(host string, port int, hasPort bool, policy string) {
+	host = canonicalScopeHost(host)
+	if host == "" || strings.Contains(host, "*") {
+		return
+	}
+	if hasPort {
+		rs.addHostPort(host, port)
+		return
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		rs.addNetworkRule(ip.String(), policy, false)
+		return
+	}
+	if policy == ScopeAutoApproveStrict {
+		rs.addUnrestrictedHost(host)
+		return
+	}
+	root, _ := RootDomain(host)
+	if root == "" {
+		root = host
+	}
+	if suf, icann := publicsuffix.PublicSuffix(root); icann && suf == root {
+		// 公共后缀本身不能作为根域范围（防止放行整个 TLD）。
+		return
+	}
+	rs.RootDomains = append(rs.RootDomains, root)
+}
+
+func (rs *ScopeRuleSet) addUnrestrictedHost(host string) {
+	host = canonicalScopeHost(host)
+	if host == "" {
+		return
+	}
+	rs.Hosts = append(rs.Hosts, host)
+	delete(rs.HostPorts, host)
+}
+
+func (rs *ScopeRuleSet) addHostPort(host string, port int) {
+	if host == "" || port <= 0 || port > 65535 {
+		return
+	}
+	// 已有无端口限制规则覆盖同一 host 时，不降级为端口钉死。
+	if rs.hostUnrestricted(host) {
+		return
+	}
+	ports := rs.HostPorts[host]
+	for _, p := range ports {
+		if p == port {
+			return
+		}
+	}
+	rs.HostPorts[host] = append(ports, port)
+	sort.Ints(rs.HostPorts[host])
+}
+
+func (rs *ScopeRuleSet) hostUnrestricted(host string) bool {
+	host = canonicalScopeHost(host)
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, c := range rs.CIDRs {
+			if _, n, err := net.ParseCIDR(c); err == nil && n != nil && n.Contains(ip) {
+				return true
+			}
+		}
+	}
+	for _, h := range rs.Hosts {
+		if canonicalScopeHost(h) == host {
+			return true
+		}
+	}
+	for _, r := range rs.RootDomains {
+		r = canonicalScopeHost(r)
+		if r != "" && (host == r || strings.HasSuffix(host, "."+r)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rs *ScopeRuleSet) addNetworkRule(raw, policy string, explicitCIDR bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	hadSlash := strings.Contains(raw, "/")
+	if !hadSlash {
+		raw = ipToHostCIDR(raw)
+	}
+	_, n, err := net.ParseCIDR(raw)
+	if err != nil || n == nil {
+		return
+	}
+	// 显式 CIDR 原样保留；标准模式把单个 IPv4（包括数据库里存成 /32 的
+	// kind=ip 行）扩张到 /24，严格模式保持单 IP。
+	if !explicitCIDR && policy == ScopeAutoApproveStandard {
+		if ip4 := n.IP.To4(); ip4 != nil {
+			if ones, bits := n.Mask.Size(); bits == 32 && ones == 32 {
+				_, expanded, e := net.ParseCIDR(ip4.String() + "/24")
+				if e == nil && expanded != nil {
+					n = expanded
+				}
+			}
+		}
+	}
+	rs.CIDRs = append(rs.CIDRs, n.String())
+}
+
+// Normalize 去重并执行“无限制规则优先于显式端口限制”的收敛；服务端转换为
+// guard.ScopeAllowlist 前调用。返回规范化后的副本。
+func (rs ScopeRuleSet) Normalize() ScopeRuleSet {
+	out := ScopeRuleSet{HostPorts: map[string][]int{}}
+	seenHost := map[string]bool{}
+	for _, h := range rs.Hosts {
+		h = canonicalScopeHost(h)
+		if h == "" || seenHost[h] {
+			continue
+		}
+		seenHost[h] = true
+		out.Hosts = append(out.Hosts, h)
+	}
+	seenRoot := map[string]bool{}
+	for _, r := range rs.RootDomains {
+		r = canonicalScopeHost(r)
+		if r == "" || seenRoot[r] {
+			continue
+		}
+		seenRoot[r] = true
+		out.RootDomains = append(out.RootDomains, r)
+	}
+	seenCIDR := map[string]bool{}
+	for _, c := range rs.CIDRs {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(c))
+		if err != nil || n == nil {
+			continue
+		}
+		k := n.String()
+		if seenCIDR[k] {
+			continue
+		}
+		seenCIDR[k] = true
+		out.CIDRs = append(out.CIDRs, k)
+	}
+	for h, ports := range rs.HostPorts {
+		h = canonicalScopeHost(h)
+		if h == "" {
+			continue
+		}
+		if out.hostUnrestricted(h) {
+			continue
+		}
+		seen := map[int]bool{}
+		var clean []int
+		for _, p := range ports {
+			if p > 0 && p <= 65535 && !seen[p] {
+				seen[p] = true
+				clean = append(clean, p)
+			}
+		}
+		if len(clean) == 0 {
+			continue
+		}
+		sort.Ints(clean)
+		out.HostPorts[h] = clean
+	}
+	sort.Strings(out.Hosts)
+	sort.Strings(out.RootDomains)
+	sort.Strings(out.CIDRs)
+	return out
+}
+
+// ScopeBaseline 是任务已声明基线（按任务生效策略展开后）的网络摘要：
+//   - standard：域名按根域、IPv4 单 IP 扩 /24、显式 CIDR 原样；
+//   - strict：域名/IP 仅精确值、显式 CIDR 原样；
+//   - 两种策略下显式端口输入只允许该 host:port（不被无端口规则覆盖时才保留限制）；
 //   - 公司只匹配任务已批准的 company scope，不因公司名自动放行任意域名/网段。
 type ScopeBaseline struct {
-	Domains   map[string]struct{}
+	Policy    string
+	Domains   map[string]struct{} // 根域后缀（standard 无端口域名）
+	Hosts     map[string]struct{} // 精确无限制 host（strict 无端口域名等）
+	HostPorts map[string]map[int]struct{}
 	Nets      []*net.IPNet
 	Companies map[int64]struct{}
 }
 
-// LoadScopeBaseline 从任务创建/人工声明的资产链接（task/manual）、已批准的
-// 非 auto task_scope 行构建基线。查询失败返回 error，调用方按待审批/fail-closed 处理。
-func (s *AssetStore) LoadScopeBaseline(taskID int64) (*ScopeBaseline, error) {
+func newScopeBaselineFromRules(policy string, rs ScopeRuleSet, companies []int64) *ScopeBaseline {
+	rs = rs.Normalize()
 	b := &ScopeBaseline{
+		Policy:    NormalizeScopeAutoApprove(policy),
 		Domains:   map[string]struct{}{},
+		Hosts:     map[string]struct{}{},
+		HostPorts: map[string]map[int]struct{}{},
 		Companies: map[int64]struct{}{},
 	}
-	if taskID <= 0 {
-		return b, nil
+	for _, r := range rs.RootDomains {
+		b.Domains[r] = struct{}{}
 	}
+	for _, h := range rs.Hosts {
+		b.Hosts[h] = struct{}{}
+	}
+	for h, ports := range rs.HostPorts {
+		set := map[int]struct{}{}
+		for _, p := range ports {
+			set[p] = struct{}{}
+		}
+		b.HostPorts[h] = set
+	}
+	for _, c := range rs.CIDRs {
+		_, n, err := net.ParseCIDR(c)
+		if err == nil && n != nil {
+			b.Nets = append(b.Nets, n)
+		}
+	}
+	for _, id := range companies {
+		if id > 0 {
+			b.Companies[id] = struct{}{}
+		}
+	}
+	return b
+}
+
+// LoadScopeBaseline 兼容旧调用：默认按 standard 构建基线。
+func (s *AssetStore) LoadScopeBaseline(taskID int64) (*ScopeBaseline, error) {
+	return s.LoadScopeBaselineForPolicy(taskID, ScopeAutoApproveStandard)
+}
+
+// LoadScopeBaselineForPolicy 从任务创建/人工声明的资产链接（task/manual）与
+// 已批准的非 auto task_scope 行，按生效策略展开后构建基线。查询失败返回 error，
+// 调用方按待审批/fail-closed 处理。
+func (s *AssetStore) LoadScopeBaselineForPolicy(taskID int64, policy string) (*ScopeBaseline, error) {
+	pol := NormalizeScopeAutoApprove(policy)
+	rs, companies, err := s.LoadTaskScopeRuleSet(taskID, pol, false)
+	if err != nil {
+		return nil, err
+	}
+	return newScopeBaselineFromRules(pol, rs, companies), nil
+}
+
+// LoadTaskScopeRuleSet 读取任务已批准/声明的范围并按策略展开为规则集合。
+// includeAuto=false 用于基线（排除 source=auto，避免自动登记递归放大基线）；
+// includeAuto=true 用于 egress allowlist（包含基线内自动登记与人工批准的全部行）。
+func (s *AssetStore) LoadTaskScopeRuleSet(taskID int64, policy string, includeAuto bool) (ScopeRuleSet, []int64, error) {
+	rs := ScopeRuleSet{HostPorts: map[string][]int{}}
+	var companies []int64
+	if taskID <= 0 {
+		return rs, companies, nil
+	}
+	pol := NormalizeScopeAutoApprove(policy)
 	rows, err := s.db.Query(`
 SELECT COALESCE(a.type,''), COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM task_asset_links l JOIN assets a ON a.id=l.asset_id
 WHERE l.task_id=$1 AND l.source IN ('task','manual')`, taskID)
 	if err != nil {
-		return nil, err
+		return rs, companies, err
 	}
 	for rows.Next() {
 		var typ, domain, ip, rawURL string
 		if err := rows.Scan(&typ, &domain, &ip, &rawURL); err != nil {
 			rows.Close()
-			return nil, err
+			return rs, companies, err
 		}
-		switch strings.ToLower(strings.TrimSpace(typ)) {
-		case "root_domain", "subdomain":
-			b.addHost(domain)
-			if strings.TrimSpace(domain) == "" {
-				b.addHost(dbURLHost(rawURL))
-			}
-		case "service", "url":
-			host := dbURLHost(rawURL)
-			if host == "" {
-				host = domain
-			}
-			b.addHost(host)
-		case "ip":
-			b.addNet(ip)
-		}
+		rs.AddAsset(pol, typ, domain, rawURL, ip)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, err
+		return rs, companies, err
 	}
 	rows.Close()
 
-	srows, err := s.db.Query(`
+	query := `
 SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0)
 FROM task_scope
-WHERE task_id=$1 AND COALESCE(state,'approved')='approved' AND COALESCE(source,'') <> 'auto'`, taskID)
+WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`
+	if !includeAuto {
+		query += ` AND COALESCE(source,'') <> 'auto'`
+	}
+	srows, err := s.db.Query(query, taskID)
 	if err != nil {
-		return nil, err
+		return rs, companies, err
 	}
 	for srows.Next() {
 		var kind, domain, netStr, value string
 		var companyID int64
 		if err := srows.Scan(&kind, &domain, &netStr, &value, &companyID); err != nil {
 			srows.Close()
-			return nil, err
+			return rs, companies, err
 		}
 		switch kind {
-		case "root_domain", "subdomain":
-			b.addHost(domain)
-		case "service", "url":
-			host := dbURLHost(value)
-			if host == "" {
-				host = domain
-			}
-			b.addHost(host)
-		case "ip", "cidr":
-			b.addNet(netStr)
+		case "root_domain", "subdomain", "domain", "service", "url", "ip", "cidr":
+			rs.AddScope(pol, kind, domain, netStr, value)
 		case "company":
 			if companyID > 0 {
-				b.Companies[companyID] = struct{}{}
+				companies = append(companies, companyID)
 			}
 		}
 	}
 	if err := srows.Err(); err != nil {
 		srows.Close()
-		return nil, err
+		return rs, companies, err
 	}
 	srows.Close()
-	return b, nil
+	return rs, companies, nil
 }
 
 func dbURLHost(raw string) string {
@@ -165,59 +514,58 @@ func dbURLHost(raw string) string {
 	return strings.TrimSpace(host)
 }
 
-func (b *ScopeBaseline) addHost(host string) {
-	host = DomainKey(strings.TrimSpace(host))
-	if host == "" || strings.Contains(host, "*") {
-		return
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		b.addNet(ip.String())
-		return
-	}
-	root, _ := RootDomain(host)
-	if root == "" {
-		root = host
-	}
-	if suf, icann := publicsuffix.PublicSuffix(root); icann && suf == root {
-		// 公共后缀本身不能作为基线域名（防止放行整个 TLD）。
-		return
-	}
-	b.Domains[root] = struct{}{}
-}
-
-func (b *ScopeBaseline) addNet(raw string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return
-	}
-	if !strings.Contains(raw, "/") {
-		raw = ipToHostCIDR(raw)
-	}
-	_, n, err := net.ParseCIDR(raw)
-	if err != nil || n == nil {
-		return
-	}
-	b.Nets = append(b.Nets, n)
-}
-
-// AllowsDomain 判断域名的 root domain 是否属于基线。
+// AllowsDomain 判断域名是否属于基线（standard 按根域后缀，strict 精确 host）。
 func (b *ScopeBaseline) AllowsDomain(host string) bool {
+	return b.AllowsHostAllPorts(host)
+}
+
+func (b *ScopeBaseline) AllowsHostAllPorts(host string) bool {
 	if b == nil {
 		return false
 	}
-	host = DomainKey(strings.TrimSpace(host))
+	host = canonicalScopeHost(host)
 	if host == "" {
 		return false
 	}
-	root, _ := RootDomain(host)
-	if root == "" {
-		root = host
+	if ip := net.ParseIP(host); ip != nil {
+		for _, n := range b.Nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
 	}
-	_, ok := b.Domains[root]
-	return ok
+	if _, ok := b.Hosts[host]; ok {
+		return true
+	}
+	for root := range b.Domains {
+		if host == root || strings.HasSuffix(host, "."+root) {
+			return true
+		}
+	}
+	return false
 }
 
-// AllowsIP 判断单个 IP 是否落在基线已声明的任意网段内。
+// AllowsHostPort 判断 host:port 是否在基线内（无限制规则优先；否则检查显式端口集）。
+func (b *ScopeBaseline) AllowsHostPort(host string, port int) bool {
+	if b == nil {
+		return false
+	}
+	if b.AllowsHostAllPorts(host) {
+		return true
+	}
+	h := canonicalScopeHost(host)
+	if h == "" || port <= 0 {
+		return false
+	}
+	if ports, ok := b.HostPorts[h]; ok {
+		_, ok := ports[port]
+		return ok
+	}
+	return false
+}
+
+// AllowsIP 判断单个 IP 是否落在基线已声明的任意无端口限制网段内。
 func (b *ScopeBaseline) AllowsIP(ip string) bool {
 	if b == nil {
 		return false
@@ -234,7 +582,7 @@ func (b *ScopeBaseline) AllowsIP(ip string) bool {
 	return false
 }
 
-// AllowsCIDR 判断候选网段是否被基线网段完全覆盖（不允许由 /32 自动放大到 /24）。
+// AllowsCIDR 判断候选网段是否被基线网段完全覆盖。
 func (b *ScopeBaseline) AllowsCIDR(cidr string) bool {
 	if b == nil {
 		return false
@@ -256,27 +604,43 @@ func (b *ScopeBaseline) AllowsCIDR(cidr string) bool {
 	return false
 }
 
-// CoversScope 判断一条候选范围是否已被基线覆盖。
+// scopeCandidateHostPort 解析候选 TaskScope 的目标 host 与显式端口。
+func scopeCandidateHostPort(ts *TaskScope) (host string, port int, hasPort bool) {
+	if ts == nil {
+		return "", 0, false
+	}
+	switch ts.Kind {
+	case "root_domain", "subdomain", "domain":
+		raw := strings.TrimSpace(ts.Domain)
+		if raw == "" {
+			raw = strings.TrimSpace(ts.Value)
+		}
+		return parseScopeTarget(raw, "")
+	case "service", "url":
+		raw := strings.TrimSpace(ts.Value)
+		if raw == "" {
+			raw = strings.TrimSpace(ts.Domain)
+		}
+		return parseScopeTarget(raw, ts.Domain)
+	}
+	return "", 0, false
+}
+
+// CoversScope 判断一条候选范围是否已被基线覆盖（含显式端口规则）。
 func (b *ScopeBaseline) CoversScope(ts *TaskScope) bool {
 	if b == nil || ts == nil {
 		return false
 	}
 	switch ts.Kind {
-	case "root_domain", "subdomain", "domain":
-		host := ts.Domain
-		if ip := net.ParseIP(host); ip != nil {
-			return b.AllowsIP(host)
-		}
-		return b.AllowsDomain(host)
-	case "service", "url":
-		host := dbURLHost(ts.Value)
+	case "root_domain", "subdomain", "domain", "service", "url":
+		host, port, hasPort := scopeCandidateHostPort(ts)
 		if host == "" {
-			host = ts.Domain
+			return false
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			return b.AllowsIP(host)
+		if hasPort {
+			return b.AllowsHostPort(host, port)
 		}
-		return b.AllowsDomain(host)
+		return b.AllowsHostAllPorts(host)
 	case "ip", "cidr":
 		return b.AllowsCIDR(ts.Net)
 	case "icp", "keyword":
@@ -573,12 +937,11 @@ RETURNING id, COALESCE(state,'approved'), source, COALESCE(reason,'')`, curID, n
 	return ts, nil
 }
 
-// AddAgentScopeWithPolicy 解析范围并按三档策略写入：
+// AddAgentScopeWithPolicy 解析范围并按 two 档策略写入：
 //   - manual（用户/目标拆解第 0 轮）：始终 approved；
 //   - 命中 task_foreign_assets（阅读者外部资产负向清单）：转 pending，不自动批准；
-//   - all：合法 Agent 申请直接 approved；
-//   - covered：已被基线覆盖自动 approved，超基线 pending；
-//   - off：Agent 申请一律 pending（已有 approved 行不降级）。
+//   - standard/strict：被当前策略展开后的基线覆盖则自动 approved，超基线一律 pending
+//     （不再存在“任意合法申请直接批准”的旧 all 档；已有 approved 行不降级）。
 func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, source, policy string) (TaskScope, error) {
 	ts, err := s.buildAgentScope(taskID, kind, value, reason, source)
 	if err != nil {
@@ -600,7 +963,7 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 		ts.State = ScopeStateApproved
 		return persist()
 	}
-	baseline, err := s.LoadScopeBaseline(taskID)
+	baseline, err := s.LoadScopeBaselineForPolicy(taskID, policy)
 	if err != nil {
 		return ts, err
 	}
@@ -622,35 +985,24 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 		ts.Reason = "命中阅读者外部资产禁止访问清单(" + foreign + ")，等待人工审批"
 		return persist()
 	}
-	pol := NormalizeScopeAutoApprove(policy)
-	switch pol {
-	case ScopeAutoApproveOff:
+	if covered {
+		ts.State = ScopeStateApproved
+		if strings.TrimSpace(ts.Reason) == "" {
+			ts.Reason = "基线内自动扩范围"
+		}
+	} else {
 		ts.State = ScopeStatePending
 		if strings.TrimSpace(ts.Reason) == "" {
-			ts.Reason = "策略 off：Agent 申请等待人工审批"
+			ts.Reason = "超出基线，等待人工审批"
 		}
-	case ScopeAutoApproveCovered:
-		if covered {
-			ts.State = ScopeStateApproved
-			if strings.TrimSpace(ts.Reason) == "" {
-				ts.Reason = "基线内自动扩范围"
-			}
-		} else {
-			ts.State = ScopeStatePending
-			if strings.TrimSpace(ts.Reason) == "" {
-				ts.Reason = "超出基线，等待人工审批"
-			}
-		}
-	default: // all
-		ts.State = ScopeStateApproved
 	}
 	return persist()
 }
 
-// AddAutoScopeIfBaseline 是 worker 发现资产时的自动扩范围入口：只登记基线内
-// 精确目标（同 root domain / 基线网段内的 IP 或 service）；超基线返回 added=false，
-// 不写 task_scope（需要扩大范围时由 planner 调用 add_task_scope 走策略审批）。
-func (s *AssetStore) AddAutoScopeIfBaseline(taskID int64, assetType, domain, rawURL, ip string) (TaskScope, bool, string, error) {
+// AddAutoScopeIfBaseline 是 worker 发现资产时的自动扩范围入口：只登记当前策略
+// 基线内覆盖的目标；超基线返回 added=false，不写 task_scope（需要扩大范围时由
+// planner 调用 add_task_scope 走策略审批）。
+func (s *AssetStore) AddAutoScopeIfBaseline(taskID int64, assetType, domain, rawURL, ip, policy string) (TaskScope, bool, string, error) {
 	if taskID <= 0 {
 		return TaskScope{}, false, "no_task", nil
 	}
@@ -676,7 +1028,7 @@ func (s *AssetStore) AddAutoScopeIfBaseline(taskID int64, assetType, domain, raw
 	if err != nil {
 		return ts, false, "invalid", nil
 	}
-	baseline, err := s.LoadScopeBaseline(taskID)
+	baseline, err := s.LoadScopeBaselineForPolicy(taskID, policy)
 	if err != nil {
 		return ts, false, "baseline_error", err
 	}

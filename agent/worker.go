@@ -594,7 +594,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// add_task_scope 策略审批。资产覆盖度关闭时不再累积测试范围(分母)。
 				if coverageEnabled && db.ScopeWorkerAutoExpandEnabled(ScopeAutoApproveForTask(taskID)) {
 					for _, a := range assets {
-						_, _, _, _ = as.AddAutoScopeIfBaseline(taskID, a.Type, a.Domain, a.URL, a.IP)
+						_, _, _, _ = as.AddAutoScopeIfBaseline(taskID, a.Type, a.Domain, a.URL, a.IP, ScopeAutoApproveForTask(taskID))
 					}
 				}
 			}

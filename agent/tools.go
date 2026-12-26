@@ -1225,6 +1225,20 @@ func compactFact(n *db.Node) map[string]any {
 	return m
 }
 
+// toolDescOverride 只替换工具的 Description，用于按角色（worker/planner/main）
+// 适配提示词，避免描述里引用当前角色不可见的工具。其余方法透传给原工具。
+type toolDescOverride struct {
+	actool.CoreTool
+	desc string
+}
+
+func (t toolDescOverride) Description() string { return t.desc }
+
+// withDescription 返回一个描述被覆盖的核心工具副本。
+func withDescription(t actool.CoreTool, desc string) actool.CoreTool {
+	return toolDescOverride{CoreTool: t, desc: desc}
+}
+
 func (t *ToolSet) nodeDetail() actool.CoreTool {
 	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限 list_facts/list_findings/graph_overview 返回的探索节点 id；资产请用 list_assets/asset_neighbors。",
 		obj(map[string]any{"id": idp("探索图节点 id(非资产 id)")}, "id"),

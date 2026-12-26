@@ -454,6 +454,49 @@ RETURNING (xmax = 0), rev`,
 	return res, nil
 }
 
+// UpdateTaskIntelEndpointPurposes 只更新 endpoint 行的 detail.purpose /
+// purpose_source=model（r45 异步增强用），不覆盖主链刚写入的其他 detail 字段。
+// force=false 时跳过已经 purpose_source=model 的行，防止慢任务结果倒灌覆盖新模型
+// 结果；返回实际更新行数，仅内容真的变化才 bump rev。updates key 为原始 key。
+func (d *DB) UpdateTaskIntelEndpointPurposes(ctx context.Context, taskID int64, updates map[string]string, force bool) (int, error) {
+	if taskID <= 0 || len(updates) == 0 {
+		return 0, nil
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	updated := 0
+	for key, purpose := range updates {
+		purpose = strings.TrimSpace(purpose)
+		if key == "" || purpose == "" {
+			continue
+		}
+		res, err := tx.ExecContext(ctx, `
+UPDATE task_intel
+SET detail = jsonb_set(
+        jsonb_set(detail, '{purpose}', to_jsonb($3::text), true),
+        '{purpose_source}', to_jsonb('model'::text), true),
+    rev = nextval('task_intel_rev_seq'),
+    updated_at = now()
+WHERE task_id=$1 AND kind='endpoint' AND key=$2
+  AND ($4::boolean OR detail->>'purpose_source' IS DISTINCT FROM 'model')
+  AND (detail->>'purpose' IS DISTINCT FROM $3 OR detail->>'purpose_source' IS DISTINCT FROM 'model')`,
+			taskID, key, truncateRunes(utf8Clean(purpose), 200), force)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated += int(n)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
 // TaskIntelScopeCounts 返回任务侧的 finding / intent 计数（任务小结 summary
 // 的 counts 用：情报行只覆盖五类可比对单元，finding 与 intent 是任务的"工作量"
 // 维度，单独查库，不从情报表推断）。

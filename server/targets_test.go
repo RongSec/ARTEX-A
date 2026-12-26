@@ -19,7 +19,7 @@ func TestClassifyTarget(t *testing.T) {
 		{"example.com", "root_domain", "example.com"},
 		{"www.sino.com:8801", "service", "http://www.sino.com:8801"},
 		{"www.sino.com:443", "service", "https://www.sino.com:443"},
-		{"10.0.0.0/24", "", ""}, // 资产表没有网段类型，跳过而不是硬塞成 ip
+		{"10.0.0.0/24", "cidr", "10.0.0.0/24"},
 		{"", "", ""},
 	}
 	for _, c := range cases {

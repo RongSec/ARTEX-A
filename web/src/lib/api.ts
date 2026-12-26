@@ -420,8 +420,8 @@ export const api = {
     coverageEnabled?: boolean;
     autoReport?: boolean;
     scopeEnforce?: boolean; // 任务级范围硬边界开关
-    /** 任务级范围扩张审批策略（all/covered/off）；留空继承项目/全局。 */
-    scopeAutoApprove?: "" | "all" | "covered" | "off";
+    /** 任务级范围扩张审批策略（standard/strict）；留空继承项目/全局。 */
+    scopeAutoApprove?: "" | "standard" | "strict";
     /** 创建表单「沙箱」「墙钟」开关：默认打开并跟随蜜罐对抗全局参数。 */
     sandboxEnabled?: boolean;
     /** 任务级蜜罐命令对抗模式（off/standard/strict），r37 起与沙箱独立。 */
@@ -591,7 +591,7 @@ export const api = {
     body: {
       scope_enforce?: boolean;
       /** 任务级范围扩张审批策略覆盖；""=清除覆盖继承项目/全局。 */
-      scope_auto_approve?: "" | "all" | "covered" | "off";
+      scope_auto_approve?: "" | "standard" | "strict";
       honeypot_mode?: "off" | "standard" | "strict";
       sandbox_enabled?: boolean;
       budget_exempt?: boolean;
@@ -613,7 +613,7 @@ export const api = {
     project_id?: number;
     all?: boolean;
     scope_enforce?: boolean;
-    scope_auto_approve?: "" | "all" | "covered" | "off";
+    scope_auto_approve?: "" | "standard" | "strict";
     honeypot_mode?: "off" | "standard" | "strict";
     sandbox_enabled?: boolean;
     budget_exempt?: boolean;
@@ -1735,7 +1735,7 @@ export const api = {
       reader_enabled: boolean;
       reader_visible: boolean;
       scope_enforce?: boolean;
-      scope_auto_approve?: "" | "all" | "covered" | "off";
+      scope_auto_approve?: "" | "standard" | "strict";
       sandbox_enabled?: boolean;
       honeypot_mode?: "off" | "standard" | "strict";
       wall_clock_enabled?: boolean;
@@ -1792,7 +1792,7 @@ export const api = {
     reader_enabled?: boolean;
     reader_visible?: boolean;
     scope_enforce?: boolean;
-    scope_auto_approve?: "" | "all" | "covered" | "off";
+    scope_auto_approve?: "" | "standard" | "strict";
     sandbox_enabled?: boolean;
     honeypot_mode?: "off" | "standard" | "strict";
     wall_clock_enabled?: boolean;
@@ -1842,7 +1842,7 @@ export const api = {
       reader_enabled?: boolean;
       reader_visible?: boolean;
       sandbox_enabled?: boolean;
-      scope_auto_approve?: "" | "all" | "covered" | "off";
+      scope_auto_approve?: "" | "standard" | "strict";
       honeypot_mode?: "off" | "standard" | "strict";
       wall_clock_enabled?: boolean;
       /** 三态同 report_template_id：键缺席=不动、null=清除、数字=绑定。 */

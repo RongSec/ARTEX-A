@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,34 +21,30 @@ import (
 // 窄校验共用）。外部任务资产登记表 task_foreign_assets 仍用于阅读者 hint 展示，
 // 但不再参与执行期命令文本拦截（范围硬边界已移除）。
 //
+// 范围采用 Pojun 两源模型：
+//  1. 预设公共白名单（extraAllowlist，对齐 Pojun base-domains，域名后缀匹配，
+//     无端口限制；显式 host:port 才限端口）；
+//  2. 任务资产范围（task_asset_links task/manual + task_scope approved），按任务
+//     生效的 standard/strict 策略展开后进入 allowlist：
+//     standard：域名扩到根域、IPv4 单 IP 扩 /24、CIDR 原样；strict：仅给定域名/当前 IP；
+//     两种策略下显式端口输入只放行该 host:port，无端口输入放行全端口。
+//     域名通过当前环境 DNS + 公网 DNS 双解析，IP 字面量直接使用不走 DNS。
+//
 // 查询失败一律向上返回 error，由调用方按 fail-closed 处理。
 type taskScopeResolver struct {
-	pg     *db.DB
-	assets *db.AssetStore
-	// extraAllowlist 返回公共外网白名单（github/NVD 等），由蜜罐策略提供。
+	pg             *db.DB
+	assets         *db.AssetStore
 	extraAllowlist func() string
-	// policy 返回指定任务的生效范围扩张策略（all/covered/off，按任务覆盖→项目覆盖→
-	// 系统全局解析）；off 时旧 source=auto 的自动扩张行不再进入 allowlist，保证 off
-	// 只放行显式声明与人工批准的范围。
-	policy func(taskID int64) string
+	policy         func(taskID int64) string
 }
 
 func (r taskScopeResolver) autoApprovePolicy(taskID int64) string {
 	if r.policy == nil {
-		return db.ScopeAutoApproveAll
+		return db.ScopeAutoApproveStandard
 	}
 	return db.NormalizeScopeAutoApprove(r.policy(taskID))
 }
 
-// AllowedScope implements guard.AllowlistResolver (v0.4.48 fail-closed scope):
-// approved allowlist = task's linked asset hosts + task_scope rows (root_domain /
-// subdomain / service / ip / cidr / company assets). Any query error is returned
-// and the guard fails closed.
-// ScopeEnforced implements guard.ScopeEnforcementGate: fail-closed allowlist
-// enforcement applies only to tasks whose independent runtime sandbox switch is on
-// (tasks.sandbox_enabled；与 honeypot_mode 解耦) or forced retest sessions.
-// Ordinary tasks without sandbox keep the original foreign-scope behavior so benign
-// probes such as 127.0.0.1/8.8.8.8 or redirects to www do not pause unrelated work.
 func (r taskScopeResolver) ScopeEnforced(ctx context.Context, taskID int64) (bool, error) {
 	// 漏洞复测会话强制启用范围 allowlist。
 	if guard.HoneypotGuardForced(ctx) {
@@ -74,300 +69,84 @@ func (r taskScopeResolver) AllowedScope(ctx context.Context, taskID int64) (guar
 	if r.assets == nil || r.pg == nil {
 		return guard.ScopeAllowlist{}, errors.New("scope resolver unavailable")
 	}
-	enforced, err := r.ScopeEnforced(ctx, taskID)
+	if _, err := r.ScopeEnforced(ctx, taskID); err != nil {
+		return guard.ScopeAllowlist{}, err
+	}
+	return r.approvedTaskScope(ctx, taskID)
+}
+
+// approvedTaskScope builds the Pojun two-source allowlist for one task:
+// base whitelist + task asset scope (expanded by the task's current policy),
+// plus persisted/fresh dual-DNS answers.
+func (r taskScopeResolver) approvedTaskScope(ctx context.Context, taskID int64) (guard.ScopeAllowlist, error) {
+	if r.assets == nil {
+		return guard.ScopeAllowlist{}, errors.New("scope store unavailable")
+	}
+	pol := r.autoApprovePolicy(taskID)
+	rs, companyIDs, err := r.assets.LoadTaskScopeRuleSet(taskID, pol, true)
 	if err != nil {
 		return guard.ScopeAllowlist{}, err
 	}
-	if enforced {
-		// 沙箱任务：使用「已批准基线」（task/manual 资产 + task_scope state=approved，
-		// 含基线内自动扩与人工批准的 agent 行）；pending/rejected 一律不进入 allowlist。
-		return r.approvedTaskScope(ctx, taskID)
-	}
-	own, err := r.assets.HostsByTask(taskID)
-	if err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	out := guard.ScopeAllowlist{Hosts: append([]string(nil), own...), HostPorts: map[string][]int{}}
-	rows, err := r.pg.QueryContext(ctx, `
-SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,'')
-FROM task_scope
-WHERE task_id=$1 AND COALESCE(state,'approved')='approved'
-  AND ($2 <> 'off' OR COALESCE(source,'') <> 'auto')`, taskID, r.autoApprovePolicy(taskID))
-	if err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	defer rows.Close()
-	var companyIDs []int64
-	for rows.Next() {
-		var kind, domain, netStr, value string
-		var companyID int64
-		if err := rows.Scan(&kind, &domain, &netStr, &companyID, &value); err != nil {
-			return guard.ScopeAllowlist{}, err
-		}
-		switch kind {
-		case "root_domain":
-			if domain != "" {
-				out.RootDomains = append(out.RootDomains, domain)
+	if len(companyIDs) > 0 && r.pg != nil {
+		seen := map[int64]bool{}
+		for _, cid := range companyIDs {
+			if cid <= 0 || seen[cid] {
+				continue
 			}
-		case "subdomain", "service", "domain":
-			if domain != "" {
-				out.Hosts = append(out.Hosts, domain)
+			seen[cid] = true
+			crows, qerr := r.pg.QueryContext(ctx, `
+SELECT COALESCE(type,''), COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'')
+FROM assets WHERE company_id=$1`, cid)
+			if qerr != nil {
+				return guard.ScopeAllowlist{}, qerr
 			}
-			if kind == "service" && value != "" {
-				addScopeURLPorts(&out, value)
+			for crows.Next() {
+				var typ, domain, ip, assetURL string
+				if err := crows.Scan(&typ, &domain, &ip, &assetURL); err != nil {
+					crows.Close()
+					return guard.ScopeAllowlist{}, err
+				}
+				rs.AddAsset(pol, typ, domain, assetURL, ip)
 			}
-		case "ip", "cidr":
-			if netStr != "" {
-				out.CIDRs = append(out.CIDRs, netStr)
-			}
-		case "company":
-			if companyID > 0 {
-				companyIDs = append(companyIDs, companyID)
-			}
-		case "url":
-			if value != "" {
-				out.Hosts = append(out.Hosts, value)
-				addScopeURLPorts(&out, value)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	for _, cid := range companyIDs {
-		crows, err := r.pg.QueryContext(ctx, `SELECT COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'') FROM assets WHERE company_id=$1`, cid)
-		if err != nil {
-			return guard.ScopeAllowlist{}, err
-		}
-		for crows.Next() {
-			var domain, ip, assetURL string
-			if err := crows.Scan(&domain, &ip, &assetURL); err != nil {
+			if err := crows.Err(); err != nil {
 				crows.Close()
 				return guard.ScopeAllowlist{}, err
 			}
-			if domain != "" {
-				out.Hosts = append(out.Hosts, domain)
-			}
-			if ip != "" {
-				out.Hosts = append(out.Hosts, ip)
-			}
-			if assetURL != "" {
-				addScopeURLPorts(&out, assetURL)
-			}
-		}
-		if err := crows.Err(); err != nil {
 			crows.Close()
-			return guard.ScopeAllowlist{}, err
 		}
-		crows.Close()
 	}
-	// Asset URLs carry port information (e.g. http://192.168.225.28:8080):
-	// collect them so the allowlist can pin that host to its approved ports and
-	// refuse same-host admin ports such as :8443.
-	arows, err := r.pg.QueryContext(ctx, `
-SELECT COALESCE(a.url,'') FROM assets a
-JOIN task_asset_links l ON l.asset_id=a.id
-WHERE l.task_id=$1 AND COALESCE(a.url,'') <> ''`, taskID)
-	if err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	for arows.Next() {
-		var u string
-		if err := arows.Scan(&u); err != nil {
-			arows.Close()
-			return guard.ScopeAllowlist{}, err
-		}
-		addScopeURLPorts(&out, u)
-	}
-	if err := arows.Err(); err != nil {
-		arows.Close()
-		return guard.ScopeAllowlist{}, err
-	}
-	arows.Close()
-
-	// Also allow the resolved IPs of explicitly approved hosts (agents often
-	// resolve the target domain and then connect to its IP; without this, the
-	// host-string allowlist blocks the target's own address). Now includes both
-	// current-environment DNS and public DNS answers plus the policy's public
-	// internet whitelist (github/NVD...).
+	out := scopeRuleSetToAllowlist(rs)
 	_ = r.finalizeScope(ctx, taskID, &out)
 	return out, nil
 }
 
+func scopeRuleSetToAllowlist(rs db.ScopeRuleSet) guard.ScopeAllowlist {
+	norm := rs.Normalize()
+	out := guard.ScopeAllowlist{
+		Hosts:       append([]string(nil), norm.Hosts...),
+		RootDomains: append([]string(nil), norm.RootDomains...),
+		CIDRs:       append([]string(nil), norm.CIDRs...),
+		HostPorts:   map[string][]int{},
+	}
+	for h, ports := range norm.HostPorts {
+		out.HostPorts[h] = append([]int(nil), ports...)
+	}
+	return out
+}
+
 // finalizeScope merges the public internet whitelist, persisted DNS records and
-// fresh dual-DNS answers into the allowlist, binding resolved IPs to the same
-// port restrictions as their hostname.
+// fresh dual-DNS answers into the allowlist.
 func (r taskScopeResolver) finalizeScope(ctx context.Context, taskID int64, out *guard.ScopeAllowlist) error {
 	if r.extraAllowlist != nil {
 		applyExtraEgressAllowlist(out, r.extraAllowlist())
 	}
-	var recorded map[string][]int
 	if r.pg != nil {
-		if rows, err := r.pg.ListTaskNetworkResolvedIPs(taskID); err == nil {
-			recorded = rows
+		if records, err := r.pg.ListTaskNetworkResolutionRecords(taskID); err == nil {
+			applyRecordedScopeResolutions(out, records)
 		}
 	}
-	finalizeAllowedScope(ctx, recorded, out)
+	finalizeAllowedScope(ctx, out)
 	return nil
-}
-
-// approvedTaskScope builds the allowlist for a sandbox-enabled task from the
-// approved scope baseline: task-creation targets (task_asset_links.source='task'),
-// manual asset additions (source='manual'), and task_scope rows with state='approved'
-// (manual + baseline auto-expansion + approved agent additions). Pending/rejected
-// scope rows are excluded; ports come from URLs so :8080 cannot reach :8443.
-func (r taskScopeResolver) approvedTaskScope(ctx context.Context, taskID int64) (guard.ScopeAllowlist, error) {
-	out := guard.ScopeAllowlist{HostPorts: map[string][]int{}}
-	rows, err := r.pg.QueryContext(ctx, `
-SELECT COALESCE(a.type,''), COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
-FROM task_asset_links l JOIN assets a ON a.id=l.asset_id
-WHERE l.task_id=$1 AND l.source IN ('task','manual')`, taskID)
-	if err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	for rows.Next() {
-		var kind, domain, ip, rawURL string
-		if err := rows.Scan(&kind, &domain, &ip, &rawURL); err != nil {
-			rows.Close()
-			return guard.ScopeAllowlist{}, err
-		}
-		if kind == "root_domain" && domain != "" {
-			out.RootDomains = append(out.RootDomains, domain)
-		} else if domain != "" {
-			out.Hosts = append(out.Hosts, domain)
-		}
-		if ip != "" {
-			out.Hosts = append(out.Hosts, ip)
-		}
-		if rawURL != "" {
-			out.Hosts = append(out.Hosts, rawURL)
-			addScopeURLPorts(&out, rawURL)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return guard.ScopeAllowlist{}, err
-	}
-	rows.Close()
-
-	srows, err := r.pg.QueryContext(ctx, `
-SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0)
-FROM task_scope
-WHERE task_id=$1 AND COALESCE(state,'approved')='approved'
-  AND ($2 <> 'off' OR COALESCE(source,'') <> 'auto')`, taskID, r.autoApprovePolicy(taskID))
-	if err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	defer srows.Close()
-	var companyIDs []int64
-	for srows.Next() {
-		var kind, domain, netStr, value string
-		var companyID int64
-		if err := srows.Scan(&kind, &domain, &netStr, &value, &companyID); err != nil {
-			return guard.ScopeAllowlist{}, err
-		}
-		switch kind {
-		case "root_domain":
-			if domain != "" {
-				out.RootDomains = append(out.RootDomains, domain)
-			}
-		case "subdomain", "service", "domain":
-			if domain != "" {
-				out.Hosts = append(out.Hosts, domain)
-			}
-			if kind == "service" && value != "" {
-				addScopeURLPorts(&out, value)
-			}
-		case "ip", "cidr":
-			if netStr != "" {
-				out.CIDRs = append(out.CIDRs, netStr)
-			}
-		case "url":
-			if value != "" {
-				out.Hosts = append(out.Hosts, value)
-				addScopeURLPorts(&out, value)
-			}
-		case "company":
-			if companyID > 0 {
-				companyIDs = append(companyIDs, companyID)
-			}
-		}
-	}
-	if err := srows.Err(); err != nil {
-		return guard.ScopeAllowlist{}, err
-	}
-	for _, cid := range companyIDs {
-		crows, err := r.pg.QueryContext(ctx, `SELECT COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'') FROM assets WHERE company_id=$1`, cid)
-		if err != nil {
-			return guard.ScopeAllowlist{}, err
-		}
-		for crows.Next() {
-			var domain, ip, assetURL string
-			if err := crows.Scan(&domain, &ip, &assetURL); err != nil {
-				crows.Close()
-				return guard.ScopeAllowlist{}, err
-			}
-			if domain != "" {
-				out.Hosts = append(out.Hosts, domain)
-			}
-			if ip != "" {
-				out.Hosts = append(out.Hosts, ip)
-			}
-			if assetURL != "" {
-				out.Hosts = append(out.Hosts, assetURL)
-				addScopeURLPorts(&out, assetURL)
-			}
-		}
-		if err := crows.Err(); err != nil {
-			crows.Close()
-			return guard.ScopeAllowlist{}, err
-		}
-		crows.Close()
-	}
-	_ = r.finalizeScope(ctx, taskID, &out)
-	return out, nil
-}
-
-// addScopeURLPorts parses a scoped service/url value and records its host:port.
-// Missing explicit port is derived from http/https so default ports are pinned.
-func addScopeURLPorts(out *guard.ScopeAllowlist, raw string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.Contains(raw, "://") {
-		return
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return
-	}
-	host := guard.NormalizeHost(u.Hostname())
-	if host == "" {
-		return
-	}
-	port := 0
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil {
-			port = n
-		}
-	} else {
-		switch strings.ToLower(u.Scheme) {
-		case "http", "ws":
-			port = 80
-		case "https", "wss":
-			port = 443
-		}
-	}
-	if port <= 0 || port > 65535 {
-		return
-	}
-	if out.HostPorts == nil {
-		out.HostPorts = map[string][]int{}
-	}
-	for _, existing := range out.HostPorts[host] {
-		if existing == port {
-			return
-		}
-	}
-	out.HostPorts[host] = append(out.HostPorts[host], port)
 }
 
 type resolvedIPCacheEntry struct {

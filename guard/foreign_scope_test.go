@@ -58,7 +58,6 @@ func TestPlannerBypassIntercept(t *testing.T) {
 // 目标在 allowlist 内放行；不写 scope_violations（无回调、不暂停）。
 func TestWebFetchAllowlistNarrowCheck(t *testing.T) {
 	allow := ScopeAllowlist{
-		Hosts:     []string{"192.168.225.28"},
 		HostPorts: map[string][]int{"192.168.225.28": {8080}},
 	}
 	g := New()

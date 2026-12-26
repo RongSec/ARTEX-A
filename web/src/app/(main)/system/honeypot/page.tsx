@@ -905,28 +905,27 @@ export default function HoneypotPage() {
               <div className="mb-3">
                 <h3 className="flex items-center gap-1.5 text-sm font-medium">
                   <ShieldCheckIcon className="size-4" />
-                  范围扩张审批策略（系统全局默认；off 严格 / covered 基线内自动 / all 合法申请自动）
+                  范围扩张审批策略（系统全局默认；standard 标准 / strict 严格）
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
                   此处是任务与项目都未单独设置时的系统全局默认策略；项目表单和任务详情（蜜罐对抗页）可分别设置项目级/任务级覆盖，优先级：任务 &gt; 项目 &gt; 全局。
-                  基线 = 任务创建时输入和人工声明的范围：域名按同 root domain（eTLD+1，例如声明 a.example.com 则 *.example.com 都算基线内）；IP/CIDR 只按已显式声明的网段（单个 IP 即 /32，不会自动扩同 C 段 /24）。合法申请 = 通过防火墙校验的申请：完整域名/URL、拒绝裸公共后缀与公共基础设施域名、IPv4 不小于 /16、IPv6 不小于 /32；命中阅读者外部资产清单（foreign_hosts）的申请始终人工审批。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标资产会写入任务「测试资产」，并立即进入范围。
+                  standard（标准）：在基线内自动扩张——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict（严格）：仅给定域名 / 当前 IP，显式 CIDR 原样。两种策略下，输入若带显式端口（http://host:port 或 host:port），仅允许该 host:port；无端口输入允许全端口。超基线申请转人工审批；公共基础设施域名、过宽网段与阅读者外部资产清单仍拒绝或转人工。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标会写入任务「测试资产」。
                 </p>
               </div>
               <div className="max-w-xl space-y-1.5">
                 <Label htmlFor="pol-scope-auto-approve">系统全局默认策略（任务/项目未覆盖时生效）</Label>
                 <NativeSelect
                   id="pol-scope-auto-approve"
-                  value={policy.scope.auto_approve || "all"}
+                  value={policy.scope.auto_approve === "strict" ? "strict" : "standard"}
                   onChange={(e) =>
                     updatePolicy({ scope: { ...policy.scope, auto_approve: e.target.value } })
                   }
                 >
-                  <NativeSelectOption value="off">off（严格）：只放行输入目标和人工批准的范围；不自动扩，也不自动审批</NativeSelectOption>
-                  <NativeSelectOption value="covered">covered（基线内自动）：同根域/已声明网段内自动扩，超基线待人工审批</NativeSelectOption>
-                  <NativeSelectOption value="all">all（全部合法申请自动）：合法申请直接批准，无需人工审批（默认）</NativeSelectOption>
+                  <NativeSelectOption value="standard">standard（标准）：基线内自动扩张（域名→根域、IP→/24、CIDR 原样），超基线转人工审批</NativeSelectOption>
+                  <NativeSelectOption value="strict">strict（严格）：仅给定域名 / 当前 IP（CIDR 原样），不发散，超基线转人工审批</NativeSelectOption>
                 </NativeSelect>
                 <p className="text-muted-foreground text-[11px] leading-relaxed">
-                  off：worker 不再按同根域/网段自动登记资产，planner 的 add_task_scope 一律 pending 人工审批；URL 目标只放行该 URL 的 host 和端口（例如 https://a.example.com:8443 只允许 a.example.com:8443），其他端口和其他主机都不在范围。covered：worker 和 planner 落在基线内的范围自动批准，超出基线进入 pending。all：在 covered 基础上，所有合法超基线申请也自动批准。公共基础设施域名、裸公共后缀、过宽网段（IPv4 &lt; /16、IPv6 &lt; /32）在超基线扩张时始终拒绝。修改后点右上角“保存策略”。
+                  带显式端口（如 https://a.example.com:8443）时，两种策略都只放行 a.example.com:8443；无端口时放行展开后范围的全端口。egress 只吃两路数据：预设公共白名单 + 任务已批准资产范围（域名走当前环境/公网双 DNS，IP 字面量不走 DNS），端口限制由本策略决定。修改后点右上角“保存策略”。
                 </p>
               </div>
             </section>
