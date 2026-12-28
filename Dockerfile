@@ -15,7 +15,7 @@
 # 底座换了要同步改 ARG 的默认值（或构建时传 --build-arg BASE_IMAGE=...）。
 # 钉 tag 而不是 latest：老版本镜像必须永远对应它发布时那套工具，
 # 否则回滚回去会出现「版本旧了、工具却是新的」这种不可复现状态。
-ARG BASE_IMAGE=rongsec/artex-base:20261228
+ARG BASE_IMAGE=rongsec/artex-base:20261228b
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH

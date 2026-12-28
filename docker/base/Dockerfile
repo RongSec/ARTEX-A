@@ -285,5 +285,21 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     apktool --version; \
     aapt version
+# radare2：bookworm 无 apt 包，源码编译在 CI 中也失败；改用官方 static release 6.0.4
+# （amd64/arm64 均有静态产物，不依赖宿主 glibc/共享库）。与测试机的 r2/radare2 对齐。
+RUN set -eux; \
+    case "${TARGETARCH}" in amd64) rarch=amd64 ;; arm64) rarch=arm64 ;; *) echo "unsupported arch ${TARGETARCH}" >&2; exit 1 ;; esac; \
+    curl -fsSL --retry 3 --max-time 300 -o /tmp/r2-static.tar.xz \
+      "https://github.com/radareorg/radare2/releases/download/6.0.4/radare2-6.0.4-static-${rarch}.tar.xz"; \
+    mkdir -p /tmp/r2-static; \
+    python3 -c "import tarfile; tarfile.open('/tmp/r2-static.tar.xz').extractall('/tmp/r2-static')"; \
+    rm -f /tmp/r2-static.tar.xz; \
+    R2BIN="$(find /tmp/r2-static -type f -name r2 | head -1)"; \
+    test -n "$R2BIN"; \
+    R2PREFIX="$(dirname "$(dirname "$R2BIN")")"; \
+    cp -a "$R2PREFIX"/. /usr/local/; \
+    rm -rf /tmp/r2-static; \
+    command -v r2; r2 -v | head -2; \
+    for b in r2 radare2 rabin2 rasm2 radiff2 rahash2 rafind2; do command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; done
 
 WORKDIR /app
