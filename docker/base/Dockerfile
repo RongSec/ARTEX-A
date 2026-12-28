@@ -294,10 +294,9 @@ RUN set -eux; \
     mkdir -p /tmp/r2-static; \
     python3 -c "import tarfile; tarfile.open('/tmp/r2-static.tar.xz').extractall('/tmp/r2-static')"; \
     rm -f /tmp/r2-static.tar.xz; \
-    R2BIN="$(find /tmp/r2-static -type f -name r2 | head -1)"; \
-    test -n "$R2BIN"; \
-    R2PREFIX="$(dirname "$(dirname "$R2BIN")")"; \
-    cp -a "$R2PREFIX"/. /usr/local/; \
+    R2USR="$(find /tmp/r2-static -maxdepth 3 -type d -name usr | head -1)"; \
+    test -n "$R2USR"; \
+    cp -a "$R2USR"/. /usr/local/; \
     rm -rf /tmp/r2-static; \
     command -v r2; r2 -v | head -2; \
     for b in r2 radare2 rabin2 rasm2 radiff2 rahash2 rafind2; do command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; done
