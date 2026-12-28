@@ -969,11 +969,6 @@ func (s *AssetStore) AddAgentScopeWithPolicyMeta(taskID int64, kind, value, reas
 				return stored, err
 			}
 		}
-		if stored.State == ScopeStateApproved {
-			if _, err := s.EnsureScopeTargetAsset(taskID, &stored); err != nil {
-				return stored, err
-			}
-		}
 		return stored, nil
 	}
 	if ts.Source == "manual" {
@@ -1096,10 +1091,5 @@ RETURNING id, task_id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALES
 UPDATE scope_expansion_requests
 SET state=$3, approval_mode=$4, decided_at=now(), updated_at=now()
 WHERE task_id=$1 AND scope_id=$2 AND state='pending'`, taskID, scopeID, state, approvalMode)
-	if ts.State == ScopeStateApproved {
-		if _, err := s.EnsureScopeTargetAsset(taskID, &ts); err != nil {
-			return ts, true, err
-		}
-	}
 	return ts, true, nil
 }

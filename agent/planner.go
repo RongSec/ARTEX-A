@@ -175,8 +175,14 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	"goal_deleted" — the human deleted a goal from 总览的目标管理 (Detail = 被删目标文本).
 //	"goal_edited"  — the human edited a goal from 总览的目标管理 (OldGoal→NewGoal 文本).
 //	"policy_sync"  — 项目同步或约束管理变更后，任务目标/约束已实时同步 (Detail = 变更摘要).
-//	"scope_approved" — 人批准了新的测试范围 (Detail = 范围摘要)；范围已进入覆盖度，
-//	                  需要立即派意图实测，未清空 scope_gaps 前不可收官.
+//	"scope_approved" — 人批准了新的测试范围 (Detail = 范围摘要)。不会自动物化测试资产；
+//	                  范围值本身即可作为测试目标，需立即安排实测并清空 scope_gaps。
+//	"scope_added"    — 人手动新增了测试范围 (Detail = 范围摘要)。
+//	"scope_removed"  — 人删除了测试范围 (Detail = 范围摘要)；锚点保留但不再计入覆盖度，
+//	                  需复查并纠偏/停止范围外意图。
+//	"scope_rejected" — 人拒绝了待审批范围 (Detail = 范围摘要)。
+//	"asset_added"    — 人新增了测试资产 (Detail = 资产摘要)。
+//	"asset_removed"  — 人移除了测试资产 (Detail = 资产摘要)。
 //	"cancelled" — the human deleted intent IntentID (Detail = 删除原因). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 type TriggerEvent struct {
@@ -221,7 +227,17 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "policy_sync":
 			b.WriteString(fmt.Sprintf("\n- 任务目标/操作约束已实时同步：%s —— 最新目标与约束已生效；请立即按最新内容重判方向，停止或调整不符合新约束的意图。", ev.Detail))
 		case "scope_approved":
-			b.WriteString(fmt.Sprintf("\n- 人批准了新的测试范围：%s —— 该范围已进入覆盖度分母与测试目标（graph_overview.coverage.scope_gaps 可查）；请立即核对是否已有 open/running 意图实测它，没有则派意图去实测并写 fact 锚定对应资产，清空 scope_gaps 前不得收官。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 人批准了新的测试范围：%s —— 该范围已授权，但不会自动生成测试资产。请先查当前范围内已有资产；若没有匹配资产，直接把该范围值当作目标派发侦察/测试意图，并用 fact 锚定实测资产。graph_overview.coverage.scope_gaps 中该范围 total=0 也必须在实测并写 fact 后才会清空，清空前不得收官。", ev.Detail))
+		case "scope_added":
+			b.WriteString(fmt.Sprintf("\n- 人手动新增并批准了测试范围：%s —— 新范围立即可作为测试目标：先查范围内已有资产；没有匹配资产就直接以该范围值派发侦察/测试意图（无需等待测试资产自动生成），并核对是否已有 open/running 意图覆盖它。", ev.Detail))
+		case "scope_removed":
+			b.WriteString(fmt.Sprintf("\n- 人删除了测试范围：%s —— 该范围已不再授权，也不再计入覆盖度分母；历史锚点保留在库里但不会作为范围外资产参与当前覆盖度。请立即复查 open/running 意图：凡依赖被删范围或目标落在其内的，调用 steer_work 纠偏或 kill_work 停止，不要再派该范围内的新意图。", ev.Detail))
+		case "scope_rejected":
+			b.WriteString(fmt.Sprintf("\n- 人拒绝了待审批的测试范围：%s —— 该范围未授权，不得对其派发意图；如已有运行中意图涉及它，请立即纠偏或停止。", ev.Detail))
+		case "asset_added":
+			b.WriteString(fmt.Sprintf("\n- 人新增了测试资产：%s —— 该资产是任务授权目标（允许请求范围会同步刷新）。请检查是否已有 open/running 意图覆盖它；没有则安排测试并写 fact 锚定对应资产。测试资产不会自动生成测试范围，必要时按当前范围策略补充范围。", ev.Detail))
+		case "asset_removed":
+			b.WriteString(fmt.Sprintf("\n- 人从任务测试资产中移除了：%s —— 该资产不再作为任务测试资产目标；请复查 open/running 意图，涉及它的任务请纠偏或停止。历史锚点保留，但不再作为当前范围外资产计入覆盖度。", ev.Detail))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":

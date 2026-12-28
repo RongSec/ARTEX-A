@@ -642,6 +642,7 @@ type LLMProfileDTO struct {
 	RatePerMinute   float64 `json:"rate_per_minute"`
 	ContextWindowK  int     `json:"context_window_k"`
 	ThinkingType    string  `json:"thinking_type"`
+	StripHistoryThinking bool `json:"strip_history_thinking"`
 	ReasoningEffort string  `json:"reasoning_effort"`
 	IsDefault       bool    `json:"is_default"`
 	// 轮询(故障转移)参数：priority 越大越先被选中(激活配置恒为链首)；
@@ -677,6 +678,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		RatePerMinute:    p.RatePerMinute,
 		ContextWindowK:   p.ContextWindowK,
 		ThinkingType:     p.ThinkingType,
+		StripHistoryThinking: p.StripHistoryThinking,
 		ReasoningEffort:  p.ReasoningEffort,
 		IsDefault:        p.IsDefault,
 		Priority:         p.Priority,

@@ -101,13 +101,6 @@ function statusBadgeClass(t: HoneypotTaskRow): string {
   return "text-muted-foreground";
 }
 
-function modeLabel(mode: string): string {
-  if (mode === "strict") return "严格";
-  if (mode === "standard") return "标准";
-  if (mode === "off") return "未启用";
-  return mode || "未设置";
-}
-
 function splitEgressAllowlist(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -325,17 +318,12 @@ function scaledOrUndefined(v: string, scale: number): number | undefined {
 interface BudgetFormState {
   timeout_minutes: string;
   max_total_tokens_m: string;
-  mode: "" | "off" | "standard" | "strict";
 }
 
-function budgetFormFromEffective(
-  b: HoneypotBudgetConfig,
-  mode: "" | "off" | "standard" | "strict" = "",
-): BudgetFormState {
+function budgetFormFromEffective(b: HoneypotBudgetConfig): BudgetFormState {
   return {
     timeout_minutes: formatScaled(b.timeout_seconds || 0, SECONDS_PER_MINUTE),
     max_total_tokens_m: formatScaled(b.max_total_tokens || 0, TOKENS_PER_M),
-    mode,
   };
 }
 
@@ -387,7 +375,6 @@ function BudgetDialog({
   description,
   tasks,
   policyDefaults,
-  initialMode,
   onOpenChange,
   onDone,
 }: {
@@ -396,11 +383,10 @@ function BudgetDialog({
   description: string;
   tasks: HoneypotTaskRow[];
   policyDefaults: HoneypotBudgetConfig;
-  initialMode?: "" | "off" | "standard" | "strict";
   onOpenChange: (open: boolean) => void;
   onDone: () => void;
 }) {
-  const [form, setForm] = React.useState<BudgetFormState>(() => budgetFormFromEffective(policyDefaults, ""));
+  const [form, setForm] = React.useState<BudgetFormState>(() => budgetFormFromEffective(policyDefaults));
   const [saving, setSaving] = React.useState(false);
   const [exempting, setExempting] = React.useState(false);
   const allExempt = tasks.length > 0 && tasks.every((t) => !!t.budget_exempt);
@@ -414,13 +400,12 @@ function BudgetDialog({
             tasks[0].configured.max_total_tokens > 0
             ? tasks[0].configured
             : tasks[0].effective,
-          initialMode ?? (tasks[0].honeypot_mode as "" | "off" | "standard" | "strict") ?? "",
         ),
       );
     } else {
-      setForm(budgetFormFromEffective(policyDefaults, initialMode ?? ""));
+      setForm(budgetFormFromEffective(policyDefaults));
     }
-  }, [open, tasks, policyDefaults, initialMode]);
+  }, [open, tasks, policyDefaults]);
 
   async function toggleExempt() {
     if (tasks.length === 0) return;
@@ -453,15 +438,14 @@ function BudgetDialog({
       action: "apply_budget",
     };
     if (Object.keys(budget).length > 0) body.budget = budget;
-    if (form.mode) body.honeypot_mode = form.mode;
-    if (Object.keys(budget).length === 0 && !body.honeypot_mode) {
-      toast.error("请至少填写一个预算字段或选择模式");
+    if (Object.keys(budget).length === 0) {
+      toast.error("请至少填写一个预算字段");
       return;
     }
     setSaving(true);
     try {
       const r = await api.honeypotBatch(body);
-      toast.success(`已更新 ${r.count} 个任务的预算/模式`);
+      toast.success(`已更新 ${r.count} 个任务的预算`);
       onOpenChange(false);
       onDone();
     } catch (e) {
@@ -479,20 +463,6 @@ function BudgetDialog({
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-1">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>蜜罐模式</Label>
-              <NativeSelect
-                value={form.mode}
-                onChange={(e) => setForm((f) => ({ ...f, mode: e.target.value as BudgetFormState["mode"] }))}
-              >
-                <NativeSelectOption value="">保持原值不变</NativeSelectOption>
-                <NativeSelectOption value="standard">标准</NativeSelectOption>
-                <NativeSelectOption value="strict">严格</NativeSelectOption>
-                <NativeSelectOption value="off">未启用（仅保留预算值）</NativeSelectOption>
-              </NativeSelect>
-            </div>
-          </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="hp-timeout">总任务时间 / 墙钟硬上限（分钟）</Label>
@@ -521,7 +491,7 @@ function BudgetDialog({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setForm((f) => ({ ...budgetFormFromEffective(policyDefaults), mode: f.mode }))}
+              onClick={() => setForm(budgetFormFromEffective(policyDefaults))}
             >
               按策略默认值填充
             </Button>
@@ -573,7 +543,6 @@ export default function HoneypotPage() {
   const [budgetDialog, setBudgetDialog] = React.useState<{
     open: boolean;
     tasks: HoneypotTaskRow[];
-    initialMode?: "" | "off" | "standard" | "strict";
   }>({ open: false, tasks: [] });
   const [busyAction, setBusyAction] = React.useState<string | null>(null);
 
@@ -909,7 +878,7 @@ export default function HoneypotPage() {
                   范围扩张审批策略（系统全局默认；standard 标准 / strict 严格）
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                  此处是任务与项目都未单独设置时的系统全局默认策略；项目表单和任务详情（蜜罐对抗页）可分别设置项目级/任务级覆盖，优先级：任务 &gt; 项目 &gt; 全局。
+                  此处是任务与项目都未单独设置时的系统全局默认策略；项目表单可设置项目级覆盖。任务级蜜罐对抗模式设置已移除，优先级：项目 &gt; 全局。
                   standard（标准）：在基线内自动扩张——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict（严格）：仅给定域名 / 当前 IP，显式 CIDR 原样。两种策略下，输入若带显式端口（http://host:port 或 host:port），仅允许该 host:port；无端口输入允许全端口。
                   超基线申请按原流程生成 pending 范围扩张事件：下方「范围扩张 AI 审计」开启时先由模型审计（模型可直接批准或拒绝，判不了/失败/超时再留人工），关闭时直接人工审批；公共基础设施域名、过宽网段与阅读者外部资产清单仍拒绝或转人工。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标会写入任务「测试资产」。
                 </p>
@@ -1168,7 +1137,6 @@ export default function HoneypotPage() {
                   </TableHead>
                   <TableHead>任务 / 项目</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead>模式 / 范围</TableHead>
                   <TableHead>总任务时间 / 意图</TableHead>
                   <TableHead>总 Token（输入+输出）</TableHead>
                   <TableHead>请求 / 最近活动</TableHead>
@@ -1178,7 +1146,7 @@ export default function HoneypotPage() {
               <TableBody>
                 {tasks.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={8} className="text-muted-foreground py-8 text-center text-sm">
+                    <TableCell colSpan={7} className="text-muted-foreground py-8 text-center text-sm">
                       {loading ? "加载中…" : "没有符合条件的任务"}
                     </TableCell>
                   </TableRow>
@@ -1223,11 +1191,6 @@ export default function HoneypotPage() {
                             {t.paused && t.status !== "paused" && (
                               <span className="text-[10px] text-amber-600">paused=true</span>
                             )}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex flex-col items-start gap-1">
-                            <span className="text-xs">{modeLabel(t.honeypot_mode)}</span>
                             {t.budget_exempt && (
                               <Badge variant="outline" className="border-sky-300 text-[10px] text-sky-600 dark:text-sky-400">
                                 预算豁免
@@ -1277,7 +1240,6 @@ export default function HoneypotPage() {
                                 setBudgetDialog({
                                   open: true,
                                   tasks: [t],
-                                  initialMode: (t.honeypot_mode as "" | "off" | "standard" | "strict") || "",
                                 })
                               }
                             >
@@ -1359,7 +1321,6 @@ export default function HoneypotPage() {
           description="任务级硬预算覆盖全局默认值；批量设置会保持未填写字段原值，并清除预算耗尽原因（不自动恢复任务）。"
           tasks={budgetDialog.tasks}
           policyDefaults={policy.budget}
-          initialMode={budgetDialog.initialMode}
           onOpenChange={(open) => setBudgetDialog((prev) => ({ ...prev, open }))}
           onDone={() => {
             refresh();

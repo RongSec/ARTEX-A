@@ -1293,6 +1293,7 @@ export const api = {
     profile_id?: number,
     streaming = true, // 用该配置真实的收发模式来测，别让"流式能通、非流式不通"漏到会话里
     session_header_key = "", // 非空=测试请求也带该自定义会话头（值为一次性 session id）
+    strip_history_thinking = false, // 仅 anthropic 格式生效：测试请求同样剥离历史 thinking
   ) =>
     // reply = 模型实际回复(已截断);一个字都不回的配置后端直接判失败
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -1306,6 +1307,7 @@ export const api = {
       profile_id,
       streaming,
       session_header_key,
+      strip_history_thinking,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1321,6 +1323,7 @@ export const api = {
     context_window_k?: number;
     thinking_type?: string; // ""(不发送)|"disabled"|"enabled"
     reasoning_effort?: string; // ""(不发送)|"low"|"medium"|"high"|"xhigh"|"max"
+    strip_history_thinking?: boolean; // 仅 anthropic 格式生效：剥离历史 thinking 块
     priority?: number; // 轮询顺位，越大越先用
     pool_exclude?: boolean; // true=不作为故障转移目标
     streaming?: boolean; // true(默认)=流式 | false=非流式

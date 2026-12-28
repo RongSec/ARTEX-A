@@ -128,7 +128,15 @@ func (s *Server) recordScopeExpansionOutcome(req db.ScopeExpansionRequest, ts db
 			if actor == "ai" {
 				by = "AI 审计"
 			}
-			t.NotifyScopeApproved(fmt.Sprintf("范围扩张申请 #%d 已批准（%s%s）：%s [scope #%d]", req.ID, by, modeLabel, req.Suggestion, req.ScopeID))
+			t.NotifyScopeChange("scope_approved", fmt.Sprintf("范围扩张申请 #%d 已批准（%s%s）：%s [scope #%d]", req.ID, by, modeLabel, req.Suggestion, req.ScopeID))
+		}
+	} else if req.State == db.ScopeStateRejected {
+		if t, found := s.m.Task(strconv.FormatInt(req.TaskID, 10)); found && t != nil {
+			by := ""
+			if actor == "ai" {
+				by = "AI 审计"
+			}
+			t.NotifyScopeChange("scope_rejected", fmt.Sprintf("范围扩张申请 #%d 已拒绝（%s）：%s [scope #%d]", req.ID, by, req.Candidate, req.ScopeID))
 		}
 	}
 }

@@ -447,11 +447,6 @@ WHERE id=$1`, requestID, nextScopeState, approvalMode, note); err != nil {
 	}
 	ts.State = nextScopeState
 	ts.ExactOnly = exactOnly
-	if nextScopeState == ScopeStateApproved {
-		if _, err := s.EnsureScopeTargetAsset(taskID, &ts); err != nil {
-			return ScopeExpansionRequest{}, ts, true, err
-		}
-	}
 	req, err := s.GetScopeExpansionRequest(requestID)
 	if err != nil || req == nil {
 		return ScopeExpansionRequest{ID: requestID, TaskID: taskID, ScopeID: scopeID, State: nextScopeState}, ts, true, err

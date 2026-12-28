@@ -64,7 +64,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	}
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		Messages:      mergeAdjacentSameRole(filterThinkingBlocksWithOptions(req.Messages, thinkingEnabled, p.cfg.StripHistoryThinking)),
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,
@@ -354,10 +354,18 @@ func (u anthropicUsage) norm() Usage {
 // resumed (or summarized, or handed to a subagent) with an Anthropic provider
 // would fail on every turn.
 func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
+	return filterThinkingBlocksWithOptions(msgs, thinkingEnabled, false)
+}
+
+// filterThinkingBlocksWithOptions additionally supports StripHistoryThinking:
+// even when thinking is enabled for the current request, old assistant thinking
+// blocks are removed from the replayed history. Thinking-only turns collapse to
+// empty and are dropped; mergeAdjacentSameRole restores role alternation.
+func filterThinkingBlocksWithOptions(msgs []Message, thinkingEnabled, stripHistoryThinking bool) []Message {
 	out := make([]Message, 0, len(msgs))
 	for _, m := range msgs {
 		content := m.Content
-		if !thinkingEnabled {
+		if !thinkingEnabled || stripHistoryThinking {
 			filtered := make([]ContentBlock, 0, len(content))
 			for _, b := range content {
 				if b.Type != BlockThinking {

@@ -1247,13 +1247,12 @@ FROM assets WHERE $1 = ANY(task_ids)`
 // DeclaredTaskAssetSources 是「测试资产」的来源白名单。
 //
 // 语义（用户口径）：测试资产 = 任务创建时登记的目标（source='task'）+
-// 人工在页面新增的（source='manual'）+ 已批准测试范围物化/关联的目标
-// （source='scope'，自动审批与人工批准都会写入）。Agent 运行期通过
-// insert_assets 扫到的普通情报仍归 'agent'，不自动灌进这张表；如果某个
-// 具体目标后来被批准为显式范围，r44 会把它升级为 'scope' 并出现在这里。
-var DeclaredTaskAssetSources = []string{"task", "manual", "scope"}
+// 人工在页面新增的（source='manual'）。已批准测试范围只作为授权边界与覆盖度
+// 口径，不再自动物化为任务资产。Agent 运行期通过 insert_assets 扫到的普通
+// 情报仍归 'agent'，不自动灌进这张表。
+var DeclaredTaskAssetSources = []string{"task", "manual"}
 
-// QueryDeclaredTaskAssets 只取测试资产来源（source in task/manual/scope）。
+// QueryDeclaredTaskAssets 只取测试资产来源（source in task/manual）。
 // 与 QueryByTask 的区别仅在来源过滤：那条路是「任务相关的全部资产」，用于
 // 资产 tab / 覆盖度；这条给「测试资产」卡片。
 func (s *AssetStore) QueryDeclaredTaskAssets(taskID int64, typ string, limit, offset int) ([]*Asset, int, error) {

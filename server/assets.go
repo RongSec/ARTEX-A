@@ -581,5 +581,18 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}
+	if req.TaskID > 0 && len(results) > 0 {
+		if task, ok := s.m.Task(strconv.FormatInt(req.TaskID, 10)); ok && task != nil {
+			ids := make([]int64, 0, len(results))
+			for _, r := range results {
+				ids = append(ids, r.ID)
+			}
+			brief := taskAssetsBrief(as, ids)
+			if brief == "" {
+				brief = fmt.Sprintf("%d 项测试资产", len(results))
+			}
+			task.NotifyAssetChange("asset_added", brief)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
 }

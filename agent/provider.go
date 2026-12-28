@@ -50,6 +50,10 @@ type Config struct {
 	//   "enabled" = 开启. 与 ReasoningEffort 完全解耦——有些接口没有 thinking 字段、
 	//   只靠强度参数就能激活思考,故两者可各自单独设置.
 	ThinkingType string
+	// StripHistoryThinking 仅对 anthropic 格式生效：每次请求前剥离历史消息中的
+	// thinking 块（含仅由 thinking 构成的轮次），长会话可显著节省输入 Token。
+	// Anthropic 官方接口默认关闭（协议要求工具循环回放 thinking）；兼容网关按需开启。
+	StripHistoryThinking bool
 	// ReasoningEffort 独立控制思考「强度」字段:
 	//   "" = 不发送(默认); "low"/"medium"/"high"/"xhigh"/"max" = 对应强度.
 	//   OpenAI 映射为顶层 reasoning_effort;Anthropic 映射为 output_config.effort.
@@ -268,6 +272,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	// 思考开关与强度两个字段各自透传(空 = 该字段不发送)。二者解耦:
 	// 可只发 thinking.type、只发 effort、都发、或都不发。
 	lc.ThinkingType = c.ThinkingType
+	lc.StripHistoryThinking = c.StripHistoryThinking
 	lc.ReasoningEffort = c.ReasoningEffort
 	// 输出上限的字段名选择(空 = 用 max_tokens)。上限的「值」不在这里:它每轮随
 	// agentcore.Options.MaxTokens 走,provider 只决定把它塞进哪个键。

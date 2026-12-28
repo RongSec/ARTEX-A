@@ -109,6 +109,11 @@ type Config struct {
 	// "thinking":{"type":...} field, for both formats. "" omits it (provider
 	// default); "enabled"/"disabled" are sent verbatim.
 	ThinkingType string
+	// StripHistoryThinking strips thinking blocks from assistant history before
+	// sending an Anthropic Messages request. Off by default (official Anthropic
+	// requires thinking replay in tool loops); useful for compatible gateways
+	// where replaying old thinking only burns input tokens.
+	StripHistoryThinking bool
 	// ReasoningEffort sets the reasoning strength. "" omits it. For OpenAI it maps
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.
 	// Typical values: low / medium / high / max.

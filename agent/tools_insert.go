@@ -497,6 +497,49 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 	)
 }
 
+// listTaskScope returns the task's current scope rows so the planner can see
+// the current authorization boundary and coverage denominator without guessing.
+func (t *ToolSet) listTaskScope() actool.CoreTool {
+	return readTool(
+		"list_task_scope",
+		"列出【本任务】当前的测试范围（授权边界 + 覆盖度分母）：kind/value/domain/net/state/source 与 id。\n"+
+			"source=agent 的行是本 Agent 通过 add_task_scope 添加的；source=manual 的行由运营者手工登记；source=auto 的行由基线内自动发现登记；pending/rejected 不授权、不计入覆盖度。\n"+
+			"删除测试范围后历史锚点仍保留但不再计入覆盖度；删除或拒绝范围会收到规划者事件，请据此复查 open/running 意图。",
+		obj(map[string]any{}),
+		func(_ context.Context, _ json.RawMessage) (actool.Result, error) {
+			if t.as == nil {
+				return actool.Errorf("list_task_scope 未启用: AssetStore 未初始化"), nil
+			}
+			if t.taskID <= 0 {
+				return actool.Errorf("list_task_scope 需要任务上下文(当前无 task)"), nil
+			}
+			rows, err := t.as.ListTaskScope(t.taskID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			out := make([]map[string]any, 0, len(rows))
+			for _, ts := range rows {
+				value := strings.TrimSpace(ts.Value)
+				if value == "" {
+					value = strings.TrimSpace(ts.Domain)
+				}
+				if value == "" {
+					value = strings.TrimSpace(ts.Net)
+				}
+				if value == "" && ts.CompanyID != nil {
+					value = fmt.Sprintf("company:%d", *ts.CompanyID)
+				}
+				out = append(out, map[string]any{
+					"id": ts.ID, "kind": ts.Kind, "value": value, "domain": ts.Domain,
+					"net": ts.Net, "company_id": ts.CompanyID, "company_name": ts.CompanyName,
+					"state": ts.State, "source": ts.Source, "reason": ts.Reason,
+				})
+			}
+			return jsonResult(map[string]any{"scopes": out, "total": len(out)})
+		},
+	)
+}
+
 // addTaskScope lets the plan agent add test scope to THE CURRENT TASK — the coverage
 // denominator and the task's authorization edge. Worker discoveries are auto-scoped
 // (precise host) by insertAssets; this tool is for DELIBERATELY WIDENING: pull a whole
@@ -508,7 +551,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			"kind 支持：service(一个具体 URL) / company(整个公司名下资产) / root_domain(整个根域，含所有子域) / subdomain(单个精确子域) / ip / cidr / icp / keyword。\n"+
 			"★最小范围：目标/描述给的是 URL（带 http(s):// 或端口/路径）时，必须用 service 传【完整 URL】，不要降级成 ip 或 subdomain——降级＝把「这个站点的这个入口」放大成「这个 IP/域名的所有端口所有路径」。\n"+
 			"★仅规划者可用（worker 没有此工具）：发现超基线候选时由规划者直接调用，不要派意图让 worker 调用。\n"+
-			"★范围扩张审批策略（r45，两档）+ AI 审计开关：standard=标准，基线内自动扩——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict=严格，仅给定域名/当前 IP，显式 CIDR 原样。两种策略下：输入无显式端口时允许展开范围的全端口；输入带显式端口（http://host:port 或 host:port）时仅允许该 host:port。申请被当前策略基线覆盖则自动批准；超基线一律转 pending（不再存在旧 all 自动批准）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。pending 进入「审批/澄清 → 范围扩张」：若开启范围扩张 AI 审计，模型先审（approve/approve_exact/reject/ask_human），AI 无法判定、调用失败或超时留给人工审批；通过后自动生效。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 期间不进入 egress allowlist 与覆盖度分母，也不得派意图测试。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
+			"★范围扩张审批策略（r45，两档）+ AI 审计开关：standard=标准，基线内自动扩——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict=严格，仅给定域名/当前 IP，显式 CIDR 原样。两种策略下：输入无显式端口时允许展开范围的全端口；输入带显式端口（http://host:port 或 host:port）时仅允许该 host:port。申请被当前策略基线覆盖则自动批准；超基线一律转 pending（不再存在旧 all 自动批准）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。pending 进入「审批/澄清 → 范围扩张」：若开启范围扩张 AI 审计，模型先审（approve/approve_exact/reject/ask_human），AI 无法判定、调用失败或超时留给人工审批；通过后自动生效。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 期间不进入 egress allowlist 与覆盖度分母，也不得派意图测试。★批准≠已测：approved 的范围本身即可作为测试目标，但不会自动生成测试资产；范围内已有资产直接测试，没有匹配资产时用范围值派侦察/测试意图去发现并登记资产，再实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
 			"value：company 传公司名或 id(公司须已存在)；service 传完整 URL；root_domain/subdomain 传域名；ip/cidr 传 IP 或网段；icp/keyword 传备案号或企业关键词。\n"+
 			"务必给 reason 说明依据(可审计)。多条用 entries 数组。\n"+
 			"★范围扩张审批证据（超基线申请【必填】，缺项将被拒绝并要求补齐，供 AI 审计与人工审批判定）：artifact_id（来源非 Web 材料的任务内 ID，来自 list_artifacts，必须属于本任务；来自页面/命令等非材料发现可为 0）、intent_id（产生该发现的意图节点 ID，必须是本任务意图）、evidence（必填：文件:行 / 页面链接与原文片段 / 命令输出等证据，不得留空，也不得只写在 reason 里）、port（显式端口；通常 service 完整 URL 已自带端口）、candidate（原始候选值，默认取 value）、reason（必填：归属依据）。artifact_id 与 intent_id 至少提供一个。可在顶层统一提供，也可在 entries 每条里覆盖。超基线 pending 会生成「审批/澄清 → 范围扩张」事件，同一 pending 重复申请会自动合并去重。",
@@ -644,7 +687,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				}
 				out := map[string]any{"added": added, "policy": policy}
 				if source == "agent" {
-					out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母（批准时同步物化/关联覆盖度资产），但仍需 worker 实测并写 fact 锚定对应资产才算已测；pending 已在「审批/澄清 → 范围扩张」生成事件：开启范围扩张 AI 审计时模型先审（approve/approve_exact/reject/ask_human），AI 无法判定/失败/超时留给人工审批，批准后生效。"
+					out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母（不会自动生成测试资产；没有匹配资产时直接把范围值作为侦察/测试目标），仍需 worker 实测并写 fact 锚定对应资产才算已测；pending 已在「审批/澄清 → 范围扩张」生成事件：开启范围扩张 AI 审计时模型先审（approve/approve_exact/reject/ask_human），AI 无法判定/失败/超时留给人工审批，批准后生效。"
 				}
 				if len(errs) > 0 {
 					out["errors"] = errs
@@ -856,7 +899,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
 		t.addFinding(), t.recordFact(),
-		t.addTaskScope(),
+		t.addTaskScope(), t.listTaskScope(),
 		// 非 Web 目标材料：人工上传/对话登记 + 查看；提交后会给规划者记 hint。
 		t.registerArtifact(), t.listArtifacts(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。

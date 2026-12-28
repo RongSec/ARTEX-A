@@ -3154,7 +3154,7 @@ export function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         autoReport,
-        // r44 创建表单已移除过时的蜜罐对抗模式设置；新任务固定 off，任务详情仍可改。
+        // 蜜罐对抗模式设置已整体移除；新任务固定 off，不再在任务详情或表单中修改。
         honeypotMode: "off",
         scopeAutoApprove,
         sandboxEnabled,
@@ -3477,7 +3477,7 @@ export function CreateTaskSheet({
                   </SelectContent>
                 </Select>
                 <p className="text-muted-foreground text-xs">
-                  任务级覆盖：留空继承所属项目，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。自动或人工批准的范围目标都会写入任务「测试资产」。
+                  任务级覆盖：留空继承所属项目，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。批准的范围只影响授权边界与覆盖度，不会自动生成测试资产；需要固定目标可在任务「测试资产」中人工维护。
                 </p>
               </div>
               <label className="flex items-center justify-between gap-3 text-sm">

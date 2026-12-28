@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -19,6 +20,46 @@ func writeTaskAssetError(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusInternalServerError, err.Error())
 	}
+}
+
+func taskAssetBrief(a *db.Asset) string {
+	if a == nil {
+		return ""
+	}
+	label := strings.TrimSpace(a.URL)
+	if label == "" {
+		label = strings.TrimSpace(a.Domain)
+	}
+	if label == "" {
+		label = strings.TrimSpace(a.IP)
+	}
+	if label == "" {
+		label = strings.TrimSpace(a.AppName)
+	}
+	if label == "" {
+		label = strings.TrimSpace(a.RootDomain)
+	}
+	if label == "" {
+		label = fmt.Sprintf("#%d", a.ID)
+	}
+	return fmt.Sprintf("%s %s", a.Type, label)
+}
+
+func taskAssetsBrief(as *db.AssetStore, ids []int64) string {
+	if as == nil || len(ids) == 0 {
+		return ""
+	}
+	assets, err := as.GetByIDs(ids)
+	if err != nil {
+		return ""
+	}
+	parts := make([]string, 0, len(assets))
+	for _, a := range assets {
+		if brief := taskAssetBrief(a); brief != "" {
+			parts = append(parts, brief)
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
@@ -54,17 +95,26 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 			writeTaskAssetError(w, err)
 			return
 		}
-		task.Notify()
+		summary := request.SourceSummary
+		if summary == "" {
+			summary = fmt.Sprintf("人工按范围添加测试资产（新增范围 %d，新增/关联资产 %d）", mutation.ScopesAdded, mutation.AssetsLinked)
+		}
+		task.NotifyScopeChange("scope_added", summary)
+		task.NotifyAssetChange("asset_added", summary)
 		s.refreshTaskAssetResolutionsAsync(taskID)
 		writeJSON(w, http.StatusOK, mutation)
 		return
 	}
+	brief := taskAssetsBrief(s.m.Assets(), request.AssetIDs)
 	mutation, err := s.m.Assets().AttachAssetsToTask(taskID, request.AssetIDs, request.SourceSummary)
 	if err != nil {
 		writeTaskAssetError(w, err)
 		return
 	}
-	task.Notify()
+	if brief == "" {
+		brief = fmt.Sprintf("%d 项测试资产", len(request.AssetIDs))
+	}
+	task.NotifyAssetChange("asset_added", brief)
 	s.refreshTaskAssetResolutionsAsync(taskID)
 	writeJSON(w, http.StatusOK, mutation)
 }
@@ -81,6 +131,7 @@ func (s *Server) detachTaskAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := parseTaskID(task.ID)
+	brief := taskAssetsBrief(s.m.Assets(), []int64{assetID})
 	detached, err := s.m.Assets().DetachAssetFromTask(taskID, assetID)
 	if err != nil {
 		writeTaskAssetError(w, err)
@@ -90,7 +141,10 @@ func (s *Server) detachTaskAsset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "asset is not associated with this task")
 		return
 	}
-	task.Notify()
+	if brief == "" {
+		brief = fmt.Sprintf("资产 #%d", assetID)
+	}
+	task.NotifyAssetChange("asset_removed", brief)
 	writeJSON(w, http.StatusOK, map[string]any{"detached": assetID})
 }
 

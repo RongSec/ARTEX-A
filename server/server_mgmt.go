@@ -1931,6 +1931,8 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
+	// 历史 thinking 剥离只有 anthropic 格式有实际行为；其它格式清零，避免误会。
+	p.StripHistoryThinking = p.Format == "anthropic" && p.StripHistoryThinking
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())

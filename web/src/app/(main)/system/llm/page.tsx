@@ -321,6 +321,7 @@ function ProfileSheet({
   const [rpm, setRpm] = React.useState("0");
   const [cw, setCw] = React.useState("0"); // 上下文窗口(K tokens);0=默认200K
   const [thinkingType, setThinkingType] = React.useState(NONE);
+  const [stripHistoryThinking, setStripHistoryThinking] = React.useState(false); // 仅 anthropic 格式生效
   const [effort, setEffort] = React.useState(NONE);
   const [priority, setPriority] = React.useState("0"); // 轮询顺位;越大越先
   const [poolExclude, setPoolExclude] = React.useState(false);
@@ -348,6 +349,7 @@ function ProfileSheet({
     setRpm(String(profile?.rate_per_minute ?? 0));
     setCw(String(profile?.context_window_k ?? 0));
     setThinkingType(fromStore(profile?.thinking_type));
+    setStripHistoryThinking(profile?.strip_history_thinking ?? false);
     setEffort(fromStore(profile?.reasoning_effort));
     setPriority(String(profile?.priority ?? 0));
     setPoolExclude(profile?.pool_exclude ?? false);
@@ -401,6 +403,7 @@ function ProfileSheet({
         profileId,
         streaming,
         sessionHeaderKey.trim(),
+        stripHistoryThinking,
       );
       // 回复内容一并展示：看得见模型确实说了话，才算和会话里跑通是一回事。
       if (r.ok)
@@ -435,6 +438,7 @@ function ProfileSheet({
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
         thinking_type: toStore(thinkingType),
+        strip_history_thinking: stripHistoryThinking,
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
         pool_exclude: poolExclude,
@@ -762,6 +766,17 @@ function ProfileSheet({
                 </SelectContent>
               </Select>
             </div>
+            {format === "anthropic" && (
+              <div className="flex items-center justify-between gap-4 border-t pt-3">
+                <div className="grid gap-0.5">
+                  <Label className="text-sm">剥离历史 thinking</Label>
+                  <p className="text-muted-foreground text-xs">
+                    仅 Anthropic 格式生效。每次请求前去掉历史消息里的 thinking 块（当前轮思考照常生成），长会话可显著减少输入 Token；默认关闭。
+                  </p>
+                </div>
+                <Switch checked={stripHistoryThinking} onCheckedChange={setStripHistoryThinking} aria-label="剥离历史 thinking" />
+              </div>
+            )}
           </div>
 
           <ProfileRetryFields value={retry} onChange={setRetry} />

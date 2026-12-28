@@ -288,13 +288,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		s.seedDefaultReportTemplate() // artex-hs T16: 内置「标准交付模板」幂等 seed(一次性)
-		// r43: 存量显式 approved 范围补物化覆盖度资产（例如历史 service URL 范围只写
-		// 了 task_scope 表、从未进入资产/覆盖度，导致 #1066 批准 10 端口漏测）。
-		if n, err := s.m.Assets().EnsureApprovedScopeAssets(); err != nil {
-			log.Printf("[scope] backfill approved scope assets failed: %v", err)
-		} else if n > 0 {
-			log.Printf("[scope] backfilled %d approved scope target asset(s)", n)
-		}
+		// 已批准范围不再自动物化测试资产；历史遗留的 scope 来源关联由 schema.sql 启动清理。
 		// artex-hs T16: 报告渲染分派器(docx→pybuilder 子进程/失败回退 md；md→桩)。
 		s.reportRenderer = s.renderReportDispatch
 		// 项目投影异步消费者（artex-hs T10）。必须在 LoadExisting（restoreTaskRuntimes）
@@ -462,6 +456,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
+	cfg.StripHistoryThinking = p.StripHistoryThinking
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
@@ -491,6 +486,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	var maxTokens int
 	var maxTokensField string
 	var sessionHeaderKey string
+	var stripHistoryThinking bool
 	var retry db.RetryOverride
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
@@ -498,6 +494,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
 				sessionHeaderKey = p.SessionHeaderKey
+				stripHistoryThinking = p.StripHistoryThinking
 				retry = p.Retry
 				break
 			}
@@ -506,7 +503,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
-		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
+		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, StripHistoryThinking: stripHistoryThinking, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
 		Retry: retry,
@@ -635,6 +632,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
+	cfg.StripHistoryThinking = p.StripHistoryThinking
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
@@ -1745,6 +1743,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ProfileID        *int64 `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
 		Streaming        *bool  `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
 		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
+		StripHistoryThinking bool `json:"strip_history_thinking"` // 测试请求同样剥离历史 thinking，与真实运行一致
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1754,6 +1753,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
+	cfg.StripHistoryThinking = req.StripHistoryThinking
 	cfg.ReasoningEffort = req.ReasoningEffort
 	// 同理，收发模式也照该 profile 的选择来：只支持其中一种通道的端点必须在这里就
 	// 暴露，而不是等会话里才发现"测试通过的配置根本跑不动"。
@@ -1776,6 +1776,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			if req.Provider == "" {
 				cfg = agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 				cfg.ThinkingType = req.ThinkingType
+				cfg.StripHistoryThinking = p.StripHistoryThinking
 				cfg.ReasoningEffort = req.ReasoningEffort
 				if req.Streaming != nil {
 					cfg.Stream = *req.Streaming
@@ -2437,6 +2438,17 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	label := ts.Value
+	if label == "" {
+		label = ts.Domain
+	}
+	if label == "" {
+		label = ts.Net
+	}
+	if label == "" && ts.CompanyID != nil {
+		label = ts.CompanyName
+	}
+	t.NotifyScopeChange("scope_added", fmt.Sprintf("#%d %s %s", ts.ID, ts.Kind, label))
 	writeJSON(w, 200, ts)
 }
 
@@ -2478,15 +2490,20 @@ func (s *Server) taskScopeSetState(w http.ResponseWriter, r *http.Request, state
 	_ = s.m.PG().RecordHoneypotEvent(taskID, "scope_"+state,
 		fmt.Sprintf("人工审批范围 #%d（%s）：%s", ts.ID, ts.Kind, state),
 		map[string]any{"scope_id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "state": state})
+	label := ts.Value
+	if label == "" {
+		label = ts.Domain
+	}
+	if label == "" {
+		label = ts.Net
+	}
+	if label == "" && ts.CompanyID != nil {
+		label = ts.CompanyName
+	}
 	if state == db.ScopeStateApproved {
-		label := ts.Value
-		if label == "" {
-			label = ts.Domain
-		}
-		if label == "" {
-			label = ts.Net
-		}
-		t.NotifyScopeApproved(fmt.Sprintf("#%d %s %s", ts.ID, ts.Kind, label))
+		t.NotifyScopeChange("scope_approved", fmt.Sprintf("#%d %s %s", ts.ID, ts.Kind, label))
+	} else {
+		t.NotifyScopeChange("scope_rejected", fmt.Sprintf("#%d %s %s", ts.ID, ts.Kind, label))
 	}
 	writeJSON(w, 200, ts)
 }
@@ -2508,6 +2525,26 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid scope id")
 		return
 	}
+	scopeSummary := fmt.Sprintf("#%d", scopeID)
+	if rows, lerr := as.ListTaskScope(taskID); lerr == nil {
+		for _, row := range rows {
+			if row.ID != scopeID {
+				continue
+			}
+			label := row.Value
+			if label == "" {
+				label = row.Domain
+			}
+			if label == "" {
+				label = row.Net
+			}
+			if label == "" && row.CompanyID != nil {
+				label = row.CompanyName
+			}
+			scopeSummary = fmt.Sprintf("#%d %s %s", row.ID, row.Kind, label)
+			break
+		}
+	}
 	deleted, err := as.DeleteTaskScope(taskID, scopeID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2517,6 +2554,7 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
+	t.NotifyScopeChange("scope_removed", scopeSummary)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

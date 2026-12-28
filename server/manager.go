@@ -2423,9 +2423,28 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 // schedules testing for the newly approved range instead of waiting for the next
 // unrelated wake-up. Survives an early-returning terminal round like other triggers.
 func (t *Task) NotifyScopeApproved(detail string) {
+	t.NotifyScopeChange("scope_approved", detail)
+}
+
+// NotifyScopeChange wakes the planner with the concrete scope change (added /
+// approved / removed / rejected) so it can immediately schedule testing for a
+// new scope or stop/steer out-of-scope running intents after a removal.
+func (t *Task) NotifyScopeChange(kind, detail string) {
 	detail = strings.TrimSpace(detail)
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "scope_approved", Detail: detail})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: kind, Detail: detail})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyAssetChange wakes the planner when an operator adds or removes a manual
+// test asset. A test asset is an explicit target source (not a scope); the
+// trigger carries the asset label so the planner can decide whether to test it
+// or recall intents that depended on it.
+func (t *Task) NotifyAssetChange(kind, detail string) {
+	detail = strings.TrimSpace(detail)
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: kind, Detail: detail})
 	t.trigMu.Unlock()
 	t.Notify()
 }

@@ -19,7 +19,6 @@ import type { HoneypotPolicy, Task } from "@/lib/types";
 const SECONDS_PER_MINUTE = 60;
 const TOKENS_PER_M = 1_000_000;
 
-type HoneypotMode = "off" | "standard" | "strict";
 type ScopeAutoApprove = "" | "standard" | "strict";
 
 function normalizeScopeAutoApprove(value?: string): ScopeAutoApprove {
@@ -31,11 +30,6 @@ function normalizeScopeAutoApprove(value?: string): ScopeAutoApprove {
   return "";
 }
 
-function normalizeMode(value?: string): HoneypotMode {
-  const v = (value ?? "").trim().toLowerCase();
-  if (v === "standard" || v === "strict") return v;
-  return "off";
-}
 
 function formatScaled(raw: number, scale: number): string {
   if (!raw || raw <= 0) return "";
@@ -57,8 +51,7 @@ function fmtTokens(n: number): string {
 }
 
 export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
-  const [mode, setMode] = React.useState<HoneypotMode>(() => normalizeMode(task.honeypot_mode));
-  const [sandboxEnabled, setSandboxEnabled] = React.useState<boolean>(() => task.sandbox_enabled ?? normalizeMode(task.honeypot_mode) !== "off");
+  const [sandboxEnabled, setSandboxEnabled] = React.useState<boolean>(() => task.sandbox_enabled ?? false);
   const [scopeAutoApprove, setScopeAutoApprove] = React.useState<ScopeAutoApprove>(() =>
     normalizeScopeAutoApprove(task.scope_auto_approve),
   );
@@ -82,12 +75,11 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
 
   // 跟随任务最新数据回填（保存后 / 轮询刷新）；仅当已落库字段变化时重置草稿。
   React.useEffect(() => {
-    setMode(normalizeMode(task.honeypot_mode));
-    setSandboxEnabled(task.sandbox_enabled ?? normalizeMode(task.honeypot_mode) !== "off");
+    setSandboxEnabled(task.sandbox_enabled ?? false);
     setScopeAutoApprove(normalizeScopeAutoApprove(task.scope_auto_approve));
     setTimeoutMinutes(formatScaled(task.timeout_seconds ?? 0, SECONDS_PER_MINUTE));
     setMaxTokensM(formatScaled(task.max_total_tokens ?? 0, TOKENS_PER_M));
-  }, [task.id, task.honeypot_mode, task.sandbox_enabled, task.scope_auto_approve, task.timeout_seconds, task.max_total_tokens]);
+  }, [task.id, task.sandbox_enabled, task.scope_auto_approve, task.timeout_seconds, task.max_total_tokens]);
 
   const totalTokens = (task.tokens?.input_tokens ?? 0) + (task.tokens?.output_tokens ?? 0);
   const defaultTimeoutMin = policy?.budget?.timeout_seconds
@@ -111,7 +103,6 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
     setSaving(true);
     try {
       await api.honeypotTaskBudget(task.id, {
-        honeypot_mode: mode,
         sandbox_enabled: sandboxEnabled,
         scope_auto_approve: scopeAutoApprove,
         budget: {
@@ -148,7 +139,7 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
           <ShieldAlertIcon />
           <AlertTitle>全局蜜罐对抗总开关当前关闭</AlertTitle>
           <AlertDescription>
-            全局总开关只控制命令层蜜罐对抗/honeyguard（任务级蜜罐模式仍可保存但不生效）；运行时沙箱与 egress 出站代理由下方「运行时沙箱 + egress」开关独立控制，不随总开关关闭。
+            全局总开关只控制命令层蜜罐对抗/honeyguard 与硬预算；运行时沙箱与 egress 出站代理由下方「运行时沙箱 + egress」开关独立控制，不随总开关关闭。
           </AlertDescription>
         </Alert>
       ) : null}
@@ -179,28 +170,14 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="task-hp-mode">蜜罐对抗模式</Label>
-              <NativeSelect
-                id="task-hp-mode"
-                value={mode}
-                onChange={(e) => setMode(normalizeMode(e.target.value))}
-                disabled={saving}
-              >
-                <NativeSelectOption value="off">关闭（不启用蜜罐命令对抗/honeyguard）</NativeSelectOption>
-                <NativeSelectOption value="standard">标准（蜜罐 guard + 墙钟/Token 硬预算）</NativeSelectOption>
-                <NativeSelectOption value="strict">严格（更严格的对抗约束）</NativeSelectOption>
-              </NativeSelect>
-              <p className="text-xs text-muted-foreground">只控制命令层蜜罐对抗/honeyguard 与硬预算；与下方运行时沙箱/egress 开关各自独立（r37 解耦，可关蜜罐但开沙箱）。关闭时保留预算配置值但不启用蜜罐对抗。</p>
-            </div>
+          <div className="grid grid-cols-1 gap-4">
             <div className="flex flex-col gap-2 rounded-lg border p-3">
               <label className="flex items-center justify-between gap-3 text-sm">
                 <span>运行时沙箱 + egress 强制代理</span>
                 <Switch checked={sandboxEnabled} onCheckedChange={setSandboxEnabled} disabled={saving} />
               </label>
               <p className="text-xs text-muted-foreground">
-                独立于蜜罐模式：开启后按全局沙箱配置启用 bwrap 隔离与 egress 白名单（只允许已批准范围：基线内自动扩 + 人工审批，以及全局外网白名单）；关闭后不启用沙箱/egress。
+                独立于全局蜜罐总开关：开启后按全局沙箱配置启用 bwrap 隔离与 egress 白名单（只允许已批准范围：基线内自动扩 + 人工审批，以及全局外网白名单）；关闭后不启用沙箱/egress。
               </p>
             </div>
           </div>
@@ -219,7 +196,7 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
                 <NativeSelectOption value="strict">strict · 严格（仅给定域名 / 当前 IP，不发散）</NativeSelectOption>
               </NativeSelect>
               <p className="text-xs text-muted-foreground">
-                任务级覆盖：留空继承所属项目设置，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。无论自动批准还是人工批准，纳入的新范围目标都会写入任务「测试资产」并参与覆盖度与收官门禁；超基线申请转人工审批。
+                任务级覆盖：留空继承所属项目设置，项目未设置时跟随系统全局策略。两种策略下，输入显式端口只允许该 host:port；无端口时允许全端口。范围是授权边界与覆盖度口径：手动或审批新增范围不会自动生成测试资产，需在「测试资产」中登记实际应用供规划者安排测试。超基线申请转人工审批。
               </p>
             </div>
           </div>
@@ -284,8 +261,6 @@ export function HoneypotTab({ task, onUpdated }: { task: Task; onUpdated: () => 
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-muted-foreground">
-              当前模式：{mode === "off" ? "关闭" : mode === "strict" ? "严格" : "标准"}
-              {" · "}
               已用总 Token：{fmtTokens(totalTokens)}
               {task.contained ? " · 已遏制（预算耗尽暂停）" : ""}
             </div>

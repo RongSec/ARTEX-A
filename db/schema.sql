@@ -404,6 +404,8 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     -- reasoning_effort=思考强度(''/low/medium/high/xhigh/max)，互不牵连。
     reasoning_effort TEXT NOT NULL DEFAULT '',
     thinking_type    TEXT NOT NULL DEFAULT '',
+    -- 仅 anthropic 格式生效：请求前剥离历史 thinking 块（省输入 Token）。
+    strip_history_thinking BOOLEAN NOT NULL DEFAULT false,
     is_default       BOOLEAN NOT NULL DEFAULT false,
     -- 轮询(故障转移)参数，见 docs/LLM轮询设计.md：
     --   priority     顺位，越大越先被选中；激活配置(is_default)永远排链首，与本值无关。
@@ -463,6 +465,8 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
 -- 自定义会话头名；补旧库。默认 '' = 不发送，旧配置行为不变。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+-- 历史 thinking 剥离（仅 anthropic 格式生效，Pojun 0.4.142 对等）；默认 false 保持旧行为。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS strip_history_thinking BOOLEAN NOT NULL DEFAULT false;
 
 -- 单配置的重试覆盖（见 docs/LLM重试设计.md）。三组各自一对「次数 + 固定间隔」，
 -- 语义统一：次数 0=沿用全局默认、-1=关闭该层重试、>0=用该值；间隔 0=沿用该层的
@@ -2328,3 +2332,28 @@ ALTER TABLE projects ADD CONSTRAINT projects_scope_auto_approve_check
     CHECK (scope_auto_approve IN ('','standard','strict'));
 ALTER TABLE tasks ADD CONSTRAINT tasks_scope_auto_approve_check
     CHECK (scope_auto_approve IN ('','standard','strict'));
+
+-- 2026-12-28：移除“批准范围自动物化测试资产”。清理历史 scope 来源的任务资产关联；
+-- 全局资产行与历史探索锚点保留（覆盖度改为按当前有效范围过滤锚点）。
+UPDATE assets a
+SET task_ids = COALESCE(ARRAY(
+    SELECT tid FROM unnest(a.task_ids) AS tid
+    WHERE NOT EXISTS (
+        SELECT 1 FROM task_asset_links l
+        WHERE l.asset_id = a.id AND l.task_id = tid AND l.source = 'scope'
+    )
+), '{}'::bigint[])
+WHERE EXISTS (SELECT 1 FROM task_asset_links l WHERE l.asset_id = a.id AND l.source = 'scope');
+DELETE FROM task_asset_links WHERE source = 'scope';
+
+-- 2026-12-28：区分“从未有过范围行的老任务”和“范围被手动删空的任务”：
+-- 老任务仍兼容按历史锚点计覆盖度；一旦有过范围行（哪怕后来删空），锚点必须匹配当前 approved 范围。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_ever_set BOOLEAN NOT NULL DEFAULT false;
+UPDATE tasks t SET scope_ever_set = true WHERE EXISTS (SELECT 1 FROM task_scope ts WHERE ts.task_id = t.id);
+CREATE OR REPLACE FUNCTION mark_task_scope_ever_set() RETURNS trigger AS $$
+BEGIN
+    UPDATE tasks SET scope_ever_set = true WHERE id = NEW.task_id;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_task_scope_ever_set ON task_scope;
+CREATE TRIGGER trg_task_scope_ever_set AFTER INSERT ON task_scope FOR EACH ROW EXECUTE FUNCTION mark_task_scope_ever_set();

@@ -57,13 +57,13 @@ import { ThirdPartyTab } from "./_tabs/thirdparty-tab";
 const TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "assets", label: "测试资产" },
   { value: "honeypot", label: "蜜罐对抗" },
   { value: "summary", label: "总结" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
   { value: "findings", label: "发现" },
   { value: "retests", label: "复测" },
-  { value: "assets", label: "测试资产" },
   { value: "thirdparty", label: "非 Web 目标" },
   { value: "coverage", label: "资产覆盖图" },
   { value: "intercept", label: "拦截审批" },
@@ -493,8 +493,11 @@ function TaskDetailInner() {
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
         </TabsContent>
+        <TabsContent value="assets" className="mt-0">
+          <AssetsTab taskId={id} />
+        </TabsContent>
         <TabsContent value="honeypot" className="mt-0">
-          <HoneypotTab task={task} onUpdated={load} />
+          {task ? <HoneypotTab task={task} onUpdated={load} /> : null}
         </TabsContent>
         <TabsContent value="summary" className="mt-0">
           <TaskIntelView taskId={id} />
@@ -513,9 +516,6 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="thirdparty" className="mt-0">
           <ThirdPartyTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />

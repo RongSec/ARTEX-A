@@ -1441,6 +1441,8 @@ export interface LLMProfile {
   thinking_type?: string;
   // 思考强度: ""=不发送(默认) | "low"/"medium"/"high"/"xhigh"/"max"
   reasoning_effort?: string;
+  // 仅 anthropic 格式生效：请求前剥离历史 thinking 块（省输入 Token，Pojun 0.4.142）。
+  strip_history_thinking?: boolean;
   is_default: boolean;
   // 轮询顺位：越大越先被选中。激活配置恒为链首，与本值无关。
   priority?: number;

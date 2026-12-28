@@ -33,12 +33,31 @@ target AS (
   JOIN task_scope ts ON COALESCE(ts.state,'approved')='approved' AND ` + taskScopeAssetMatchSQL + `
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 	UNION
+	SELECT DISTINCT a.id, a.type,
+	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+	FROM assets a
+	JOIN task_asset_links link ON link.asset_id=a.id AND link.source IN ('task','manual')
+	JOIN context_tasks ctx ON ctx.task_id=link.task_id
+	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
 	FROM assets a
 	JOIN exploration_anchors ea ON ea.asset_id=a.id
 	JOIN exploration_nodes en ON en.id=ea.node_id
 	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+	WHERE (
+	        NOT EXISTS (
+	          SELECT 1 FROM task_scope ts0
+	          JOIN context_tasks ctx0 ON ctx0.task_id=ts0.task_id
+	          WHERE ctx0.task_id=ctx.task_id AND COALESCE(ts0.state,'approved')='approved'
+	        )
+	        AND NOT COALESCE((SELECT t0.scope_ever_set FROM tasks t0 WHERE t0.id=ctx.task_id), false)
+	      )
+	   OR EXISTS (
+	        SELECT 1 FROM task_scope ts
+	        WHERE ts.task_id=ctx.task_id AND COALESCE(ts.state,'approved')='approved'
+	          AND ` + taskScopeAssetMatchSQL + `
+	      )
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
@@ -70,11 +89,8 @@ context_tasks AS (
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
-  WHERE a.id IN (
-      SELECT l.asset_id
-      FROM task_asset_links l
-      JOIN context_tasks ctx ON ctx.task_id = l.task_id
-  )
+  JOIN task_asset_links link ON link.asset_id=a.id AND link.source IN ('task','manual')
+  JOIN context_tasks ctx ON ctx.task_id=link.task_id
   UNION
   SELECT DISTINCT a.id
   FROM assets a
@@ -197,12 +213,27 @@ func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
 context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
-  WHERE EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
+  JOIN task_asset_links link ON link.asset_id=a.id AND link.source IN ('task','manual')
+  JOIN context_tasks ctx ON ctx.task_id=link.task_id
   UNION
   SELECT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id=ea.node_id
+  JOIN assets a ON a.id=ea.asset_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  WHERE (
+          NOT EXISTS (
+            SELECT 1 FROM task_scope ts0
+            JOIN context_tasks ctx0 ON ctx0.task_id=ts0.task_id
+            WHERE ctx0.task_id=ctx.task_id AND COALESCE(ts0.state,'approved')='approved'
+          )
+          AND NOT COALESCE((SELECT t0.scope_ever_set FROM tasks t0 WHERE t0.id=ctx.task_id), false)
+        )
+     OR EXISTS (
+          SELECT 1 FROM task_scope ts
+          WHERE ts.task_id=ctx.task_id AND COALESCE(ts.state,'approved')='approved'
+            AND ` + taskScopeAssetMatchSQL + `
+        )
   UNION
   SELECT DISTINCT a.id
   FROM assets a

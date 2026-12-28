@@ -649,7 +649,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。scope_gaps 列出本任务已批准但尚无匹配资产（total=0）或尚无事实锚定（tested=0）的显式范围——非空即代表该范围虽已批准但还没实测，必须派意图实测并把事实锚定到对应资产，不得以旧意图被接管/曾受 egress 限制为由跳过，存在 scope_gaps 时禁止收官；scope_gaps 为空且目标均已证明时才能收官。可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产；"
+					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。scope_gaps 列出本任务已批准但尚无匹配资产（total=0）或尚无事实锚定（tested=0）的显式范围——非空即代表该范围虽已批准但还没实测，必须派意图实测并把事实锚定到对应资产，不得以旧意图被接管/曾受 egress 限制为由跳过，存在 scope_gaps 时禁止收官；scope_gaps 为空且目标均已证明时才能收官。可用 add_task_scope 增补本任务范围、list_task_scope 查看当前全部范围（含状态与来源）、list_untested_assets 看未测资产；范围不会自动生成测试资产，批准/新增范围后若没有匹配资产，直接以范围值派侦察/测试意图。"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "范围未锚定"
@@ -2601,6 +2601,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addCompanyScope(),
 		// add_task_scope：主动把整根域/整公司/某子域/IP 纳入本任务测试范围(覆盖度分母)。
 		t.addTaskScope(),
+		// list_task_scope：查看当前任务全部范围行（状态/来源/授权边界）。
+		t.listTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 		// list_artifacts：查看任务级非 Web 目标材料（源码/APP/固件/工控等），据此派专项意图。

@@ -43,6 +43,7 @@ import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType, TaskEgressScope } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { TaskScopeCard, TaskTestAssetsCard } from "./task-assets-controls";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -599,8 +600,8 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="font-medium text-sm">测试资产</h2>
-          <p className="text-muted-foreground text-xs">当前任务共关联 {totalAll} 项资产</p>
+          <h2 className="font-medium text-sm">资产清单</h2>
+          <p className="text-muted-foreground text-xs">当前任务共关联 {totalAll} 项资产（含探测发现，供检索与覆盖度参考）</p>
         </div>
         <Button size="sm" onClick={() => setAddOpen(true)}>
           <PlusIcon data-icon="inline-start" />
@@ -608,6 +609,8 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         </Button>
       </div>
 
+      <TaskTestAssetsCard taskId={taskId} onChanged={refresh} />
+      <TaskScopeCard taskId={taskId} onChanged={refresh} />
       <EgressScopeCard data={egressScope} />
 
       <Tabs
