@@ -10,7 +10,7 @@ import (
 // seedBuiltinMCPs 在容器镜像里播种内置的渗透/逆向 MCP 服务器（Nuclei / Subfinder /
 // Webshell / WebPath / OOB / rea）。
 //
-// 只在镜像自带 /app/artex/bin/nuclei_mcp.py 时执行，且用 settings 标记保证一次：
+// 只在镜像自带 /opt/artex-mcp/nuclei_mcp.py 时执行，且用 settings 标记保证一次：
 // 用户后续在页面上禁用/改参数不会被重启覆盖。测试机等裸机环境继续使用
 // register-mcp.sh 手工注册，不受影响。插入后给现有 agent 授权（rea 只给
 // mainagent/worker/auto/pentest，其余给全部 agent）——与测试机手工授权口径一致。
@@ -18,7 +18,7 @@ func (d *DB) seedBuiltinMCPs() error {
 	if v, _, _ := d.GetSetting("builtin_mcp_seed_v1"); v == "done" {
 		return nil
 	}
-	if _, err := os.Stat("/app/artex/bin/nuclei_mcp.py"); err != nil {
+	if _, err := os.Stat("/opt/artex-mcp/nuclei_mcp.py"); err != nil {
 		return nil // 非容器运行：不播种
 	}
 	type spec struct {
@@ -32,7 +32,7 @@ func (d *DB) seedBuiltinMCPs() error {
 	specs := []spec{
 		{
 			name: "Nuclei",
-			args: []string{"/app/artex/bin/nuclei_mcp.py"},
+			args: []string{"/opt/artex-mcp/nuclei_mcp.py"},
 			env: map[string]string{
 				"ARTEX_NUCLEI_BIN":       "/usr/local/bin/nuclei",
 				"ARTEX_NUCLEI_TEMPLATES": "/app/nuclei-templates",
@@ -40,16 +40,16 @@ func (d *DB) seedBuiltinMCPs() error {
 		},
 		{
 			name: "Subfinder",
-			args: []string{"/app/artex/bin/recon_mcp.py"},
+			args: []string{"/opt/artex-mcp/recon_mcp.py"},
 			env: map[string]string{
-				"ARTEX_WORDLIST":     "/app/artex/bin/subs.txt",
-				"ARTEX_SUBFINDER_PC": "/app/data/home/.config/subfinder/provider-config.yaml",
+				"ARTEX_WORDLIST":      "/opt/artex-mcp/subs.txt",
+				"ARTEX_SUBFINDER_PC":  "/app/data/home/.config/subfinder/provider-config.yaml",
 				"ARTEX_SUBFINDER_BIN": "/usr/local/bin/subfinder",
 			},
 		},
 		{
 			name: "Webshell",
-			args: []string{"/app/artex/bin/webshell_mcp.py"},
+			args: []string{"/opt/artex-mcp/webshell_mcp.py"},
 			env: map[string]string{
 				"ARTEX_WEBSHELL_STORE":       "/app/data/webshells.json",
 				"ARTEX_WEBSHELL_PAYLOAD_DIR": "/app/payloads/webshell",
@@ -57,14 +57,14 @@ func (d *DB) seedBuiltinMCPs() error {
 		},
 		{
 			name: "WebPath",
-			args: []string{"/app/artex/bin/webpath_mcp.py"},
+			args: []string{"/opt/artex-mcp/webpath_mcp.py"},
 			env: map[string]string{
 				"WEBPATH_LOG": "/app/data/webpath_mcp.py.log",
 			},
 		},
 		{
 			name: "OOB",
-			args: []string{"/app/artex/bin/oob_mcp.py"},
+			args: []string{"/opt/artex-mcp/oob_mcp.py"},
 			env: map[string]string{
 				"OOB_DB": "/app/data/oob/oob.db",
 			},
@@ -74,14 +74,14 @@ func (d *DB) seedBuiltinMCPs() error {
 			agents: reaAgents,
 			args:   []string{"/opt/rea/lib/node_modules/rea-agents/scripts/rea.mjs", "mcp"},
 			env: map[string]string{
-				"PATH":                     "/opt/jdk-25/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-				"JAVA_HOME":                "/opt/jdk-25",
-				"REA_JADX_MCP_JAR":         "/opt/tools/jadx-headless-mcp-0.8.0-all.jar",
-				"GHIDRA_INSTALL_DIR":       "/opt/ghidra-current",
-				"REA_UNBLOB_COMMAND":       "/usr/local/bin/unblob",
-				"REA_BINWALK_COMMAND":      "/usr/bin/binwalk",
-				"REA_ANALYSIS_PROVIDER":    "ghidra",
-				"REA_MCP_TOOL_FAMILIES":    "session,artifact,android,apktool,managed,firmware,uefi,pcap,flutter,electron,javascript-runtime,browser,application",
+				"PATH":                  "/opt/jdk-25/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+				"JAVA_HOME":             "/opt/jdk-25",
+				"REA_JADX_MCP_JAR":      "/opt/tools/jadx-headless-mcp-0.8.0-all.jar",
+				"GHIDRA_INSTALL_DIR":    "/opt/ghidra-current",
+				"REA_UNBLOB_COMMAND":    "/usr/local/bin/unblob",
+				"REA_BINWALK_COMMAND":   "/usr/bin/binwalk",
+				"REA_ANALYSIS_PROVIDER": "ghidra",
+				"REA_MCP_TOOL_FAMILIES": "session,artifact,android,apktool,managed,firmware,uefi,pcap,flutter,electron,javascript-runtime,browser,application",
 			},
 		},
 	}

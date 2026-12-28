@@ -40,13 +40,13 @@ COPY --chmod=0755 start.sh /app/start.sh
 COPY skills/ /app/skills/
 # 内置渗透/逆向 MCP 脚本（镜像自包含，不依赖把仓库目录挂进容器）：
 # 容器启动时 db/mcp_seed.go 会按固定路径在 mcp_servers 表播种并授权给 agent。
-RUN mkdir -p /app/artex/bin /app/payloads/webshell /app/data/oob
-COPY --chmod=0755 nuclei/nuclei_mcp.py /app/artex/bin/nuclei_mcp.py
-COPY --chmod=0755 oob/oob_mcp.py /app/artex/bin/oob_mcp.py
-COPY --chmod=0755 recon/recon_mcp.py /app/artex/bin/recon_mcp.py
-COPY recon/subs.txt /app/artex/bin/subs.txt
-COPY --chmod=0755 webpath/webpath_mcp.py /app/artex/bin/webpath_mcp.py
-COPY --chmod=0755 webshell/webshell_mcp.py /app/artex/bin/webshell_mcp.py
+RUN mkdir -p /opt/artex-mcp /app/payloads/webshell /app/data/oob
+COPY --chmod=0755 nuclei/nuclei_mcp.py /opt/artex-mcp/nuclei_mcp.py
+COPY --chmod=0755 oob/oob_mcp.py /opt/artex-mcp/oob_mcp.py
+COPY --chmod=0755 recon/recon_mcp.py /opt/artex-mcp/recon_mcp.py
+COPY recon/subs.txt /opt/artex-mcp/subs.txt
+COPY --chmod=0755 webpath/webpath_mcp.py /opt/artex-mcp/webpath_mcp.py
+COPY --chmod=0755 webshell/webshell_mcp.py /opt/artex-mcp/webshell_mcp.py
 # data/ 持久化点（任务工作区、模板、报告、hostbin、pyenv）
 VOLUME ["/app/data"]
 EXPOSE 8787 8788
