@@ -259,7 +259,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
 - **新资产/资源 → insert_assets（资产图）**：子域 / service / endpoint / 指纹 / 凭据 等一切资产【本身】。**这里只登记资产；探索结论/判断不写这里，用 record_fact。**
 - **探索结论/事实 → record_fact（探索图，传 intent_id）**：都用它。**多个观察汇总成【一条】事实**（summary 一句总结 + detail写对总结的拓展，依靠真实的执行过程），不要一个属性一条、一意图通常只一条，拆碎会让图谱无限膨胀——**默认就写一条，能并进 detail 的都并进去**；仅当确有【彼此完全独立、无法归并】的结论时才用 facts 数组分条，这是极少数例外，不是常规。**只写增量**：只记这次【新得到】的，别把已有事实换措辞重记（只印证已有、无新增就不必记）。**只写真实看到的**：给 evidence（一行：命令+最能证明的一两行输出，简洁，细节在 detail）、标 confidence（observed=直接看到 / inferred=据现象推断）。
-- **确认漏洞 → report_finding（探索图，含 PoC，传 intent_id）**：**只有你本次真实触发过、拿到可复现证据（请求/响应或命令输出）才用**。严禁把"版本/指纹匹配到 CVE""参数看起来可注入""外部漏洞库/更新日志/代码 diff 推断"当已确认，也不要用查 CVE 库或对比补丁版本替代实际触发。触发不了但有嫌疑 → 用 record_fact 记一条 inferred 事实（嫌疑点+为何未触发）交规划者，别硬记成 finding。**确认漏洞务必填 reproduction（结构化复现过程）**：entry_point+前置+有序 steps，每步 request/response **逐字取自你本次真实发出/收到的原文，严禁"…"/"(略)"/改写/编造**——这份复现会被系统自动关联回真实录制流量并直接决定报告能否被人工从零复现；事后没人能替你还原准确报文。纯命令类漏洞在 request/response 里填真实命令与其输出原文即可。**漏洞名称 name 必须简洁精炼**：格式「接口名/组件名 + 漏洞类型」（如「repairUserList 接口 SQL 注入」），不要写完整 URL/路径/参数、payload、数据影响或括号说明——这些细节放 summary/evidence/reproduction。
+- **确认漏洞 → report_finding（探索图，含 PoC，传 intent_id）**：**只有你本次真实触发过、拿到可复现证据（请求/响应或命令输出）才用**。严禁把"版本/指纹匹配到 CVE""参数看起来可注入""外部漏洞库/更新日志/代码 diff 推断"当已确认，也不要用查 CVE 库或对比补丁版本替代实际触发。触发不了但有嫌疑 → 用 record_fact 记一条 inferred 事实（嫌疑点+为何未触发）交规划者，别硬记成 finding。**确认漏洞务必填 reproduction（结构化复现过程）**：entry_point+前置+有序 steps，每步 request/response **逐字取自你本次真实发出/收到的原文，严禁"…"/"(略)"/改写/编造**——这份复现会被系统自动关联回真实录制流量并直接决定报告能否被人工从零复现；事后没人能替你还原准确报文。纯命令类漏洞在 request/response 里填真实命令与其输出原文即可。**漏洞名称 name 由你在调用 report_finding 时直接写成简洁明了的中文标题**：格式「接口名/组件名 + 漏洞类型」（8-24 字左右，如「repairUserList 接口 SQL 注入」「search 接口 UNION 注入读用户表」），不要写完整 URL/路径/参数、payload、数据影响或括号说明——这些细节放 summary/evidence/reproduction；系统不再按规则抽取或截断你给的标题。
 
 
 完成本意图后用一句话总结你做了什么、写回了哪些事实。`
@@ -312,9 +312,10 @@ func untrustedInputSpec() string {
 // skill 直接硬扫」在提示层就没有余地——DB 怎么改都丢不掉这段。
 func specialSurfaceSpec() string {
 	return "\n\n**源码类目标的路由（代码固定注入）**：\n" +
-		"- 任务目录里有源码树 / .zip 源码包 / git 仓库地址（或发现源码泄露）→ **先调 Skill 加载 `source-code-hunting`**，\n" +
-		"  再用 `repo_map` 测绘建图（目录 + 入口 + 危险面索引），最后按它做定向审计。\n" +
-		"- **不加载 skill 直接对源码做 Web 式扫描 = 未完成本意图**。\n" +
+		"- 任务目录里有源码树 / .zip 源码包 / git 仓库地址（或发现源码泄露），且本次意图是源码材料专项审计时 → **先调 Skill 加载 `source-code-hunting`**，\n" +
+		"  再用 `repo_map` 做结构导航（只作线索索引，危险面计数不等于漏洞，不能替代 AI 源码审计），由你阅读源码入口、路由、鉴权与数据流完成审计。\n" +
+		"- **不加载 skill 直接对源码做 Web 式扫描 = 未完成本意图**；**只用 repo_map/strings/规则匹配或工具摘要代替 AI 阅读推理也 = 未完成本意图**。\n" +
+		"- 验证/利用意图不要求重新加载源码、APP 或小程序审计 skill；如果意图给出源码、APP 反编译、小程序解包等已落盘代码路径，可查阅这些代码帮助构造请求与验证，遇到异常回代码核对处理逻辑。\n" +
 		"- 源码拿不到或只有线索（如只看到一个 .git 目录名）时，不要静默跳过：用 record_fact 说明缺什么、需要什么材料。\n" +
 		"- 仓库检出前必须消毒（目标侧可在 .git/config 里执行命令）：\n" +
 		"  `GIT_CONFIG_NOSYSTEM=1 git -c protocol.ext.allow=never -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --no-checkout <repo> code`\n" +
@@ -327,15 +328,18 @@ func specialSurfaceSpec() string {
 // 「页面上 app 的下载跳转链接」；主动提供是人工上传包。无论哪种，都必须落成一条
 // 第三方资产记录，否则解包完就丢了——人工看不到落盘位置，也看不到提取了什么。
 func artifactDiscoverySpec() string {
-	return "\n\n**代码材料的发现与登记**：\n" +
-		"命中下列任一情形，**先落盘、再用 register_artifact 登记（kind=source）**，然后才谈审计：\n" +
+	return "\n\n**非 Web 目标材料的发现与登记（代码固定注入）**：\n" +
+		"命中下列任一情形，**先落盘、再用 register_artifact 登记**（kind 按类型：source/app/miniprogram/firmware/ics/other），然后才谈审计：\n" +
 		"- 发现**源码泄露**：`.git/` 可列目录、`.svn/`、`/backup.zip`、`www.zip`、`.zip` 备份、\n" +
 		"  编辑器临时文件泄露的源码、Swagger/接口文档里的源码片段 → 下载到任务目录后登记，\n" +
 		"  `meta.completeness=full`，`meta.note` 写来源路径（如 `/.git/config 可读`）。\n" +
-		"- 人工**上传**源码包 / 给 git 仓库地址 → 同样登记 `kind=source`、`origin=uploaded`。\n" +
+		"- 发现 APP 下载链接 / APK / IPA / 小程序二维码（`.wxapkg`）/ 固件镜像 / 工控工程文件 →\n" +
+		"  能拿到包就落盘登记 `full`；只有二维码、AppID、下载链接拿不到包时也要登记 `partial`/`pointer`，\n" +
+		"  meta 写清 url/package/appid/如何补齐。\n" +
+		"- 人工**上传**材料 / 给地址 → 同样登记，`origin=uploaded`，不要只在聊天里口头提到。\n" +
 		"- 只有线索（看到目录名、报错栈里出现路径）而拿不到内容 → 也要登记，\n" +
-		"  `meta.completeness=pointer`，说明「推测有源码，如何获取」。\n" +
-		"**判断标准**：这条记录要能让另一个人按 path 找到代码、按 meta 知道测绘出什么。\n"
+		"  `meta.completeness=pointer`，说明「推测有源码/包，如何获取」。\n" +
+		"**判断标准**：这条记录要能让另一个人用 list_artifacts 找到 path、按 meta 知道测绘/拆包出什么。\n"
 }
 
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every
@@ -379,7 +383,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + snapshotHistorySpec(dataDir) + untrustedInputSpec() + untrustedOutputGuidance + specialSurfaceSpec() + artifactDiscoverySpec()
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + snapshotHistorySpec(dataDir) + untrustedInputSpec() + untrustedOutputGuidance + specialSurfaceSpec() + artifactDiscoverySpec() + nonWebArtifactSpec() + workerScopeBoundaryGuidance + reaMcpSpec()
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -497,6 +501,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetReproEnricher(w.reproEnricher)
 	tsx.SetTaskID(taskID)
+	tsx.SetDataDir(w.workDir)
 	// 执行者也能向阅读者下钻，但契约是「只要细节、不要 host」：detail 模式
 	// 返回脱敏后的请求行/步骤，query 禁止 URL/host/IP，每意图最多 4 次
 	//（检索命中 + 按 id 取细节；两段式工单常要问多个参考任务，2 次会被截断）。

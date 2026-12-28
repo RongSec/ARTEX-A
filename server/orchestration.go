@@ -531,6 +531,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
+	s.seedNonWebArtifactToolBindings()
 	s.seedCompanyScopeRebind()
 	s.seedWorkerReadToolsUnbind() // list_facts/list_companies/list_worker_traces 从 worker 默认解绑(一次性)
 	s.seedWorkerReadbackRebind()  // 修复旧迁移误删：把 search_all_worker_traces/get_worker_trace/node_detail 补绑回 worker(一次性)
@@ -901,6 +902,23 @@ func (s *Server) seedPlannerListAssetsBinding() {
 // something a worker does mid-exploration. Fresh DBs already get planner via
 // PlannerTools() and lack worker via WorkerTools(); this only backfills old rows.
 // One-shot + flag-guarded so a user who later re-binds worker isn't overridden.
+// seedNonWebArtifactToolBindings 给旧库补绑非 Web 目标材料工具：
+// register_artifact 原来只绑了 worker；list_artifacts 是新工具。主代理要能对话登记，
+// planner 要能按材料派专项意图，worker/mainagent 都需要回看。
+func (s *Server) seedNonWebArtifactToolBindings() {
+	const flag = "nonweb_artifact_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, agentKey := range []string{"mainagent", "planner", "worker"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"register_artifact", "list_artifacts"}); err != nil {
+			log.Printf("[nonweb] %s 工具绑定失败: %v", agentKey, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
 func (s *Server) seedCompanyScopeRebind() {
 	const flag = "company_scope_rebind_v1" // worker→planner 默认绑定切换
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {

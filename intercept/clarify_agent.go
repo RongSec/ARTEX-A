@@ -63,6 +63,7 @@ type AgenticClarifier struct {
 	Provider    llm.Provider
 	Executor    ClarifyExecutor
 	MaxRounds   int           // 含工具调用轮，默认 6
+	MaxTokens   int           // 单轮输出上限，跟随所选 LLM 配置（0=不发送上限）
 	IdleTimeout time.Duration // 单轮模型调用无响应超时（<=0 不启用）
 	// Trace 每轮之后回调（用于把「提问/回答/追问」落成可展示的记录）。
 	Trace func(round int, kind, text string)
@@ -158,7 +159,7 @@ func (a *AgenticClarifier) collectTurn(ctx context.Context, sys string, history 
 	req := llm.CompletionRequest{
 		System:    []string{sys},
 		Messages:  history,
-		MaxTokens: 2048,
+		MaxTokens: a.MaxTokens, // 跟随所选 LLM 配置，0=不发送上限
 	}
 	// 最后一轮不再给工具：逼模型把已有证据收敛成结论，而不是继续取证到超时（#1117）。
 	if round < maxRounds {

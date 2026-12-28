@@ -75,6 +75,15 @@ func (r taskScopeResolver) AllowedScope(ctx context.Context, taskID int64) (guar
 	return r.approvedTaskScope(ctx, taskID)
 }
 
+// PendingScopeForTarget implements guard.PendingScopeResolver: return the pending
+// expansion event covering the attempted host:port so WebFetch denial matches egress.
+func (r taskScopeResolver) PendingScopeForTarget(ctx context.Context, taskID int64, host string, port int) (int64, string, bool, error) {
+	if r.assets == nil {
+		return 0, "", false, nil
+	}
+	return r.assets.PendingScopeExpansionForTarget(taskID, host, port)
+}
+
 // approvedTaskScope builds the Pojun two-source allowlist for one task:
 // base whitelist + task asset scope (expanded by the task's current policy),
 // plus persisted/fresh dual-DNS answers.

@@ -851,6 +851,53 @@ CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
 
+-- 范围扩张审批：exact_only 表示该条已批准范围只按“精确值”生效（不再按任务标准策略
+-- 扩到根域或 /24）；用于审批动作「仅批准精确值」。旧库默认 false 保持原行为。
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS exact_only BOOLEAN NOT NULL DEFAULT false;
+
+-- 范围扩张审批事件：每次 add_task_scope 超基线转 pending 时生成一条完整事件记录，
+-- 保存 artifact_id / intent_id / 证据 / 候选值 / 端口 / 原因 / 策略快照 / 建议范围，
+-- 人工在「审批/澄清 → 范围扩张」路线批准或拒绝。批准后关联 task_scope 生效。
+CREATE TABLE IF NOT EXISTS scope_expansion_requests (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    scope_id       BIGINT NOT NULL REFERENCES task_scope(id) ON DELETE CASCADE,
+    artifact_id    BIGINT,
+    intent_id      BIGINT,
+    kind           TEXT NOT NULL DEFAULT '',
+    candidate      TEXT NOT NULL DEFAULT '',
+    port           INTEGER NOT NULL DEFAULT 0,
+    evidence       TEXT NOT NULL DEFAULT '',
+    reason         TEXT NOT NULL DEFAULT '',
+    policy         TEXT NOT NULL DEFAULT 'standard',
+    suggestion     TEXT NOT NULL DEFAULT '',
+    state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','approved','rejected')),
+    approval_mode  TEXT NOT NULL DEFAULT '' CHECK (approval_mode IN ('','suggested','exact')),
+    decision_note  TEXT NOT NULL DEFAULT '',
+    decided_at     TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 同一任务同一条 pending 范围只保留一条待审事件；批准/拒绝后可重新生成新事件，
+-- 但同一候选值+端口在 pending 期间不重复弹窗。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_scope_expansion_pending
+    ON scope_expansion_requests(task_id, scope_id) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_scope_expansion_task_state
+    ON scope_expansion_requests(task_id, state, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scope_expansion_state
+    ON scope_expansion_requests(state, created_at DESC);
+
+-- 范围扩张 AI 审计：独立开关驱动后台队列（audit_state pending/running/done/failed/skipped）。
+-- audit_decision 保存模型结论（approve/approve_exact/reject/ask_human），理由/模型/时间用于审批卡片展示。
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_state TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_decision TEXT NOT NULL DEFAULT '';
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_scope_expansion_audit_queue
+    ON scope_expansion_requests(created_at, id)
+    WHERE state = 'pending' AND audit_state = 'pending';
+
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录
 -- =====================================================================
@@ -2140,13 +2187,63 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
   size_bytes  BIGINT NOT NULL DEFAULT 0,
   sha256      TEXT NOT NULL DEFAULT '',
   meta        JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 提取物：hosts / paths / appid / package / 工具等
+  consume_status TEXT NOT NULL DEFAULT 'pending',   -- pending(未消费) / consuming(消费中) / consumed(已消费) / unobtained(未获得)
+  obtain_hint    TEXT NOT NULL DEFAULT '',          -- 未获得时的人工获取方式（如扫码/提供安装包/上传固件）
+  consumed_at    TIMESTAMPTZ,                       -- 最近一次标记已消费的时间
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT task_artifacts_kind_check CHECK (kind IN ('app','miniprogram','source','other')),
+  CONSTRAINT task_artifacts_kind_check CHECK (kind IN ('source','app','miniprogram','firmware','ics','other')),
   CONSTRAINT task_artifacts_origin_check CHECK (origin IN ('discovered','uploaded')),
+  CONSTRAINT task_artifacts_consume_status_check CHECK (consume_status IN ('pending','consuming','consumed','unobtained')),
   CONSTRAINT task_artifacts_task_kind_name_uniq UNIQUE (task_id, kind, name)
 );
 CREATE INDEX IF NOT EXISTS idx_task_artifacts_task ON task_artifacts(task_id, created_at DESC);
+
+-- 非 Web 目标材料：旧库约束只允许 app/miniprogram/source/other，补 firmware / ics。
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'task_artifacts'::regclass AND conname = 'task_artifacts_kind_check'
+      AND pg_get_constraintdef(oid) LIKE '%firmware%'
+  ) THEN
+    ALTER TABLE task_artifacts DROP CONSTRAINT IF EXISTS task_artifacts_kind_check;
+    ALTER TABLE task_artifacts ADD CONSTRAINT task_artifacts_kind_check
+      CHECK (kind IN ('source','app','miniprogram','firmware','ics','other'));
+  END IF;
+END $$;
+
+-- 2026-12-26：非 Web 目标消费状态（未消费/消费中/已消费/未获得）与人工获取说明。
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS consume_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS obtain_hint TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'task_artifacts'::regclass AND conname = 'task_artifacts_consume_status_check'
+  ) THEN
+    ALTER TABLE task_artifacts ADD CONSTRAINT task_artifacts_consume_status_check
+      CHECK (consume_status IN ('pending','consuming','consumed','unobtained'));
+  END IF;
+END $$;
+
+-- 2026-12-27：非 Web 材料安全预检（仅测试中主动获取的 discovered 材料做内容预检）。
+-- risk_status: '' 遗留 / clean 通过 / risky 风险并隔离 / skipped 人工上传或未取得本地文件。
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS risk_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS risk_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS risk_detail JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS risk_checked_at TIMESTAMPTZ;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'task_artifacts'::regclass AND conname = 'task_artifacts_risk_status_check'
+  ) THEN
+    ALTER TABLE task_artifacts ADD CONSTRAINT task_artifacts_risk_status_check
+      CHECK (risk_status IN ('','clean','risky','skipped'));
+  END IF;
+END $$;
 
 -- 2026-12-10：agent_triggers 缺唯一约束。
 -- 后果：任何「DELETE + INSERT 重建」的迁移都会静默丢掉用户配置（reader 的
@@ -2210,10 +2307,10 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS scope_auto_approve TEXT NOT NULL D
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_auto_approve TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects DROP CONSTRAINT IF EXISTS projects_scope_auto_approve_check;
 ALTER TABLE projects ADD CONSTRAINT projects_scope_auto_approve_check
-    CHECK (scope_auto_approve IN ('','all','covered','off'));
+    CHECK (scope_auto_approve IN ('','all','covered','off','standard','strict'));
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_scope_auto_approve_check;
 ALTER TABLE tasks ADD CONSTRAINT tasks_scope_auto_approve_check
-    CHECK (scope_auto_approve IN ('','all','covered','off'));
+    CHECK (scope_auto_approve IN ('','all','covered','off','standard','strict'));
 
 -- 2026-12-26 r45：范围扩张策略收敛为 standard/strict（旧 all/covered/off 迁移：
 -- all/covered -> standard，off -> strict；不再接受旧值）。

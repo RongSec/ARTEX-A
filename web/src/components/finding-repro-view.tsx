@@ -261,7 +261,7 @@ function EvidenceStrip({
         <div className="flex flex-wrap items-center gap-2">
           {images.map((img) => (
             <div key={img.id} className="group relative">
-              {/* 同源 artex_token cookie 自动随行过 requireAuth（auth.go 支持
+              {/* 同源 app_session cookie 自动随行过 requireAuth（auth.go 支持
                   cookie 取值），无需拼 ?token=。点击=灯箱放大预览。 */}
               <button
                 type="button"

@@ -16,6 +16,7 @@ import {
 import { toast } from "sonner";
 
 import { TablePagination } from "@/components/table-pagination";
+import { ScopeExpansionApprovals } from "@/components/scope-expansion-approvals";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -794,6 +795,9 @@ function ApprovalTable({
 }
 
 export function ApprovalRecords({ taskId }: { taskId?: string }) {
+  // 审批/澄清页拆成两条独立审批路线：拦截规则/判官与澄清；范围扩张。
+  const [route, setRoute] = React.useState<"intercept" | "scope">("intercept");
+  const [scopePendingCount, setScopePendingCount] = React.useState(0);
   const [rows, setRows] = React.useState<InterceptApprovalRow[]>([]);
   const [pendingRows, setPendingRows] = React.useState<InterceptPending[]>([]);
   // 待澄清：正在自动澄清的（status=clarifying）。占位在「待处理」下方单独一块，
@@ -819,6 +823,25 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: taskId intentionally resets pagination when scope changes.
   React.useEffect(() => {
     setPage(1);
+  }, [taskId]);
+
+  // 顶部「范围扩张」页签角标：独立轻量轮询，不受当前所在路线影响。
+  React.useEffect(() => {
+    let alive = true;
+    const loadScopePending = async () => {
+      try {
+        const res = await api.scopeExpansions({ taskId, state: "pending", page: 1, pageSize: 1 });
+        if (alive) setScopePendingCount(res.pending_count ?? res.total);
+      } catch {
+        // 范围扩张接口异常时保留上一次计数，不打断拦截审批主流程。
+      }
+    };
+    void loadScopePending();
+    const timer = setInterval(() => void loadScopePending(), 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
   }, [taskId]);
 
   const load = React.useCallback(
@@ -929,20 +952,53 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ...historyById.get(row.id),
       ...row,
     }));
-  const title = taskId ? "拦截审批" : "审批记录";
+  const title = taskId ? "审批 / 澄清" : "审批记录";
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <ClipboardListIcon className="size-5 text-muted-foreground" />
           <h1 className="font-semibold text-xl">{title}</h1>
-          {pending.length ? <Badge variant="secondary">{pending.length} 待审批</Badge> : null}
+          {route === "intercept" && pending.length ? (
+            <Badge variant="secondary">{pending.length} 待审批</Badge>
+          ) : null}
+          {route === "scope" && scopePendingCount ? (
+            <Badge variant="secondary">{scopePendingCount} 待审批</Badge>
+          ) : null}
         </div>
-        <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
-          <RefreshCwIcon data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
-          刷新
+        {route === "intercept" ? (
+          <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
+            <RefreshCwIcon data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
+            刷新
+          </Button>
+        ) : null}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-b pb-2" role="tablist" aria-label="审批路线">
+        <Button
+          role="tab"
+          aria-selected={route === "intercept"}
+          variant={route === "intercept" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setRoute("intercept")}
+        >
+          拦截 / 澄清
+          {pending.length ? <Badge variant="secondary">{pending.length}</Badge> : null}
+        </Button>
+        <Button
+          role="tab"
+          aria-selected={route === "scope"}
+          variant={route === "scope" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setRoute("scope")}
+        >
+          范围扩张
+          {scopePendingCount ? <Badge variant="secondary">{scopePendingCount}</Badge> : null}
         </Button>
       </div>
+      {route === "scope" ? (
+        <ScopeExpansionApprovals taskId={taskId} onPendingCount={setScopePendingCount} />
+      ) : (
+      <>
       <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
       <FieldGroup className="flex-row flex-wrap items-end gap-3" aria-label="审批记录筛选">
         <Field className="w-full sm:w-40">
@@ -1104,6 +1160,8 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           />
         ) : null}
       </section>
+      </>
+      )}
     </div>
   );
 }

@@ -78,7 +78,8 @@ func (s *Server) readerDrillAnswer(ctx context.Context, rt *taskLLMRuntime, req 
 		Messages: []llm.Message{
 			llm.UserText(user),
 		},
-		MaxTokens: 1200,
+		// 输出上限跟随阅读者角色所解析到的 LLM 配置（0=不发送上限，由服务端默认值决定）。
+		MaxTokens: rt.maxTokens(),
 		Thinking:  "disabled", // 归纳任务，不需要思维链
 	})
 	if err != nil {

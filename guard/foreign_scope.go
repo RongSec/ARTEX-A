@@ -16,6 +16,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/url"
 	"regexp"
@@ -50,6 +51,12 @@ type AllowlistResolver interface {
 // 只对 honeypot_mode != off 的任务/复测生效，普通扫描任务保持原行为。
 type ScopeEnforcementGate interface {
 	ScopeEnforced(ctx context.Context, taskID int64) (bool, error)
+}
+
+// PendingScopeResolver 可选扩展：若目标命中待审批的范围扩张事件，返回事件 ID
+// 与建议范围，让 WebFetch/egress 给出一致的“范围扩张待审批 #id”提示。
+type PendingScopeResolver interface {
+	PendingScopeForTarget(ctx context.Context, taskID int64, host string, port int) (requestID int64, suggestion string, ok bool, err error)
 }
 
 // SetScopeResolver 安装宿主侧 WebFetch 目标校验（及 egress 共用 allowlist 读取）的
@@ -114,15 +121,33 @@ func (g *Guard) checkWebFetch(ctx context.Context, ev hook.Event) *hook.Result {
 		return g.denyWebFetch(ev, "当前任务没有已批准测试范围，已按 fail-closed 拒绝执行")
 	}
 	if !hostAllowedByScope(ep.Host, allow) {
+		if msg, ok := g.pendingScopeMessage(ctx, taskID, ep.Host, ep.Port); ok {
+			return g.denyWebFetch(ev, msg)
+		}
 		return g.denyWebFetch(ev, "WebFetch 目标 host 不在本任务已批准范围内： "+ep.Host)
 	}
 	if ok, reason := allow.CheckHostPort(ep.Host, ep.Port); !ok {
+		if msg, ok := g.pendingScopeMessage(ctx, taskID, ep.Host, ep.Port); ok {
+			return g.denyWebFetch(ev, msg)
+		}
 		if reason == "port_not_allowed" {
 			return g.denyWebFetch(ev, "WebFetch 目标端口不在本任务已批准范围内："+ep.Host+":"+strconv.Itoa(ep.Port))
 		}
 		return g.denyWebFetch(ev, "WebFetch 目标 host 不在本任务已批准范围内： "+ep.Host)
 	}
 	return nil
+}
+
+func (g *Guard) pendingScopeMessage(ctx context.Context, taskID int64, host string, port int) (string, bool) {
+	resolver, ok := g.scope.(PendingScopeResolver)
+	if !ok {
+		return "", false
+	}
+	id, suggestion, found, err := resolver.PendingScopeForTarget(ctx, taskID, host, port)
+	if err != nil || !found || id <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("范围扩张待审批 #%d，已记录事件，请勿重试：%s:%d（建议范围：%s）", id, host, port, suggestion), true
 }
 
 func (g *Guard) denyWebFetch(ev hook.Event, msg string) *hook.Result {

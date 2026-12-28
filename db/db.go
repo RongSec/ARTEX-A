@@ -268,6 +268,9 @@ ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
+	if err := d.seedBuiltinMCPs(); err != nil {
+		return fmt.Errorf("seed builtin mcps: %w", err)
+	}
 	// NOTE: ScopeSentry 数据源 MCP 已下线（V12-MCP-CLEAN）。schema.sql 启动时
 	// 幂等 DELETE 该行，不再播种——用户明确要求删除且不恢复。
 	if err := d.seedBuiltinSkillVisibility(); err != nil {
@@ -297,8 +300,14 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.shortenRmRecursiveAskTimeout(); err != nil {
 		return fmt.Errorf("shorten rm -rf ask timeout: %w", err)
 	}
+	if err := d.downgradeDeleteEndpointToAsk(); err != nil {
+		return fmt.Errorf("downgrade delete endpoint rule to askhuman: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
+	}
+	if err := d.backfillScopeExpansionRequests(); err != nil {
+		return fmt.Errorf("backfill scope expansion requests: %w", err)
 	}
 	return nil
 }
@@ -340,7 +349,42 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	"api-recon":                  {"auto", "pentest", "worker"},
+	"source-code-hunting":        {"auto", "pentest", "planner", "worker", "mainagent"},
+	"source-audit":               {"auto", "pentest", "planner", "worker", "mainagent"},
+	"binary-mobile-reversing":    {"auto", "pentest", "planner", "worker", "mainagent"},
+	"apk-reverse":                {"auto", "pentest", "planner", "worker", "mainagent"},
+	"rea-binary-reversing":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"rea-app-behavior-analysis":  {"auto", "pentest", "planner", "worker", "mainagent"},
+	"rea-vuln-verification":      {"auto", "pentest", "planner", "worker", "mainagent"},
+	"active-directory-attack":    {"auto", "pentest", "planner", "worker", "mainagent"},
+	"ai-llm-app-attack":          {"auto", "pentest", "planner", "worker", "mainagent"},
+	"api-security-testing":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"attack-surface-recon":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"blackgray-hunting":          {"auto", "pentest", "planner", "worker", "mainagent"},
+	"business-fraud-testing":     {"auto", "pentest", "planner", "worker", "mainagent"},
+	"cloud-attack-methods":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"cloud-k8s-hunting":          {"auto", "pentest", "planner", "worker", "mainagent"},
+	"cn-oa-hunting":              {"auto", "pentest", "planner", "worker", "mainagent"},
+	"component-vuln-intel":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"ics-ot-hunting":             {"auto", "pentest", "planner", "worker", "mainagent"},
+	"java-middleware-hunting":    {"auto", "pentest", "planner", "worker", "mainagent"},
+	"mini-program":               {"auto", "pentest", "planner", "worker", "mainagent"},
+	"network-service-enumeration": {"auto", "pentest", "planner", "worker", "mainagent"},
+	"payment-security":           {"auto", "pentest", "planner", "worker", "mainagent"},
+	"pentest-output-standards":   {"auto", "pentest", "planner", "worker", "mainagent"},
+	"pentest-verification":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"redteam-ops":                {"auto", "pentest", "planner", "worker", "mainagent"},
+	"redteam-opsec":              {"auto", "pentest", "planner", "worker", "mainagent"},
+	"reverse-engineer-anything":  {"auto", "pentest", "planner", "worker", "mainagent"},
+	"smart-contract-audit":       {"auto", "pentest", "planner", "worker", "mainagent"},
+	"src-acceptance":             {"auto", "pentest", "planner", "worker", "mainagent"},
+	"src-hunting":                {"auto", "pentest", "planner", "worker", "mainagent"},
+	"threat-modeling":            {"auto", "pentest", "planner", "worker", "mainagent"},
+	"vuln-hunting":               {"auto", "pentest", "planner", "worker", "mainagent"},
+	"web-attack-methods":         {"auto", "pentest", "planner", "worker", "mainagent"},
+	"wireless-hardware-attack":   {"auto", "pentest", "planner", "worker", "mainagent"},
+	"zero-day-research":          {"auto", "pentest", "planner", "worker", "mainagent"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -649,22 +693,42 @@ ON CONFLICT DO NOTHING`,
 // Exported as a package const only so the seeded regex is unit-testable without a DB.
 const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
 
+const (
+	deleteEndpointRuleName       = "[内置] 删除类接口路径"
+	deleteEndpointOldMessage     = "禁止调用删除类接口（/delete /remove /unlink /erase 等），不论使用哪种 HTTP 方法——多数应用的删除接口用 GET/POST 就能触发，同样会真实删除目标数据"
+	deleteEndpointAskMessage     = "调用删除类接口（/delete /remove /unlink /erase 等）可能真实删除目标数据（GET/POST 也可能触发），需人工审批确认后执行"
+)
+
 func (d *DB) seedDefaultInterceptRulesV3() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
 		return nil
 	}
-	const name = "[内置] 删除类接口路径"
+	const name = deleteEndpointRuleName
 	if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
+SELECT $1, true, 80, 'tool_input', 'regex', $2, 'ask', $3, true, 60, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		name,
 		deleteEndpointPathPattern,
-		"禁止调用删除类接口（/delete /remove /unlink /erase 等），不论使用哪种 HTTP 方法——多数应用的删除接口用 GET/POST 就能触发，同样会真实删除目标数据",
+		deleteEndpointAskMessage,
 	); err != nil {
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// downgradeDeleteEndpointToAsk 把存量库里仍是出厂默认形态（deny，或用户已手动改成 ask
+// 但审批超时仍关闭）的「删除类接口路径」固定为 ask（人工审批）+ 审批超时 60s（无人处理
+// 按 deny 收敛，fail-closed 不变）。只动 name/pattern/旧出厂文案且 timeout_enabled=false、
+// timeout_seconds=60、timeout_action='deny' 的行；用户改过正则、文案、超时配置或禁用规则的
+// 一律不覆盖。每次启动幂等执行。
+func (d *DB) downgradeDeleteEndpointToAsk() error {
+	_, err := d.Exec(`UPDATE intercept_rules
+SET action = 'ask', timeout_enabled = true, timeout_seconds = 60, timeout_action = 'deny', message = $4
+WHERE name = $1 AND pattern = $2 AND message = $3
+  AND action IN ('deny', 'ask') AND timeout_enabled = false AND timeout_seconds = 60 AND timeout_action = 'deny'`,
+		deleteEndpointRuleName, deleteEndpointPathPattern, deleteEndpointOldMessage, deleteEndpointAskMessage)
+	return err
 }
 
 // seedDefaultInterceptRulesV4 closes several high-risk gaps the v1–v3 seeds miss, all

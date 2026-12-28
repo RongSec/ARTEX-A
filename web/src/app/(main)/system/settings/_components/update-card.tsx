@@ -147,7 +147,7 @@ export function UpdateCard() {
         {info?.has_update && (
           <div className="space-y-2">
             <p className="text-xs text-muted-foreground">
-              在部署机的 ARTEX 目录（docker/.env 所在的那一级）执行。更新会重建容器，
+              在部署机的平台目录（docker/.env 所在的那一级）执行。更新会重建容器，
               正在运行的任务会被中断；数据库会在更新前自动备份到 <span className="font-mono">backups/</span>。
             </p>
             <div className="relative rounded-md border bg-muted/40 p-3 pr-10 font-mono text-xs leading-6">

@@ -111,7 +111,7 @@ func (s *Server) reportTemplateImportDocx(w http.ResponseWriter, r *http.Request
 	warnings := []string{}
 	draft := ruleDraft
 	degraded := true
-	prov, _, ok := s.globalProvider()
+	prov, cfg, ok := s.globalProvider()
 	if ok && prov != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
@@ -123,7 +123,7 @@ func (s *Server) reportTemplateImportDocx(w http.ResponseWriter, r *http.Request
 		req := llm.CompletionRequest{
 			System:    []string{sys},
 			Messages:  []llm.Message{llm.UserText(outlinePrompt(outline))},
-			MaxTokens: 3000,
+			MaxTokens: cfg.MaxTokens, // 跟随 LLM 配置，0=不发送上限
 			Thinking:  "disabled",
 		}
 		if msg, _, _, callErr := prov.Complete(ctx, req); callErr == nil {

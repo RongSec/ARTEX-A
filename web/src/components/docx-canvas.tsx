@@ -1,11 +1,11 @@
 "use client";
 
 // V9-DOCXJS：浏览器内 docx 渲染通道（docx-preview 纯前端解析 OOXML → HTML）。
-// 不依赖服务端 LibreOffice/Office，作为 PDF 预览失败时的轻量兜底。
+// 报告归档、模板实时预览与脚本预览统一走这一条通道，不依赖服务端 Office/PDF。
 //
 // 约束：
 //   - docx-preview 体积大且依赖 DOM，只能客户端动态 import（静态导出安全）；
-//   - >20MB 的 blob 不自动渲染（解析会卡死主线程），给出改用 PDF 的提示；
+//   - >20MB 的 blob 不自动渲染（解析会卡死主线程），提示下载后本地查看；
 //   - 同一 blob 不重复解析（ref 缓存），卸载时清空容器并回收 docx-preview
 //     为图片生成的 blob URL。
 
@@ -16,7 +16,7 @@ import { FileWarningIcon } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
-/** 自动渲染的 docx 体积上限：超过后建议改用服务端 PDF 预览。 */
+/** 自动渲染的 docx 体积上限：超过后提示下载查看。 */
 const MAX_DOCX_BYTES = 20 * 1024 * 1024;
 
 export interface DocxCanvasProps {
@@ -145,7 +145,7 @@ export function DocxCanvas({ source, className, onError }: DocxCanvasProps) {
   }, [source]);
 
   const notice = tooLarge
-    ? "文件过大，建议用 PDF 预览（超过 20 MB 不在浏览器内解析）"
+    ? "文件过大（超过 20 MB），浏览器内不解析；请下载后本地查看"
     : err
       ? `浏览器渲染失败：${err}`
       : "";

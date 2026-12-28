@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/artifactcheck"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
@@ -2133,6 +2134,15 @@ func stageTaskFilesExt(dataDir, taskID string, explorationID int64, includeWorks
 		taskDir := filepath.Join(dataDir, "tasks", taskID)
 		if _, err := os.Lstat(taskDir); err == nil {
 			targets = append(targets, taskDir)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	// 风险材料物理隔离目录在任务工作区之外，删除任务时一并清理。
+	if taskIDInt, perr := strconv.ParseInt(taskID, 10, 64); perr == nil && taskIDInt > 0 {
+		quarantineDir := artifactcheck.QuarantineRoot(dataDir, taskIDInt)
+		if _, err := os.Lstat(quarantineDir); err == nil {
+			targets = append(targets, quarantineDir)
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}

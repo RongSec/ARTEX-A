@@ -64,7 +64,7 @@ const TABS = [
   { value: "findings", label: "发现" },
   { value: "retests", label: "复测" },
   { value: "assets", label: "测试资产" },
-  { value: "thirdparty", label: "第三方资产" },
+  { value: "thirdparty", label: "非 Web 目标" },
   { value: "coverage", label: "资产覆盖图" },
   { value: "intercept", label: "拦截审批" },
   { value: "report", label: "报告" },

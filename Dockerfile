@@ -15,7 +15,7 @@
 # 底座换了要同步改 ARG 的默认值（或构建时传 --build-arg BASE_IMAGE=...）。
 # 钉 tag 而不是 latest：老版本镜像必须永远对应它发布时那套工具，
 # 否则回滚回去会出现「版本旧了、工具却是新的」这种不可复现状态。
-ARG BASE_IMAGE=rongsec/artex-base:20261125
+ARG BASE_IMAGE=rongsec/artex-base:20261228
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
@@ -38,6 +38,15 @@ RUN set -eux; \
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
 COPY --chmod=0755 start.sh /app/start.sh
 COPY skills/ /app/skills/
+# 内置渗透/逆向 MCP 脚本（镜像自包含，不依赖把仓库目录挂进容器）：
+# 容器启动时 db/mcp_seed.go 会按固定路径在 mcp_servers 表播种并授权给 agent。
+RUN mkdir -p /app/artex/bin /app/payloads/webshell /app/data/oob
+COPY --chmod=0755 nuclei/nuclei_mcp.py /app/artex/bin/nuclei_mcp.py
+COPY --chmod=0755 oob/oob_mcp.py /app/artex/bin/oob_mcp.py
+COPY --chmod=0755 recon/recon_mcp.py /app/artex/bin/recon_mcp.py
+COPY recon/subs.txt /app/artex/bin/subs.txt
+COPY --chmod=0755 webpath/webpath_mcp.py /app/artex/bin/webpath_mcp.py
+COPY --chmod=0755 webshell/webshell_mcp.py /app/artex/bin/webshell_mcp.py
 # data/ 持久化点（任务工作区、模板、报告、hostbin、pyenv）
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

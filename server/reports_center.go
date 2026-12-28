@@ -3,7 +3,8 @@ package server
 // R6（V9-RPT）报告中心归档页后端：
 //   GET  /api/reports/tree?status=&q=        项目→任务的报告树（含数量/状态）
 //   GET  /api/reports/{id}/preview           用报告数据重建 HTML 预览（回退通道）
-//   GET  /api/reports/{id}/preview.pdf       docx→PDF 保真预览（见 preview_pdf.go）
+//   GET  /api/reports/{id}/preview           按数据重建 HTML 轻量预览
+//   GET  /api/reports/{id}/preview.pdf       已移除（PDF 预览太慢，前端统一浏览器内渲染 docx）
 //   POST /api/reports/download-batch         多选报告打包 zip（含同目录 PDF）
 //   POST /api/reports/delete-batch           多选删除（行+文件）
 //   POST /api/reports/regenerate-batch       多选重新生成（复用生成管道）

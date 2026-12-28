@@ -1094,6 +1094,18 @@ func (s *Server) wireHoneypotSandboxRuntime() {
 		}
 		return allow, true, nil
 	}
+	// 范围扩张待审批：egress 拒绝时若命中 pending 扩展事件，返回 #id 提示，
+	// 让 worker 停止重试并等待人工审批。
+	agent.EgressPendingScopeHook = func(taskID, intentID int64, host string, port int) (int64, string, bool) {
+		if s == nil || s.m == nil || s.m.assets == nil {
+			return 0, "", false
+		}
+		id, suggestion, ok, err := s.m.assets.PendingScopeExpansionForTarget(taskID, host, port)
+		if err != nil || !ok {
+			return 0, "", false
+		}
+		return id, suggestion, true
+	}
 	agent.EgressAuditHook = func(taskID, intentID int64, kind string, meta map[string]any) {
 		if s == nil || s.m == nil || s.m.PG() == nil {
 			return

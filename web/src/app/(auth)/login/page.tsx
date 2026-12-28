@@ -14,8 +14,11 @@ import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
+const LAST_USERNAME_KEY = "last_login_username";
+
 export default function LoginPage() {
   const router = useRouter();
+  const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -41,26 +44,70 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
+    // 安全入口开启时登录页挂在随机路径下，记住它以便退出登录后回到这里。
+    auth.rememberEntrance(window.location.pathname);
+    try {
+      const saved = localStorage.getItem(LAST_USERNAME_KEY);
+      if (saved) setUsername(saved);
+    } catch {
+      // ignore
+    }
+    let cancelled = false;
+    const checkInit = () => {
+      api
+        .authStatus()
+        .then(({ initialized }) => {
+          if (!cancelled && !initialized) router.replace("/setup");
+        })
+        .catch(() => {
+          if (!cancelled) setError("无法连接到后端服务");
+        })
+        .finally(() => {
+          if (!cancelled) setChecking(false);
+        });
+    };
+
     // 已登录直接进主界面（静态导出下无 middleware 代劳这层跳转）。
     const token = auth.getToken();
     if (token) {
-      // localStorage 可能仍有凭据但 cookie 已丢失。先同步，再发起全新请求，
-      // 避免服务端守卫或路由缓存把跳转送回仍处于 checking 状态的登录页。
-      auth.setToken(token);
-      window.location.replace("/function/tasks");
-      return;
-    }
-    api
-      .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
+      // 先校验 token 是否仍有效，避免过期凭据把用户带进 404。
+      fetch("/api/auth/account", {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
       })
-      .catch(() => setError("无法连接到后端服务"))
-      .finally(() => setChecking(false));
+        .then((r) => {
+          if (cancelled) return;
+          if (r.ok) {
+            auth.setToken(token);
+            window.location.replace("/function/tasks");
+            return;
+          }
+          auth.clearToken();
+          checkInit();
+        })
+        .catch(() => {
+          if (cancelled) return;
+          auth.clearToken();
+          checkInit();
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    checkInit();
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    const name = username.trim();
+    if (!name) {
+      setError("请输入用户名");
+      return;
+    }
     if (!agreed) {
       setError("请先阅读并同意《使用须知》");
       return;
@@ -68,11 +115,16 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.login("ARTEX", password);
+      const { token } = await api.login(name, password);
+      try {
+        localStorage.setItem(LAST_USERNAME_KEY, name);
+      } catch {
+        // ignore
+      }
       auth.setToken(token);
       window.location.replace("/function/tasks");
-    } catch {
-      setError("用户名或密码错误");
+    } catch (err) {
+      setError((err as Error).message || "用户名或密码错误");
     } finally {
       setLoading(false);
     }
@@ -109,7 +161,15 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">用户名</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              <Input
+                id="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="请输入用户名"
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">密码</Label>
@@ -142,7 +202,7 @@ export default function LoginPage() {
               </Label>
             </div>
             {error && <p className="text-sm text-destructive">{error}</p>}
-            <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
+            <Button type="submit" className="w-full" disabled={loading || !username.trim() || !password || !agreed}>
               {loading ? "登录中..." : "登录"}
             </Button>
           </form>

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -109,6 +110,7 @@ func intelPurposeFixture(t *testing.T) (*Server, *pgdb.DB, *pgdb.Task, *fakeInte
 	s := &Server{m: m}
 	s.llmOn = true
 	s.llmProv = fake
+	s.llmCfg = agent.Config{MaxTokens: 4096}
 	return s, pg, task, fake
 }
 
@@ -272,8 +274,8 @@ func TestIntelPurposeAsyncDoesNotBlockBuild(t *testing.T) {
 			t.Errorf("%s source=%v, want model（异步增强应写回）", key, d["purpose_source"])
 		}
 	}
-	if gotMaxTokens < 4096 {
-		t.Errorf("MaxTokens=%d, want >=4096", gotMaxTokens)
+	if gotMaxTokens != 4096 {
+		t.Errorf("MaxTokens=%d, want 4096（跟随 LLM 配置）", gotMaxTokens)
 	}
 }
 

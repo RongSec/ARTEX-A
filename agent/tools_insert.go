@@ -507,69 +507,152 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 		"把测试范围加入【本任务】——这是本任务的授权边界，也是资产测试覆盖度的分母。\n"+
 			"kind 支持：service(一个具体 URL) / company(整个公司名下资产) / root_domain(整个根域，含所有子域) / subdomain(单个精确子域) / ip / cidr / icp / keyword。\n"+
 			"★最小范围：目标/描述给的是 URL（带 http(s):// 或端口/路径）时，必须用 service 传【完整 URL】，不要降级成 ip 或 subdomain——降级＝把「这个站点的这个入口」放大成「这个 IP/域名的所有端口所有路径」。\n"+
-			"★范围扩张审批策略（r45，两档）：standard=标准，基线内自动扩——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict=严格，仅给定域名/当前 IP，显式 CIDR 原样。两种策略下：输入无显式端口时允许展开范围的全端口；输入带显式端口（http://host:port 或 host:port）时仅允许该 host:port。add_task_scope 申请被当前策略基线覆盖则自动批准；超基线一律转 pending 人工审批（不再存在旧 all 自动批准）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 不会进入 egress allowlist 与覆盖度分母，需用户在范围卡片批准后生效。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
+			"★仅规划者可用（worker 没有此工具）：发现超基线候选时由规划者直接调用，不要派意图让 worker 调用。\n"+
+			"★范围扩张审批策略（r45，两档）+ AI 审计开关：standard=标准，基线内自动扩——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict=严格，仅给定域名/当前 IP，显式 CIDR 原样。两种策略下：输入无显式端口时允许展开范围的全端口；输入带显式端口（http://host:port 或 host:port）时仅允许该 host:port。申请被当前策略基线覆盖则自动批准；超基线一律转 pending（不再存在旧 all 自动批准）。命中阅读者外部资产清单（foreign_hosts）的申请不会自动批准。pending 进入「审批/澄清 → 范围扩张」：若开启范围扩张 AI 审计，模型先审（approve/approve_exact/reject/ask_human），AI 无法判定、调用失败或超时留给人工审批；通过后自动生效。返回每条的 state（approved/pending/rejected）与 approval_pending；pending 期间不进入 egress allowlist 与覆盖度分母，也不得派意图测试。★批准≠已测：approved 的范围（尤其 service URL/端口）会立即物化/关联为覆盖度资产，必须由 worker 实际探测并写 fact 锚定对应资产；graph_overview.coverage.scope_gaps 非空时不能收官。\n"+
 			"value：company 传公司名或 id(公司须已存在)；service 传完整 URL；root_domain/subdomain 传域名；ip/cidr 传 IP 或网段；icp/keyword 传备案号或企业关键词。\n"+
-			"务必给 reason 说明依据(可审计)。多条用 entries 数组。",
-		obj(map[string]any{
-			"entries": map[string]any{"type": "array", "description": "批量：[{kind, value}]。kind∈company/root_domain/subdomain/ip/cidr/icp/keyword。", "items": map[string]any{"type": "object"}},
-			"kind":    str("[单条] service / company / root_domain / subdomain / ip / cidr / icp / keyword"),
-			"value":   str("[单条] 完整URL / 公司名或id / 域名 / IP / CIDR / ICP / 关键词"),
-			"reason":  str("加入依据(用于审计)，务必填写"),
-		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			if t.as == nil {
-				return actool.Errorf("add_task_scope 未启用: AssetStore 未初始化"), nil
-			}
-			if t.taskID <= 0 {
-				return actool.Errorf("add_task_scope 需要任务上下文(当前无 task)"), nil
-			}
-			type scopeEntry struct {
-				Kind  string `json:"kind"`
-				Value string `json:"value"`
-			}
-			var a struct {
-				Entries    []scopeEntry `json:"entries"`
-				scopeEntry              // 单条模式
-				Reason     string       `json:"reason"`
-			}
-			_ = json.Unmarshal(in, &a)
-			items := a.Entries
-			if len(items) == 0 {
-				items = []scopeEntry{a.scopeEntry}
-			}
-			source := t.scopeSource
-			if source == "" {
-				source = "agent"
-			}
-			policy := db.ScopeAutoApproveStandard
-			if source == "agent" && ScopeAutoApproveForTask != nil {
-				policy = ScopeAutoApproveForTask(t.taskID)
-			}
-			var added []map[string]any
-			errs := map[string]string{}
-			for i, e := range items {
-				ts, err := t.as.AddAgentScopeWithPolicy(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, source, policy)
-				if err != nil {
-					errs[strconv.Itoa(i)] = err.Error()
-					continue
+			"务必给 reason 说明依据(可审计)。多条用 entries 数组。\n"+
+			"★范围扩张审批证据（超基线申请【必填】，缺项将被拒绝并要求补齐，供 AI 审计与人工审批判定）：artifact_id（来源非 Web 材料的任务内 ID，来自 list_artifacts，必须属于本任务；来自页面/命令等非材料发现可为 0）、intent_id（产生该发现的意图节点 ID，必须是本任务意图）、evidence（必填：文件:行 / 页面链接与原文片段 / 命令输出等证据，不得留空，也不得只写在 reason 里）、port（显式端口；通常 service 完整 URL 已自带端口）、candidate（原始候选值，默认取 value）、reason（必填：归属依据）。artifact_id 与 intent_id 至少提供一个。可在顶层统一提供，也可在 entries 每条里覆盖。超基线 pending 会生成「审批/澄清 → 范围扩张」事件，同一 pending 重复申请会自动合并去重。",
+			obj(map[string]any{
+				"entries": map[string]any{"type": "array", "description": "批量：[{kind, value, artifact_id?, intent_id?, evidence?, port?, candidate?, reason?}]。kind∈service/company/root_domain/subdomain/ip/cidr/icp/keyword。", "items": map[string]any{"type": "object"}},
+				"kind":        str("[单条] service / company / root_domain / subdomain / ip / cidr / icp / keyword"),
+				"value":       str("[单条] 完整URL / 公司名或id / 域名 / IP / CIDR / ICP / 关键词"),
+				"reason":      str("加入依据(用于审计)，务必填写"),
+				"artifact_id": intp("来源材料任务内 ID（可选，必须属于本任务）"),
+				"intent_id":   intp("来源意图节点 ID（可选，必须属于本任务）"),
+				"evidence":    str("必填：证据片段（页面 URL 与原文 / 文件:行 / 命令输出），不得为空"),
+				"port":        intp("显式端口（可选；URL/host:port 自带端口时自动识别）"),
+				"candidate":   str("原始候选值（可选，默认取 value）"),
+			}),
+			func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+				if t.as == nil {
+					return actool.Errorf("add_task_scope 未启用: AssetStore 未初始化"), nil
 				}
-				added = append(added, map[string]any{
-					"id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net,
-					"value": ts.Value, "company_id": ts.CompanyID,
-					"state": ts.State, "approval_pending": ts.State == db.ScopeStatePending,
-				})
-			}
-			out := map[string]any{"added": added, "policy": policy}
-			if source == "agent" {
-				out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母（批准时同步物化/关联覆盖度资产），但仍需 worker 实测并写 fact 锚定对应资产才算已测；pending 需人工在任务范围卡片批准。"
-			}
-			if len(errs) > 0 {
-				out["errors"] = errs
-			}
-			return jsonResult(out)
-		},
-	)
-}
+				if t.taskID <= 0 {
+					return actool.Errorf("add_task_scope 需要任务上下文(当前无 task)"), nil
+				}
+				type scopeEntry struct {
+					Kind       string `json:"kind"`
+					Value      string `json:"value"`
+					Reason     string `json:"reason"`
+					ArtifactID int64  `json:"artifact_id"`
+					IntentID   int64  `json:"intent_id"`
+					Evidence   string `json:"evidence"`
+					Port       int    `json:"port"`
+					Candidate  string `json:"candidate"`
+				}
+				var a struct {
+					Entries    []scopeEntry `json:"entries"`
+					Kind       string       `json:"kind"`
+					Value      string       `json:"value"`
+					Reason     string       `json:"reason"`
+					ArtifactID int64        `json:"artifact_id"`
+					IntentID   int64        `json:"intent_id"`
+					Evidence   string       `json:"evidence"`
+					Port       int          `json:"port"`
+					Candidate  string       `json:"candidate"`
+				}
+				_ = json.Unmarshal(in, &a)
+				items := a.Entries
+				if len(items) == 0 {
+					items = []scopeEntry{{Kind: a.Kind, Value: a.Value, Reason: a.Reason, ArtifactID: a.ArtifactID, IntentID: a.IntentID, Evidence: a.Evidence, Port: a.Port, Candidate: a.Candidate}}
+				}
+				source := t.scopeSource
+				if source == "" {
+					source = "agent"
+				}
+				policy := db.ScopeAutoApproveStandard
+				if source == "agent" && ScopeAutoApproveForTask != nil {
+					policy = ScopeAutoApproveForTask(t.taskID)
+				}
+				var added []map[string]any
+				errs := map[string]string{}
+				for i, e := range items {
+					kind := strings.TrimSpace(e.Kind)
+					if kind == "" {
+						kind = strings.TrimSpace(a.Kind)
+					}
+					val := e.Value
+					reason := e.Reason
+					if strings.TrimSpace(reason) == "" {
+						reason = a.Reason
+					}
+					artifactID := e.ArtifactID
+					if artifactID <= 0 {
+						artifactID = a.ArtifactID
+					}
+					intentID := e.IntentID
+					if intentID <= 0 {
+						intentID = a.IntentID
+					}
+					evidence := e.Evidence
+					if strings.TrimSpace(evidence) == "" {
+						evidence = a.Evidence
+					}
+					port := e.Port
+					if port <= 0 {
+						port = a.Port
+					}
+					candidate := e.Candidate
+					if strings.TrimSpace(candidate) == "" {
+						candidate = a.Candidate
+					}
+					if source == "agent" {
+						if strings.TrimSpace(evidence) == "" {
+							errs[strconv.Itoa(i)] = "超基线范围申请的审计证据不完整：evidence 必填（页面链接与原文、文件:行或命令输出片段，不得只写在 reason），请补齐 artifact_id/intent_id/evidence 后重新调用"
+							continue
+						}
+						if artifactID <= 0 && intentID <= 0 {
+							errs[strconv.Itoa(i)] = "超基线范围申请的审计证据不完整：artifact_id（任务内材料 ID）与 intent_id（产生该发现的任务意图 ID）至少填一个，请补齐后重新调用"
+							continue
+						}
+						if artifactID > 0 {
+							exists, err := t.as.TaskArtifactExists(t.taskID, artifactID)
+							if err != nil {
+								errs[strconv.Itoa(i)] = "校验 artifact_id 失败: " + err.Error()
+								continue
+							}
+							if !exists {
+								errs[strconv.Itoa(i)] = fmt.Sprintf("artifact_id #%d 不属于本任务或不存在", artifactID)
+								continue
+							}
+						}
+						if intentID > 0 && t.ts != nil {
+							node, err := t.ts.GetNodeWithSources(intentID)
+							if err != nil {
+								errs[strconv.Itoa(i)] = "校验 intent_id 失败: " + err.Error()
+								continue
+							}
+							if node == nil || node.Kind != db.KindIntent {
+								errs[strconv.Itoa(i)] = fmt.Sprintf("intent_id #%d 不是本任务的意图节点", intentID)
+								continue
+							}
+						}
+					}
+					meta := db.ScopeExpansionMeta{
+						ArtifactID: artifactID, IntentID: intentID, Evidence: evidence, Port: port, Candidate: candidate,
+					}
+					ts, err := t.as.AddAgentScopeWithPolicyMeta(t.taskID, kind, val, reason, source, policy, meta)
+					if err != nil {
+						errs[strconv.Itoa(i)] = err.Error()
+						continue
+					}
+					added = append(added, map[string]any{
+						"id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net,
+						"value": ts.Value, "company_id": ts.CompanyID,
+						"state": ts.State, "approval_pending": ts.State == db.ScopeStatePending,
+					})
+				}
+				out := map[string]any{"added": added, "policy": policy}
+				if source == "agent" {
+					out["note"] = "只有 state=approved 的范围进入 egress allowlist 与覆盖度分母（批准时同步物化/关联覆盖度资产），但仍需 worker 实测并写 fact 锚定对应资产才算已测；pending 已在「审批/澄清 → 范围扩张」生成事件：开启范围扩张 AI 审计时模型先审（approve/approve_exact/reject/ask_human），AI 无法判定/失败/超时留给人工审批，批准后生效。"
+				}
+				if len(errs) > 0 {
+					out["errors"] = errs
+				}
+				return jsonResult(out)
+			},
+		)
+	}
 
 // listUntestedAssets lets the plan agent pull the current + directly inherited
 // scope's not-yet-tested assets on demand (filter by type, paginated).
@@ -740,8 +823,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),
-		// register_artifact：把 APP/小程序/源码等「材料」登记进第三方资产页。
-		t.registerArtifact(),
+		// register_artifact / list_artifacts：把源码/APP/固件/工控等「材料」登记并回看。
+		t.registerArtifact(), t.listArtifacts(),
 		// 跨 work 回看：worker 也可复用其他 work 的观察，避免重复劳动。
 		// search_all_worker_traces：不必先知道 intent_id，按关键字全局捞命中步骤；
 		// get_worker_trace：锁定某条 work 后列步骤/就地搜/取完整内容。
@@ -774,6 +857,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
 		t.addFinding(), t.recordFact(),
 		t.addTaskScope(),
+		// 非 Web 目标材料：人工上传/对话登记 + 查看；提交后会给规划者记 hint。
+		t.registerArtifact(), t.listArtifacts(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 	}

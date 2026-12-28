@@ -58,7 +58,7 @@ func TestPromptHasNoPlatformBrand(t *testing.T) {
 	}
 }
 
-// 段 [E]：专项面路由。本版本只保留源码一条（APP/小程序已按用户口径撤回）。
+// 段 [E]：专项面路由。源码与 APP/移动端两条都保留（APP 能力已随非 Web 材料路由恢复）。
 func TestWorkerPromptHasSourceRouting(t *testing.T) {
 	p := workerFull()
 	if !strings.Contains(p, "source-code-hunting") {
@@ -67,8 +67,13 @@ func TestWorkerPromptHasSourceRouting(t *testing.T) {
 	if !strings.Contains(p, "repo_map") {
 		t.Error("worker 提示词缺 repo_map 指引")
 	}
-	// 撤回的入口不应再出现
-	for _, gone := range []string{"mini-program", "apk-reverse", "cloud-k8s-hunting", "java-middleware-hunting"} {
+	for _, want := range []string{"apk-reverse", "binary-mobile-reversing"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("worker 提示词缺少 APP 路由 %q", want)
+		}
+	}
+	// 已撤回的入口不应再出现
+	for _, gone := range []string{"mini-program", "cloud-k8s-hunting", "java-middleware-hunting"} {
 		if strings.Contains(p, gone) {
 			t.Errorf("worker 提示词仍含已撤回的 skill 路由 %q", gone)
 		}

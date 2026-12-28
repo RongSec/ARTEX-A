@@ -221,7 +221,8 @@ func (g *Guard) applyHoneypot(ctx context.Context, ev hook.Event) hook.Result {
 		return g.honeypotBlock(ctx, ev, taskID, "honeypot-quarantine", reason, cmd, hp.QuarantineMode, onBlock)
 	}
 	// 2) 高危执行模式：命中可拦截级别即拒绝（artex 选择 block 硬约束）。
-	rep := honeyguard.Scan(cmd)
+	// 传入当前 Bash 工作目录，供 pip -r requirements.txt 读取文件内容判定来源。
+	rep := honeyguard.ScanShell(cmd, intercept.WorkingDirFromContext(ctx))
 	for _, f := range rep.Findings {
 		if !f.Enforceable() {
 			g.record(ev.ToolName, "allow", "honeypot-audit: "+f.Rule, cmd)

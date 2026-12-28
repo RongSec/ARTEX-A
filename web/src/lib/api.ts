@@ -4,6 +4,7 @@
 // are passed through and formatted at the call site.
 
 import type { ChatMention } from "@/lib/chat-mentions";
+import { auth } from "@/lib/auth";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -89,8 +90,7 @@ import type {
   Project,
   ProjectDetail,
   ProjectGraphResp,
-  PreviewCapability,
-  FindingEvidenceImage,
+    FindingEvidenceImage,
   ReportDraftInput,
   ReportDeleteBatchResult,
   ReportGenerateInput,
@@ -129,6 +129,10 @@ import type {
   TaskIntelResp,
   TaskNode,
   TaskScopeRow,
+  ScopeAuditConfig,
+  PlatformSecurityConfig,
+  ScopeExpansionList,
+  ScopeExpansionRequest,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -152,7 +156,7 @@ import type {
 
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
+  return localStorage.getItem("app_session");
 }
 
 // previewErrorDetail 汇总一次非 2xx 的服务端原因：优先 JSON body 的 error，
@@ -191,9 +195,9 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (r.status === 401) {
     if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = "artex_token=; path=/; max-age=0";
-      window.location.href = "/login";
+      localStorage.removeItem("app_session");
+      document.cookie = "app_session=; path=/; max-age=0";
+      window.location.href = auth.loginPath();
     }
     throw new Error("未授权");
   }
@@ -302,7 +306,7 @@ function saveBlob(blob: Blob, filename: string) {
 // Token is appended as ?token= because SSE can't carry cookies cross-origin.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
-  return `# ARTEX 渗透测试报告 — Acme Corp
+  return `# 渗透测试报告 — 示例
 
 ## 概览
 - 范围：acme.com（含 www / admin / api / shop / vpn 子域）
@@ -387,14 +391,20 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
 
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
-  health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+  health: () => get<{ ok: boolean; status?: string; version?: string }>("/health"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  account: () => get<{ username: string }>("/auth/account"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
   initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  changeUsername: (currentPassword: string, newUsername: string) =>
+    post<{ ok: boolean; username: string; token: string }>("/auth/change-username", {
+      current_password: currentPassword,
+      new_username: newUsername,
+    }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+    post<{ ok: boolean; token?: string }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
   // ---- tasks ----
   tasks: () =>
@@ -698,6 +708,18 @@ export const api = {
     post<TaskScopeRow>(`/tasks/${id}/scope/${scopeId}/reject`, {}),
   // 删除本任务的一条测试范围。
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
+  // 范围扩张审批路线：列表（可按任务/状态/分页）与人工裁决。
+  scopeExpansions: (params?: { taskId?: string; state?: string; page?: number; pageSize?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.taskId) q.set("task_id", params.taskId);
+    if (params?.state && params.state !== "all") q.set("state", params.state);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("page_size", String(params.pageSize));
+    const qs = q.toString();
+    return get<ScopeExpansionList>(`/scope-expansions${qs ? `?${qs}` : ""}`);
+  },
+  decideScopeExpansion: (id: number, decision: "approve" | "approve_exact" | "reject", note = "") =>
+    post<{ request: ScopeExpansionRequest; scope: TaskScopeRow }>(`/scope-expansions/${id}/decide`, { decision, note }),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 
@@ -1610,6 +1632,9 @@ export const api = {
   // ---- intercept LLM judge (模型兜底审批,全局配置) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),
   interceptSetJudgeConfig: (cfg: JudgeConfig) => put<{ ok: boolean }>("/intercept/judge", cfg),
+  interceptScopeAuditGet: () => get<ScopeAuditConfig>("/intercept/scope-audit"),
+  interceptScopeAuditSet: (cfg: Omit<ScopeAuditConfig, "is_default" | "default_prompt">) =>
+    put<{ ok: boolean; config: ScopeAuditConfig }>("/intercept/scope-audit", cfg),
   interceptJudgeUsage: (days = 30) => get<JudgeUsage>(`/intercept/judge/usage?days=${days}`),
 
   // ---- commands (tool execution history, any tool) ----
@@ -1760,14 +1785,38 @@ export const api = {
       template_applied?: number;
     }>(`/projects/${id}/sync`, input),
 
-  // 第三方资产（任务级材料：APP / 小程序 / 源码包）。走全局 http() 辅助。
+  // 非 Web 目标材料（任务级：源码 / APP / 小程序 / 固件 / 工控工程文件）。
   taskArtifacts: (taskId: number | string) =>
     http<{ items: Array<Record<string, unknown>> }>(`/tasks/${taskId}/artifacts`),
+  createTaskArtifact: (
+    taskId: number | string,
+    input: {
+      kind: string;
+      name: string;
+      path?: string;
+      origin?: string;
+      size_bytes?: number;
+      sha256?: string;
+      consume_status?: string;
+      obtain_hint?: string;
+      meta?: Record<string, unknown>;
+    },
+  ) => post<{ id: number; kind: string; name: string; consume_status?: string; risk_status?: string; risk_reason?: string; quarantined?: boolean }>(`/tasks/${taskId}/artifacts`, input),
   // 上传是 multipart：不能走 http()（它会强制 Content-Type: application/json），
   // 这里直接 fetch，只补 Authorization。
-  uploadTaskArtifact: async (taskId: number | string, file: File) => {
+  uploadTaskArtifact: async (
+    taskId: number | string,
+    file: File,
+    kind?: string,
+    note?: string,
+    opts?: { consumeStatus?: string; obtainHint?: string },
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
+    if (kind && kind !== "auto") fd.append("kind", kind);
+    if (note) fd.append("note", note);
+    if (opts?.consumeStatus) fd.append("consume_status", opts.consumeStatus);
+    if (opts?.obtainHint) fd.append("obtain_hint", opts.obtainHint);
     const token = getToken();
     const r = await fetch(`/api/tasks/${taskId}/artifacts/upload`, {
       method: "POST",
@@ -1775,7 +1824,50 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     });
     if (!r.ok) throw new Error(`上传失败（HTTP ${r.status}）`);
-    return (await r.json()) as { id: number; kind: string; path: string; size: number };
+    return (await r.json()) as {
+      id: number;
+      kind: string;
+      name: string;
+      path: string;
+      size: number;
+      consume_status?: string;
+      risk_status?: string;
+      risk_reason?: string;
+      deduped?: boolean;
+    };
+  },
+  patchTaskArtifact: (
+    taskId: number | string,
+    aid: number,
+    input: { consume_status: string; obtain_hint?: string },
+  ) => http<{ item: Record<string, unknown> }>(`/tasks/${taskId}/artifacts/${aid}`, { method: "PATCH", body: JSON.stringify(input) }),
+  supplyTaskArtifact: async (
+    taskId: number | string,
+    aid: number,
+    input: {
+      file?: File | null;
+      url?: string;
+      text?: string;
+      note?: string;
+      obtainHint?: string;
+      stillUnobtained?: boolean;
+    },
+  ) => {
+    const fd = new FormData();
+    if (input.file) fd.append("file", input.file);
+    if (input.url?.trim()) fd.append("url", input.url.trim());
+    if (input.text?.trim()) fd.append("text", input.text.trim());
+    if (input.note?.trim()) fd.append("note", input.note.trim());
+    if (input.obtainHint?.trim()) fd.append("obtain_hint", input.obtainHint.trim());
+    if (input.stillUnobtained) fd.append("still_unobtained", "1");
+    const token = getToken();
+    const r = await fetch(`/api/tasks/${taskId}/artifacts/${aid}/supply`, {
+      method: "POST",
+      body: fd,
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!r.ok) throw new Error(`补充材料失败（HTTP ${r.status}）`);
+    return (await r.json()) as { item: Record<string, unknown> };
   },
   deleteTaskArtifact: (taskId: number | string, aid: number) =>
     http<{ ok: boolean }>(`/tasks/${taskId}/artifacts/${aid}`, { method: "DELETE" }),
@@ -1939,6 +2031,9 @@ export const api = {
     get<HostToolsResult>(`/system/host-tools${refresh ? "?refresh=1" : ""}`),
   hostToolsInstall: (keys: string[]) => post<HostInstallJob>("/system/host-tools/install", { keys }),
   hostToolsInstallStatus: (id: string) => get<HostInstallJob>(`/system/host-tools/install/${id}`),
+  platformSecurity: () => get<PlatformSecurityConfig>("/system/security"),
+  platformSecuritySet: (body: { enabled: boolean; entrance_path: string }) =>
+    put<{ ok: boolean; config: PlatformSecurityConfig }>("/system/security", body),
 
   // ---- 项目大图（artex-hs T13(0)：/projects/{id}/graph*）----
   // 数据源=project_index 投影（常开，与 observer_enabled 无关）；重建=全量清旧灌新。
@@ -2065,42 +2160,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ report_ids: ids }),
     }),
-  // V9-RPT2：PDF 保真预览能力（LibreOffice 是否可用）。
-  previewCapability: () =>
-    MOCK
-      ? Promise.resolve({ pdf: false, engine: "none", version: "" } as PreviewCapability)
-      : get<PreviewCapability>("/preview/capability"),
-  // V9-RPT2：报告 PDF 预览（docx 经 LibreOffice 转换；无 soffice 时后端回退
-  // HTML 并在响应头标 approximate）。
-  reportPreviewPDFBlob: async (
-    id: number,
-    signal?: AbortSignal,
-  ): Promise<{ blob: Blob; fidelity: "exact" | "approximate" }> => {
-    if (MOCK) {
-      return {
-        blob: new Blob([`（demo）报告 #${id} 的 PDF 预览占位`], { type: "application/pdf" }),
-        fidelity: "exact",
-      };
-    }
-    const token = getToken();
-    const r = await fetch(`/api/reports/${id}/preview.pdf`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      signal,
-    });
-    if (!r.ok) {
-      let bodyError: unknown;
-      try {
-        const p = (await r.json()) as { error?: unknown };
-        bodyError = p.error;
-      } catch {
-        /* 非 JSON 错误体交给状态码文案 */
-      }
-      throw new Error(previewErrorDetail(r, bodyError, "报告预览失败"));
-    }
-    const fidelity = r.headers.get("X-Preview-Fidelity") === "exact" ? "exact" : "approximate";
-    return { blob: await r.blob(), fidelity };
-  },
-  // V9-RPT2：批量删除（行 + docx/pdf 文件），逐条返回失败原因。
+  // V9-RPT2：批量删除（行 + docx 文件），逐条返回失败原因。
   deleteReportsBatch: (ids: number[]) =>
     post<ReportDeleteBatchResult>("/reports/delete-batch", { report_ids: ids }),
   // V9-RPT2：批量重新生成（复用生成管道；失败报告也允许）。
@@ -2123,7 +2183,7 @@ export const api = {
       message,
       current,
     }),
-  /** 用（未保存的）脚本试渲染 → PDF blob（服务端临时目录，不保留文件）。 */
+  /** 用（未保存的）脚本试渲染 → docx blob（服务端临时目录，不保留文件；前端用 DocxCanvas 浏览器内渲染）。 */
   reportTemplatePreviewScript: async (id: number, body: { script?: string; task_id?: number }) => {
     if (MOCK) throw new Error("mock 模式不支持脚本预览");
     const token = getToken();
@@ -2270,49 +2330,6 @@ export const api = {
       warning = warnRaw;
     }
     return { blob: await r.blob(), warning };
-  },
-  // V9-RPT2：模板页 PDF 保真预览（docx 同源渲染 → LibreOffice 转 PDF）。
-  // 无 soffice 时后端 502，调用方回退 renderReportPreview(HTML)。
-  renderReportPreviewPDF: async (
-    input: ReportDraftInput,
-    signal?: AbortSignal,
-  ): Promise<{ blob: Blob; warning: string; fidelity: "exact" | "approximate" }> => {
-    if (MOCK) {
-      return {
-        blob: new Blob([`（demo）PDF 预览占位`], { type: "application/pdf" }),
-        warning: "",
-        fidelity: "exact",
-      };
-    }
-    const token = getToken();
-    const r = await fetch(`/api/report/render-draft`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ ...input, format: "pdf" }),
-      signal,
-    });
-    if (!r.ok) {
-      let bodyError: unknown;
-      try {
-        const p = (await r.json()) as { error?: unknown };
-        bodyError = p.error;
-      } catch {
-        /* 非 JSON 错误体交给状态码文案 */
-      }
-      throw new Error(previewErrorDetail(r, bodyError, "PDF 预览渲染失败"));
-    }
-    const warnRaw = r.headers.get("X-Report-Warning") ?? "";
-    let warning = "";
-    try {
-      warning = warnRaw ? decodeURIComponent(warnRaw) : "";
-    } catch {
-      warning = warnRaw;
-    }
-    const fidelity = r.headers.get("X-Preview-Fidelity") === "exact" ? "exact" : "approximate";
-    return { blob: await r.blob(), warning, fidelity };
   },
   // T20 对话调模板（不落库；template=合并补丁后的完整草稿）。400=入参/模板
   // 非法，502=LLM 失败或输出不可解析。

@@ -35,9 +35,7 @@ const (
 	intelPurposeMaxEndpoints = 60
 	// intelPurposeMaxRunes 是一句用途的长度上限（字符，不是字节）。
 	intelPurposeMaxRunes = 24
-	// intelPurposeMaxTokens 给足输出预算（60 条 * 约 40-60 token），避免模型写到
-	// 一半被截断导致 JSON 解析失败。
-	intelPurposeMaxTokens = 4096
+	// intelPurposeMaxTokens 已移除：输出上限直接跟随任务/全局 LLM 配置的 max_tokens。
 )
 
 // intelPurposeTimeout 是单次模型调用的超时预算；intelPurposeJobTimeout 是异步
@@ -186,13 +184,13 @@ func (s *Server) enhanceTaskIntelPurposes(ctx context.Context, taskID int64, for
 	if len(cands) > intelPurposeMaxEndpoints {
 		cands = cands[:intelPurposeMaxEndpoints]
 	}
-	prov, ok := s.intelPurposeProvider(t)
+	prov, maxTokens, ok := s.intelPurposeProvider(t)
 	if !ok {
 		log.Printf("[task-intel] task %d 未找到可用 LLM 配置，接口用途保留规则值", taskID)
 		return
 	}
 	goal := strings.TrimSpace(t.Goal)
-	answers, err := callIntelPurposeModel(ctx, prov, intelPurposeUserPrompt(goal, cands))
+	answers, err := callIntelPurposeModel(ctx, prov, maxTokens, intelPurposeUserPrompt(goal, cands))
 	if err != nil {
 		log.Printf("[task-intel] task %d WARN 接口用途异步增强失败，保留规则值: %v", taskID, err)
 		return
@@ -349,7 +347,7 @@ func (s *Server) fillIntelEndpointPurposes(ctx context.Context, t *db.Task, find
 		cands = cands[:intelPurposeMaxEndpoints]
 	}
 
-	prov, ok := s.intelPurposeProvider(t)
+	prov, maxTokens, ok := s.intelPurposeProvider(t)
 	if !ok {
 		log.Printf("[task-intel] task %d 未找到可用 LLM 配置，接口用途保留规则值", taskIDOf(t, rows))
 		return
@@ -359,7 +357,7 @@ func (s *Server) fillIntelEndpointPurposes(ctx context.Context, t *db.Task, find
 		goal = strings.TrimSpace(t.Goal)
 	}
 	prompt := intelPurposeUserPrompt(goal, cands)
-	answers, err := callIntelPurposeModel(ctx, prov, prompt)
+	answers, err := callIntelPurposeModel(ctx, prov, maxTokens, prompt)
 	if err != nil {
 		log.Printf("[task-intel] task %d WARN 接口用途模型补充失败，保留规则值: %v", taskIDOf(t, rows), err)
 		return
@@ -382,24 +380,24 @@ func (s *Server) fillIntelEndpointPurposes(ctx context.Context, t *db.Task, find
 // intelPurposeProvider 解析任务当前 LLM 配置：任务链的激活配置优先，任务没有
 // 配置链时回退全局激活配置。任务链存在但已耗尽（ActiveID=nil）按"找不到配置"
 // 处理——不偷偷改用全局配置，避免与任务自身语义不一致。
-func (s *Server) intelPurposeProvider(t *db.Task) (llm.Provider, bool) {
+func (s *Server) intelPurposeProvider(t *db.Task) (llm.Provider, int, bool) {
 	if s == nil {
-		return nil, false
+		return nil, 0, false
 	}
 	if t != nil && len(t.LLMProfileIDs) > 0 {
 		if s.m == nil || s.m.pg == nil || t.ActiveLLMProfileID == nil {
-			return nil, false
+			return nil, 0, false
 		}
-		prov, _, ok := s.providerForProfile(*t.ActiveLLMProfileID)
-		return prov, ok
+		prov, cfg, ok := s.providerForProfile(*t.ActiveLLMProfileID)
+		return prov, cfg.MaxTokens, ok
 	}
-	prov, _, ok := s.globalProvider()
-	return prov, ok
+	prov, cfg, ok := s.globalProvider()
+	return prov, cfg.MaxTokens, ok
 }
 
 // callIntelPurposeModel 调一次模型（解析失败或临时调用错误重试 1 次）。每次调用
 // 独立超时，避免第二次重试复用已耗尽的时间预算。总预算由调用方 context 控制。
-func callIntelPurposeModel(ctx context.Context, prov llm.Provider, prompt string) (map[string]string, error) {
+func callIntelPurposeModel(ctx context.Context, prov llm.Provider, maxTokens int, prompt string) (map[string]string, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
@@ -412,7 +410,7 @@ func callIntelPurposeModel(ctx context.Context, prov llm.Provider, prompt string
 		req := llm.CompletionRequest{
 			System:    []string{intelPurposePrompt},
 			Messages:  []llm.Message{llm.UserText(prompt)},
-			MaxTokens: intelPurposeMaxTokens,
+			MaxTokens: maxTokens, // 跟随任务/全局 LLM 配置，0=不发送上限
 			Thinking:  "disabled",
 		}
 		msg, _, _, err := prov.Complete(callCtx, req)

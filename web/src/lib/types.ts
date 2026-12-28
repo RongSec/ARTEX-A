@@ -590,6 +590,57 @@ export interface TaskScopeRow {
   /** 审批状态：只有 approved 进入 egress allowlist 与覆盖度分母。 */
   state?: "approved" | "pending" | "rejected" | string;
   reason?: string;
+  /** 人工仅批准精确值时 true：不再按 standard 扩根域 /24。 */
+  exact_only?: boolean;
+}
+
+/** 范围扩张审批事件（审批/澄清 → 范围扩张）。 */
+export interface ScopeExpansionRequest {
+  id: number;
+  task_id: number;
+  scope_id: number;
+  artifact_id?: number | null;
+  artifact_name?: string;
+  intent_id?: number | null;
+  intent_summary?: string;
+  kind: string;
+  candidate: string;
+  port: number;
+  evidence?: string;
+  reason?: string;
+  policy: string;
+  suggestion: string;
+  state: "pending" | "approved" | "rejected" | string;
+  approval_mode?: "" | "suggested" | "exact" | string;
+  decision_note?: string;
+  decided_at?: string | null;
+  audit_state?: "" | "pending" | "running" | "done" | "failed" | "skipped" | string;
+  audit_decision?: "" | "approve" | "approve_exact" | "reject" | "ask_human" | string;
+  audit_reason?: string;
+  audit_model?: string;
+  audit_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  scope?: TaskScopeRow;
+}
+
+// 范围扩张 AI 审计配置（独立开关；standard/strict 的 pending 都先经模型审计）。
+export interface ScopeAuditConfig {
+  enabled: boolean;
+  profile_id: number; // 0 = 跟随激活/默认配置
+  prompt: string; // GET 未自定义时后端回填内置模板 + 输出协议
+  timeout_seconds: number; // 整体超时（秒）
+  idle_timeout_seconds: number; // 无响应超时（秒）
+  is_default?: boolean;
+  default_prompt?: string;
+}
+
+export interface ScopeExpansionList {
+  items: ScopeExpansionRequest[];
+  total: number;
+  page: number;
+  page_size: number;
+  pending_count: number;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
@@ -2230,7 +2281,7 @@ export interface ReportGenerateInput {
   finding_ids?: number[];
   template_id?: number;
   locale?: string;
-  format?: "docx" | "md" | "html" | "pdf";
+  format?: "docx" | "md" | "html";
 }
 
 // ReportTree 是 R6 报告归档页的「项目→任务→报告」树（GET /api/reports/tree）。
@@ -2262,12 +2313,6 @@ export interface ReportTree {
   orphans: ReportTreeTask[];
 }
 
-// V9-RPT2：PDF 保真预览能力（GET /api/preview/capability）。
-export interface PreviewCapability {
-  pdf: boolean;
-  engine: "libreoffice" | "none" | string;
-  version: string;
-}
 
 // 批量删除/重新生成的逐条失败原因。
 export interface ReportBatchFailure {
@@ -2781,4 +2826,10 @@ export interface LLMMetrics {
   by_model: LLMModelMetrics[];
   top_errors: LLMErrorBucket[];
   series: LLMTimePoint[];
+}
+
+export interface PlatformSecurityConfig {
+  enabled: boolean;
+  entrance_path: string;
+  fingerprint_protection?: boolean;
 }

@@ -92,7 +92,7 @@ type detectRule struct {
 	severity string
 	reason   string
 	re       *regexp.Regexp
-	match    func(string) string // 复杂语义规则（如 pip 参数解析）优先于整段正则
+	match    func(cmd, cwd string) string // 复杂语义规则（如 pip 参数解析）优先于整段正则
 }
 
 // 规则表。全部走不区分大小写；命令里用 && 与 ; 串联的"下载+执行"链也要抓。
@@ -170,16 +170,28 @@ var detectRules = []detectRule{
 
 const matchTruncate = 200
 
-// Scan 对一条 shell 命令做高危执行模式检测。
-// 纯函数：不做任何 I/O、不依赖环境；命中按规则表顺序返回（调用方可用 Report.Top 取最高危）。
+// Scan 对一条 shell 命令做高危执行模式检测（无 cwd 上下文，-r requirements.txt
+// 因无法读取文件而保持失败关闭）。纯函数：不做任何 I/O、不依赖环境。
 func Scan(cmd string) Report {
+	return scanWithDir(cmd, "")
+}
+
+// ScanShell 与 Scan 相同，但带命令实际工作目录（guard 从 Bash/agent 上下文传入），
+// 用于读取 `pip install -r requirements.txt` 的内容判定来源是否可信；同时对
+// 纯文本记录类 heredoc / echo 做豁免，避免把证据文本当执行命令。
+func ScanShell(cmd, cwd string) Report {
+	return scanWithDir(cmd, cwd)
+}
+
+func scanWithDir(cmd, cwd string) Report {
+	scanCmd := commandForScan(cmd)
 	var out Report
 	for _, r := range detectRules {
 		var m string
 		if r.match != nil {
-			m = r.match(cmd)
+			m = r.match(scanCmd, cwd)
 		} else if r.re != nil {
-			m = r.re.FindString(cmd)
+			m = r.re.FindString(scanCmd)
 		}
 		if m != "" {
 			if len(m) > matchTruncate {

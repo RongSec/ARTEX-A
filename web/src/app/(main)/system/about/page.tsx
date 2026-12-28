@@ -86,9 +86,9 @@ export default function AboutPage() {
   React.useEffect(() => {
     // health 无需鉴权；update/check 需要 token，走 api 封装（内部带 Authorization），
     // 拿不到就干脆不显示平台徽标，不留一个「—」占位。
-    void fetch("/api/health")
-      .then((r) => r.json())
-      .then((d: { version?: string }) => {
+    void api
+      .health()
+      .then((d) => {
         if (d?.version) setVersion(d.version);
       })
       .catch(() => {});
@@ -105,7 +105,7 @@ export default function AboutPage() {
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="text-xl">ARTEX-A</CardTitle>
+            <CardTitle className="text-xl">工作台</CardTitle>
             {version && <Badge variant="secondary">{version}</Badge>}
             {os && <Badge variant="outline">{os}</Badge>}
             <Badge variant="outline">Docker 部署</Badge>
@@ -124,7 +124,7 @@ export default function AboutPage() {
           </div>
           <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1">
-              <GitBranchIcon className="size-3.5" /> 演进自 ARTEX / Pojun 系列
+              <GitBranchIcon className="size-3.5" /> 多智能体协同的授权测试流程
             </span>
             <span className="inline-flex items-center gap-1">
               <ShieldCheckIcon className="size-3.5" /> 仅供授权测试
@@ -202,7 +202,7 @@ export default function AboutPage() {
           <Separator className="my-2" />
           <div>
             许可见仓库 LICENSE；本项目在其基础上做面向实战交付的工程化改造（项目-任务两级、
-            阅读者与裁判、审批澄清、报告中心、工具底座分层等），差异清单见 README「与上游 ARTEX 的差异」。
+            阅读者与裁判、审批澄清、报告中心、工具底座分层等），差异清单见 README「与上游项目的差异」。
           </div>
         </CardContent>
       </Card>

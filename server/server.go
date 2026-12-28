@@ -67,6 +67,9 @@ type Server struct {
 	concMu sync.Mutex
 
 	cfgMu sync.Mutex
+	// 平台自身安全：页面伪装/安全入口（去指纹为默认行为，无开关）。
+	secMu  sync.RWMutex
+	secCfg platformSecurityConfig
 	// storageStats 缓存：/api/storage/stats 需要递归遍历 data/（40GB+ 工作区与
 	// 快照），实测单次可达 20-100s。后台温缓存，接口命中缓存即时返回。
 	storageStatsMu   sync.Mutex
@@ -150,16 +153,6 @@ type Server struct {
 	// 生命周期/API/表结构零改动。见 reportgen.go。
 	reportRenderer ReportRenderer
 
-	// V9-RPT2：docx 保真预览（LibreOffice → PDF）的能力探测缓存与测试缝。
-	// pdfProbe/pdfConvert/pdfWarmup 仅测试注入（nil = 真实执行），见 preview_pdf.go。
-	pdfCapMu   sync.Mutex
-	pdfCapAt   time.Time
-	pdfCap     previewCapability
-	pdfLocks   sync.Map
-	pdfProbe   func() previewCapability
-	pdfConvert func(ctx context.Context, sofficePath, docxPath, outPDF string) convertResult
-	pdfWarmup  func(ctx context.Context, sofficePath string) error
-
 	// 试判（POST /api/intercept/judge/test）的 per-token 限流器：进程内存、
 	// 重启清零。sync.Once 惰性初始化，保证 &Server{} 直构的测试也能用。见
 	// intercept_preview.go。
@@ -214,6 +207,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	if m != nil && m.pg != nil {
+		s.loadPlatformSecurity()
 		go s.storageStatsWarmer()
 	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
@@ -360,6 +354,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer()  // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	s.wireInterceptClarifier() // V13-CLARIFY:pending→人工 之间的「问规划者」澄清分支
+	s.startScopeAuditWorker()  // 范围扩张 AI 审计队列（独立开关；standard/strict 的 pending 都走这里）
 	// 澄清并发闸门（2026-12-07）：默认 1（串行，避免并发把网关压满、把澄清预算吃光）。
 	if v, ok, err := s.m.pg.GetSetting("intercept_clarify_concurrency"); err == nil && ok {
 		if n, e := strconv.Atoi(v); e == nil {
@@ -795,7 +790,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+	mux.HandleFunc("GET /api/auth/account", s.authAccount)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
+	mux.HandleFunc("POST /api/auth/change-username", s.authChangeUsername)
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -827,6 +824,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/artifacts", s.taskArtifactsList)
 	mux.HandleFunc("POST /api/tasks/{id}/artifacts", s.taskArtifactsCreate)
 	mux.HandleFunc("POST /api/tasks/{id}/artifacts/upload", s.taskArtifactUpload)
+	mux.HandleFunc("PATCH /api/tasks/{id}/artifacts/{aid}", s.taskArtifactPatch)
+	mux.HandleFunc("POST /api/tasks/{id}/artifacts/{aid}/supply", s.taskArtifactSupply)
 	mux.HandleFunc("DELETE /api/tasks/{id}/artifacts/{aid}", s.taskArtifactsDelete)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("GET /api/tasks/{id}/overview", s.taskOverview)
@@ -896,6 +895,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/scope/{sid}/approve", s.taskScopeApprove)
 	mux.HandleFunc("POST /api/tasks/{id}/scope/{sid}/reject", s.taskScopeReject)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
+	// 范围扩张审批路线（独立于规则/判官与澄清；仅人工授权边界扩张）。
+	mux.HandleFunc("GET /api/scope-expansions", s.scopeExpansionList)
+	mux.HandleFunc("POST /api/scope-expansions/{id}/decide", s.scopeExpansionDecide)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // 目标管理:修改目标(复活任务)
@@ -1022,6 +1024,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/system/host-tools", s.hostToolsStatus)
 	mux.HandleFunc("POST /api/system/host-tools/install", s.hostToolsInstall)
 	mux.HandleFunc("GET /api/system/host-tools/install/{id}", s.hostToolsInstallStatus)
+	mux.HandleFunc("GET /api/system/security", s.systemSecurityGet)
+	mux.HandleFunc("PUT /api/system/security", s.systemSecuritySet)
 	mux.HandleFunc("POST /api/system/restart", s.systemRestart)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
@@ -1166,6 +1170,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/clarify-prompt", s.clarifyPromptSet)
 	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
+	mux.HandleFunc("GET /api/intercept/scope-audit", s.interceptGetScopeAuditConfig)
+	mux.HandleFunc("PUT /api/intercept/scope-audit", s.interceptSetScopeAuditConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
 	// 试判：只计算三层判定，不执行命令、不写 intercept_pending/audit_events。
 	mux.HandleFunc("POST /api/intercept/judge/test", s.interceptJudgeTest)
@@ -1225,8 +1231,6 @@ func (s *Server) Handler() http.Handler {
 	// R6 报告归档中心：项目→任务树 / 报告内嵌预览 / 多选打包下载。
 	mux.HandleFunc("GET /api/reports/tree", s.reportsTree)
 	mux.HandleFunc("GET /api/reports/{id}/preview", s.reportPreview)
-	mux.HandleFunc("GET /api/reports/{id}/preview.pdf", s.reportPreviewPDF)
-	mux.HandleFunc("GET /api/preview/capability", s.previewCapabilityGet)
 	mux.HandleFunc("POST /api/reports/download-batch", s.reportsDownloadBatch)
 	mux.HandleFunc("POST /api/reports/delete-batch", s.reportsDeleteBatch)
 	mux.HandleFunc("POST /api/reports/regenerate-batch", s.reportsRegenerateBatch)
@@ -1254,13 +1258,20 @@ func (s *Server) Handler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
-	return root
+	return s.securityGate(root)
 }
 
 // --- handlers ---
 
+// health is intentionally minimal for unauthenticated callers: no product,
+// service or version fingerprint. Authenticated UI calls still receive the
+// version so the about page / header badge keep working.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	out := map[string]any{"ok": true, "status": "ok"}
+	if tok := extractToken(r); tok != "" && verifyJWT(tok, s.currentJWTKey()) {
+		out["version"] = BuildVersion
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {

@@ -85,6 +85,15 @@ func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.
 	return context.WithValue(ctx, reviewContextKey{}, env)
 }
 
+// WorkingDirFromContext 返回当前工具执行的工作目录（若已由 agent 运行时绑定）。
+// 用于需要做文件内容判定的安全检查（如读取 pip requirements.txt 列表）。
+func WorkingDirFromContext(ctx context.Context) string {
+	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
+		return env.workingDir
+	}
+	return ""
+}
+
 func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessage) (ReviewInput, error) {
 	if !json.Valid(arguments) {
 		return ReviewInput{}, fmt.Errorf("工具参数不是有效 JSON")

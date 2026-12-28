@@ -33,7 +33,7 @@ export function AccountSwitcher({
 
   function handleLogout() {
     auth.clearToken();
-    window.location.href = "/login";
+    window.location.href = auth.loginPath();
   }
 
   if (!activeUser) {
@@ -80,7 +80,7 @@ export function AccountSwitcher({
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={() => setPwOpen(true)}>
             <KeyRound />
-            修改密码
+            账号与密码
           </DropdownMenuItem>
           <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
             <LogOut />

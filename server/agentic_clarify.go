@@ -71,7 +71,7 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 	if profileID == 0 {
 		return intercept.ClarifyResult{}, false
 	}
-	prov, _, ok := s.providerForProfile(profileID)
+	prov, cfg, ok := s.providerForProfile(profileID)
 	if !ok {
 		return intercept.ClarifyResult{}, false
 	}
@@ -96,6 +96,7 @@ func (s *Server) agenticClarify(ctx context.Context, pendingID int64, taskID, to
 		Provider:    prov,
 		Executor:    exec,
 		MaxRounds:   6,
+		MaxTokens:   cfg.MaxTokens,
 		IdleTimeout: time.Duration(s.m.interceptor.ClarifyIdleTimeoutSeconds()) * time.Second,
 		Trace: func(round int, kind, text string) {
 			if len(trace) >= 40 {

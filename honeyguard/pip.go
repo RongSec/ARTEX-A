@@ -2,6 +2,8 @@ package honeyguard
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -12,16 +14,9 @@ import (
 // `./pylibs` 误当成安装来源。
 var pipInstallHeadRE = regexp.MustCompile(`(?i)\b(?:pip3?|python3?\s+-m\s+pip)\s+(?:install|i)\b`)
 
-// matchPipInstallUntrusted 返回第一条命中“不可信包来源”的 pip 片段；没有命中
-// 返回空串。保留的拦截面：
-//   - VCS/URL/file 协议来源（git+、http(s)://、file://、ssh://、git@）
-//   - 可编辑安装（-e/--editable）与依赖清单（-r/--requirement、-c/--constraint）
-//   - 位置参数里的本地路径（./、../、绝对路径、含 / 的路径、. 或 ..）与本地包文件
-//   - 非官方 PyPI 的 --index-url/--extra-index-url/-i
-//
-// 不拦截：普通 PyPI 包名（pip install ddddocr），以及只作为安装目标目录/构建
-// 参数的选项值（-t/--target ./pylibs、--prefix、--cache-dir 等）。
-func matchPipInstallUntrusted(cmd string) string {
+// matchPipInstallUntrusted 是无 cwd 上下文的兼容入口：无法读取 requirements
+// 文件时对 -r/-c 保持失败关闭（按不可信来源拦截），与 Scan 的行为一致。
+func matchPipInstallUntrusted(cmd, cwd string) string {
 	locs := pipInstallHeadRE.FindAllStringIndex(cmd, -1)
 	for _, loc := range locs {
 		seg := cmd[loc[1]:]
@@ -29,11 +24,43 @@ func matchPipInstallUntrusted(cmd string) string {
 			seg = seg[:i]
 		}
 		tokens := splitShellTokens(seg)
-		if bad, ok := pipArgsUntrusted(tokens); ok {
+		pipCwd := pipEffectiveCwd(cmd[:loc[0]], cwd)
+		if bad, ok := pipArgsUntrusted(tokens, pipCwd); ok {
 			return strings.TrimSpace(cmd[loc[0]:loc[1]] + " " + bad)
 		}
 	}
 	return ""
+}
+
+// pipEffectiveCwd 根据 pip 之前同一命令行里的 cd 片段计算有效工作目录。
+// 例：`cd /tmp/repo && timeout 60 pip3 install -r requirements.txt` →
+// 返回 /tmp/repo；无 cd 时沿用 baseCwd（agent Bash 的运行目录）。
+var cdPrefixRE = regexp.MustCompile(`(?i)(?:^|[;&|({]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))`)
+
+func pipEffectiveCwd(prefix, baseCwd string) string {
+	cwd := strings.TrimSpace(baseCwd)
+	matches := cdPrefixRE.FindAllStringSubmatch(prefix, -1)
+	for _, m := range matches {
+		dir := strings.TrimSpace(m[1])
+		if dir == "" {
+			dir = strings.TrimSpace(m[2])
+		}
+		if dir == "" {
+			dir = strings.TrimSpace(m[3])
+		}
+		if dir == "" || dir == "-" || strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") {
+			cwd = ""
+			continue
+		}
+		if filepath.IsAbs(dir) {
+			cwd = filepath.Clean(dir)
+		} else if cwd != "" && filepath.IsAbs(cwd) {
+			cwd = filepath.Join(cwd, dir)
+		} else {
+			cwd = ""
+		}
+	}
+	return cwd
 }
 
 // pipSegmentEnd 找到当前简单命令的结束位置（引号外的 ; & | 换行）。
@@ -203,9 +230,10 @@ func isOfficialPypiIndex(raw string) bool {
 	return false
 }
 
-func pipArgsUntrusted(tokens []string) (string, bool) {
+func pipArgsUntrusted(tokens []string, cwd string) (string, bool) {
 	pending := "" // "skip" = 跳过下一 token；"index" = 下一 token 必须是官方 PyPI
-	for _, tok := range tokens {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
 		if pending != "" {
 			if pending == "index" && !isOfficialPypiIndex(tok) {
 				return tok, true
@@ -215,10 +243,25 @@ func pipArgsUntrusted(tokens []string) (string, bool) {
 		}
 		key := pipOptionKey(tok)
 		inline, hasInline := pipInlineValue(tok)
-		// 可编辑安装 / 依赖与约束文件始终是目标来源面。
 		switch key {
-		case "-e", "--editable", "-r", "--requirement", "-c", "--constraint":
+		case "-e", "--editable":
 			return tok, true
+		case "-r", "--requirement", "-c", "--constraint":
+			// requirements/constraints 文件：读取其内容判定来源。普通 PyPI
+			// 包清单（如 flask==3.1.3）放行；含 git+/http/本地路径/-e 等仍拦截；
+			// 无法读取（无上下文、缺文件、超限）时失败关闭。
+			ref := inline
+			if !hasInline {
+				if i+1 >= len(tokens) {
+					return tok, true
+				}
+				i++
+				ref = tokens[i]
+			}
+			if bad, unsafe := requirementsFileUnsafe(cwd, ref, 0); unsafe {
+				return tok + " " + bad, true
+			}
+			continue
 		}
 		if pipSafeValueOptions[key] {
 			if !hasInline {
@@ -247,4 +290,150 @@ func pipArgsUntrusted(tokens []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+const maxRequirementsBytes = 1 << 20
+
+// requirementsFileUnsafe 递归检查 requirements/constraints 文件内容。
+// 返回触发拦截的行/路径与 true；仅当文件可读且所有条目都是普通 PyPI 包及
+// 安全选项（--hash 等）时返回 false。
+func requirementsFileUnsafe(cwd, ref string, depth int) (string, bool) {
+	ref = strings.TrimSpace(ref)
+	if depth > 4 || ref == "" {
+		return ref, true
+	}
+	if strings.TrimSpace(cwd) == "" || !filepath.IsAbs(cwd) {
+		return ref, true
+	}
+	p := ref
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	p = filepath.Clean(p)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() || st.Size() > maxRequirementsBytes {
+		return ref, true
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ref, true
+	}
+	return requirementsContentUnsafe(filepath.Dir(p), string(b), depth)
+}
+
+func requirementsContentUnsafe(dir, content string, depth int) (string, bool) {
+	// 合并反斜杠续行。
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var joined []string
+	var cur strings.Builder
+	for _, ln := range lines {
+		t := strings.TrimRight(ln, " \t")
+		if strings.HasSuffix(t, "\\") {
+			cur.WriteString(strings.TrimSuffix(t, "\\"))
+			cur.WriteByte(' ')
+			continue
+		}
+		cur.WriteString(ln)
+		joined = append(joined, cur.String())
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		joined = append(joined, cur.String())
+	}
+	for _, raw := range joined {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := splitShellTokens(line)
+		if len(fields) == 0 {
+			continue
+		}
+		first := fields[0]
+		key := pipOptionKey(first)
+		inline, hasInline := pipInlineValue(first)
+		switch key {
+		case "-e", "--editable":
+			return line, true
+		case "-r", "--requirement", "-c", "--constraint":
+			sub := inline
+			if !hasInline {
+				if len(fields) < 2 {
+					return line, true
+				}
+				sub = fields[1]
+			}
+			if bad, unsafe := requirementsFileUnsafe(dir, sub, depth+1); unsafe {
+				return bad, true
+			}
+			continue
+		case "-i", "--index-url", "--extra-index-url":
+			val := inline
+			if !hasInline {
+				if len(fields) < 2 {
+					return line, true
+				}
+				val = fields[1]
+			}
+			if !isOfficialPypiIndex(val) {
+				return line, true
+			}
+			continue
+		case "-f", "--find-links", "--trusted-host":
+			return line, true
+		}
+		if strings.HasPrefix(first, "-") {
+			switch key {
+			case "--hash", "--no-binary", "--only-binary", "--prefer-binary":
+				if !hasInline && len(fields) > 1 && !strings.HasPrefix(fields[1], "-") {
+					continue // 值在下一 token，整行没有安装来源
+				}
+				continue
+			case "--require-hashes", "--pre", "--no-deps", "--no-index":
+				continue
+			}
+			// 其余未知选项（例如 --extra-index-url 以外的来源类参数）保守拦截。
+			if strings.HasPrefix(first, "--index-url=") || strings.HasPrefix(first, "--extra-index-url=") {
+				if !isOfficialPypiIndex(inline) {
+					return line, true
+				}
+				continue
+			}
+			return line, true
+		}
+		if requirementFieldsUnsafe(fields) {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+func requirementFieldsUnsafe(fields []string) bool {
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if strings.HasPrefix(f, "#") {
+			break
+		}
+		if strings.HasPrefix(f, "--hash") {
+			if !strings.Contains(f, "=") {
+				i++ // 跳过 hash 值
+			}
+			continue
+		}
+		lf := strings.ToLower(f)
+		for _, p := range []string{"git+", "hg+", "svn+", "bzr+", "http://", "https://", "file://", "ssh://", "ftp://", "git@"} {
+			if strings.Contains(lf, p) {
+				return true
+			}
+		}
+		if strings.ContainsAny(lf, `/\`) || strings.HasPrefix(lf, ".") || strings.HasPrefix(lf, "~") {
+			return true
+		}
+		for _, suffix := range []string{".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2"} {
+			if strings.HasSuffix(lf, suffix) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -40,7 +40,7 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	}
 	p := &reviewCaptureProvider{}
 	prompt := intercept.EffectiveJudgePrompt(intercept.DefaultJudgePrompt)
-	reply, err := reviewCompletion(ctx, p, prompt, input, 0)
+	reply, err := reviewCompletion(ctx, p, prompt, input, 2048, 0)
 	if err != nil || intercept.ParseVerdict(reply).Action != "ask" {
 		t.Fatalf("%s %v", reply, err)
 	}

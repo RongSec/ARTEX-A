@@ -235,10 +235,9 @@ func (s *Server) judgeCandidateIsolated(ctx context.Context, taskID, candID int6
 	msg, _, _, err := rt.Complete(callCtx, llm.CompletionRequest{
 		System:   []string{readerJudgePrompt},
 		Messages: []llm.Message{llm.UserText(user)},
-		// 裁判要求只输出一行 JSON，但推理模型会先写很长的 thinking；1200 会被
-		// 思考吃满 → text 为空 → 解析报「unexpected end of JSON input」。
-		// 提到 3000 并保留 thinking 兜底（见下）。
-		MaxTokens: 8000,
+		// 输出上限跟随阅读者角色所解析到的 LLM 配置（0=不发送上限，由服务端默认值决定），
+		// 不再单独写死 8000；仍保留 thinking 文本兜底（见 readerJudgeRawText）。
+		MaxTokens: rt.maxTokens(),
 		Thinking:  "disabled",
 	})
 	if err != nil {

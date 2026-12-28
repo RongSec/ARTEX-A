@@ -3,11 +3,10 @@
 // 报告归档（V9-UI：并入 /system/report 的第二区块）：左侧「项目 → 任务 →
 // 报告」树，右侧内嵌预览，多选导出 / 重新生成 / 删除。
 //
-// 后端：GET /api/reports/tree（status/q 过滤）、GET /api/reports/{id}/preview.pdf
-// （docx→PDF 保真预览；无 LibreOffice 时回退 HTML 近似预览）、
-// POST /api/reports/download-batch（zip，含同目录 PDF）、
+// 后端：GET /api/reports/tree（status/q 过滤）、GET /api/reports/{id}/docx
+// （浏览器内 docx-preview 渲染）、POST /api/reports/download-batch（zip）、
 // POST /api/reports/delete-batch、POST /api/reports/regenerate-batch。
-// 预览走 fetch+blob（iframe 带不了 JWT 头）。
+// 预览走 fetch+blob（docx 字节交给 DocxCanvas，不依赖服务端 Office）。
 
 // TASK_OFFSET：无报告任务在勾选集合里的伪 id（真实报告 id 远小于 1e9）。
 // 全选删除报告后，任务条目仍可勾选 →「重新生成」按任务 findings 建新 job。
@@ -46,7 +45,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
-import type { PreviewCapability, ReportJob, ReportTree, ReportTreeProject, ReportTreeTask } from "@/lib/types";
+import type { ReportJob, ReportTree, ReportTreeProject, ReportTreeTask } from "@/lib/types";
 
 const STATUS_OPTIONS = [
   { v: "", label: "全部状态" },
@@ -68,21 +67,15 @@ export function ReportArchiveSection() {
   const [previewId, setPreviewId] = React.useState<number | null>(null);
   const [preview, setPreview] = React.useState<{
     id: number;
-    url: string | null;
-    // V9-DOCXJS：PDF 失败时的浏览器渲染回退，直接持有 docx 字节。
-    docx: Blob | null;
+    docx: Blob;
     report: ReportJob;
-    fidelity: "exact" | "approximate";
-    kind: "pdf" | "docx";
   } | null>(null);
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [previewErr, setPreviewErr] = React.useState("");
-  const [capability, setCapability] = React.useState<PreviewCapability | null>(null);
   const [downloading, setDownloading] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [regenerating, setRegenerating] = React.useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
-  const previewUrlRef = React.useRef<string | null>(null);
   const previewAbortRef = React.useRef<AbortController | null>(null);
   const mountedRef = React.useRef(true);
 
@@ -91,14 +84,6 @@ export function ReportArchiveSection() {
     return () => {
       mountedRef.current = false;
     };
-  }, []);
-
-  // PDF 保真预览能力（LibreOffice 是否安装），决定徽标文案。
-  React.useEffect(() => {
-    api
-      .previewCapability()
-      .then(setCapability)
-      .catch(() => setCapability({ pdf: false, engine: "none", version: "" }));
   }, []);
 
   // 搜索防抖 300ms。
@@ -124,9 +109,7 @@ export function ReportArchiveSection() {
     void load();
   }, [load]);
 
-  // 预览：优先 PDF（docx 经 LibreOffice 转换）；失败时拉同一份 docx 交给
-  // DocxCanvas 在浏览器内渲染（V9-DOCXJS，无 Office 依赖）。fetch blob（带
-  // JWT），PDF 走 URL.createObjectURL 给 iframe。
+  // 预览：拉 docx 字节交给 DocxCanvas 在浏览器内渲染（不再走服务端 PDF 转换）。
   React.useEffect(() => {
     if (previewId == null) {
       setPreview(null);
@@ -147,58 +130,23 @@ export function ReportArchiveSection() {
     setPreviewBusy(true);
     setPreviewErr("");
     const report = findReport(tree, previewId) ?? fallbackReport(previewId);
-    const applyPDF = (blob: Blob, fidelity: "exact" | "approximate") => {
-      if (ac.signal.aborted || !mountedRef.current) return;
-      const url = URL.createObjectURL(blob);
-      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = url;
-      setPreview({ id: previewId, url, docx: null, report, fidelity, kind: "pdf" });
-    };
-    const applyDocx = (blob: Blob) => {
-      if (ac.signal.aborted || !mountedRef.current) return;
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current);
-        previewUrlRef.current = null;
-      }
-      setPreview({ id: previewId, url: null, docx: blob, report, fidelity: "approximate", kind: "docx" });
-    };
-    const loadDocx = async (reason?: string) => {
-      try {
-        const blob = await api.reportDocxBlob(previewId, ac.signal);
-        applyDocx(blob);
-        if (reason) toast.warning(`${reason}，已回退浏览器内 docx 渲染`, { duration: 6000 });
-      } catch (e2) {
-        if ((e2 as Error)?.name === "AbortError") return;
-        if (mountedRef.current) setPreviewErr((e2 as Error).message);
-      } finally {
-        if (!ac.signal.aborted && mountedRef.current) setPreviewBusy(false);
-      }
-    };
-    // 能力明确为 false 时不发注定 502 的请求，直接浏览器渲染。
-    if (capability?.pdf === false) {
-      void loadDocx();
-      return () => ac.abort();
-    }
     api
-      .reportPreviewPDFBlob(previewId, ac.signal)
-      .then(({ blob, fidelity }) => {
-        applyPDF(blob, fidelity);
-        if (!ac.signal.aborted && mountedRef.current) setPreviewBusy(false);
+      .reportDocxBlob(previewId, ac.signal)
+      .then((blob) => {
+        if (ac.signal.aborted || !mountedRef.current) return;
+        setPreview({ id: previewId, docx: blob, report });
+        setPreviewBusy(false);
       })
-      .catch(async (e) => {
+      .catch((e) => {
         if ((e as Error)?.name === "AbortError") return;
-        await loadDocx(`PDF 预览不可用：${(e as Error).message}`);
+        if (mountedRef.current) {
+          setPreviewErr((e as Error).message);
+          setPreviewBusy(false);
+        }
       });
     return () => ac.abort();
     // tree 变化（刷新）时重取同一份报告，保持预览最新。
-  }, [previewId, tree, capability?.pdf]);
-
-  React.useEffect(
-    () => () => {
-      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-    },
-    [],
-  );
+  }, [previewId, tree]);
 
   const allIDs = React.useMemo(() => {
     const ids: number[] = [];
@@ -374,19 +322,8 @@ export function ReportArchiveSection() {
                     警告
                   </Badge>
                 )}
-                <Badge
-                  variant="outline"
-                  className={
-                    preview.kind === "pdf" && preview.fidelity === "exact"
-                      ? "border-emerald-500 text-emerald-600"
-                      : "border-amber-400 text-amber-600"
-                  }
-                >
-                  {preview.kind === "pdf"
-                    ? preview.fidelity === "exact"
-                      ? "PDF 与 docx 一致"
-                      : "PDF 近似"
-                    : "浏览器渲染"}
+                <Badge variant="outline" className="border-amber-400 text-amber-600">
+                  浏览器渲染
                 </Badge>
                 <Button
                   variant="outline"
@@ -465,9 +402,6 @@ export function ReportArchiveSection() {
                   <Spinner className="size-3" /> 重新生成中，完成后自动刷新…
                 </span>
               )}
-              {capability && !capability.pdf && (
-                <span className="ml-2 text-amber-600">未检测到 LibreOffice，预览改用浏览器内 docx 渲染</span>
-              )}
             </div>
             <div className="flex items-center gap-2">
               <Button variant="outline" size="sm" onClick={() => void downloadSelected()} disabled={downloading || checked.size === 0}>
@@ -511,17 +445,11 @@ export function ReportArchiveSection() {
                   <Spinner />
                 </div>
               ) : preview ? (
-                preview.kind === "pdf" && preview.url ? (
-                  // PDF 由服务端生成（自有产物），直接交浏览器内置阅读器；
-                  // 加 sandbox 会挡住 PDF viewer，故此处不沙箱。
-                  <iframe title={`报告预览 #${preview.id}`} src={preview.url} className="size-full" />
-                ) : preview.docx ? (
-                  // V9-DOCXJS：浏览器内 docx 渲染（>20MB 时组件内提示改用 PDF）。
-                  <DocxCanvas
-                    source={preview.docx}
-                    onError={(e) => toast.error(`浏览器渲染 docx 失败：${e.message}`)}
-                  />
-                ) : null
+                // 浏览器内 docx 渲染（docx-preview 纯前端解析）。
+                <DocxCanvas
+                  source={preview.docx}
+                  onError={(e) => toast.error(`浏览器渲染 docx 失败：${e.message}`)}
+                />
               ) : null}
             </div>
           </CardContent>
@@ -534,7 +462,7 @@ export function ReportArchiveSection() {
           <AlertDialogHeader>
             <AlertDialogTitle>删除 {checked.size} 份报告？</AlertDialogTitle>
             <AlertDialogDescription>
-              将同时删除报告记录与磁盘文件（docx/pdf），此操作不可撤销。
+              将同时删除报告记录与磁盘文件，此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

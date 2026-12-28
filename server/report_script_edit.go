@@ -202,7 +202,7 @@ func (s *Server) reportTemplateChatScript(w http.ResponseWriter, r *http.Request
 		writeErr(w, 503, "尚未配置可用的 LLM（请先在 LLM 配置里激活一个模型）")
 		return
 	}
-	prov, model, ok2 := s.providerForProfile(profileID)
+	prov, cfg, ok2 := s.providerForProfile(profileID)
 	if !ok2 {
 		writeErr(w, 503, "LLM provider 构建失败")
 		return
@@ -212,8 +212,8 @@ func (s *Server) reportTemplateChatScript(w http.ResponseWriter, r *http.Request
 	ctx = llmrecWorker(ctx, "report-script")
 	sys := tplScriptChatPrompt
 	user := "【当前脚本】\n```python\n" + current + "\n```\n\n【修改要求】\n" + msg
-	// 脚本改写是长输出：37KB 脚本约 13k tokens，必须给足上限。
-	text, err := streamCollectTextMax(ctx, prov, sys, user, 32768)
+	// 输出上限跟随所选 LLM 配置（0=不发送上限，由服务端默认值决定），不再单独写死 32768。
+	text, err := streamCollectTextMax(ctx, prov, sys, user, cfg.MaxTokens)
 	if err != nil {
 		writeErr(w, 502, "模型调用失败: "+err.Error())
 		return
@@ -245,11 +245,12 @@ func (s *Server) reportTemplateChatScript(w http.ResponseWriter, r *http.Request
 			note = note[:400]
 		}
 	}
-	writeJSON(w, 200, map[string]any{"content": next, "model": model, "note": note})
+	writeJSON(w, 200, map[string]any{"content": next, "model": cfg.Model, "note": note})
 }
 
 // POST /api/report-templates/{id}/script/preview  body {task_id?, script?}
-// 用（未保存的）脚本 + 指定任务数据渲染 docx → PDF 回传（application/pdf）。
+// 用（未保存的）脚本 + 指定任务数据渲染 docx 回传（application/vnd.openxmlformats-officedocument.wordprocessingml.document），
+// 由前端浏览器内渲染（不再经 LibreOffice 转 PDF）。
 func (s *Server) reportTemplatePreviewScript(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.loadTemplateForScript(w, r)
 	if !ok {
@@ -299,25 +300,18 @@ func (s *Server) reportTemplatePreviewScript(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	docxPath := filepath.Join(tmpDir, "preview.docx")
-	out, derr := s.renderWithScript(r.Context(), t, taskID, scriptPath, docxPath)
+	_, derr := s.renderWithScript(r.Context(), t, taskID, scriptPath, docxPath)
 	if derr != nil {
 		writeErr(w, 500, "脚本渲染失败: "+derr.Error())
 		return
 	}
-	pdfPath := filepath.Join(tmpDir, "preview.pdf")
-	res := s.convertPDF(context.WithoutCancel(r.Context()), docxPath, pdfPath)
-	_ = out
-	if res.Err != nil {
-		writeErr(w, 500, "PDF 转换不可用: "+res.Err.Error())
+	if fi, serr := os.Stat(docxPath); serr != nil || fi.Size() == 0 {
+		writeErr(w, 500, "docx 未生成")
 		return
 	}
-	if fi, serr := os.Stat(pdfPath); serr != nil || fi.Size() == 0 {
-		writeErr(w, 500, "PDF 未生成（LibreOffice 不可用？）")
-		return
-	}
-	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, pdfPath)
+	http.ServeFile(w, r, docxPath)
 }
 
 // renderWithScript 用指定脚本渲染一份 docx（试渲染与生产共用同一条组装逻辑）。

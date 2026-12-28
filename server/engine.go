@@ -1166,6 +1166,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, err)
 		}
+		// 任务超时收尾兜底取消：若本轮仍已写回产出（fact/finding/asset），关联材料记已消费；
+		// 确实未产出任何内容才回退未消费，避免“已消费”材料卡在 consuming。
+		if aerr := t.Store.SetArtifactsStatusForIntent(intent.ID, settleArtifactStatus("exhausted", wrote), ""); aerr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 超时收尾更新非 Web 材料消费状态失败: %v", name, t.ID, intent.ID, aerr)
+		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
 		return true
@@ -1176,6 +1181,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
 		}
+		// 任务已终止导致取消：已写回产出则记已消费，未产出才回退未消费，避免卡在 consuming。
+		if aerr := t.Store.SetArtifactsStatusForIntent(intent.ID, settleArtifactStatus("stopped", wrote), ""); aerr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 终态停止更新非 Web 材料消费状态失败: %v", name, t.ID, intent.ID, aerr)
+		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
@@ -1185,6 +1194,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, err)
 		}
+		_ = t.Store.SetArtifactsStatusForIntent(intent.ID, "pending", "")
 		log.Printf("[worker %s] task %s 意图 #%d 被终止(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		t.Notify()
@@ -1213,10 +1223,43 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
 		}
 	}
+	// 非 Web 目标材料消费状态：意图完成，或预算/步数耗尽但在收尾阶段确实写回了
+	// fact/finding/asset → 已消费；其余终态（失败/未产出）回退为未消费，避免材料卡在
+	// “消费中”。（r58 验收 #1118 发现：worker 1200s 收尾写回源码审计 fact 与验证
+	// finding 后仍被判 exhausted，导致已消费材料被重置为 pending，规划者反复重派。）
+	if artifactsConsumedAfterRun(state, wrote) {
+		if aerr := t.Store.SetArtifactsStatusForIntent(intent.ID, "consumed", ""); aerr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 标记非 Web 材料已消费失败: %v", name, t.ID, intent.ID, aerr)
+		}
+	} else if aerr := t.Store.SetArtifactsStatusForIntent(intent.ID, "pending", ""); aerr != nil {
+		log.Printf("[worker %s] task %s 意图 #%d 回退非 Web 材料消费状态失败: %v", name, t.ID, intent.ID, aerr)
+	}
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
+}
+
+// artifactsConsumedAfterRun 判断一次 worker run 结束后是否应把非 Web 材料标记为已消费。
+// normal done 必须写回产出；exhausted（例如 1200s 收尾阶段已写回 fact/finding/asset）
+// 与 task 终态停止时同样按“确实写回产出”认定已消费，避免已产出洞察的材料被回退成
+// pending 后重复派发。
+func artifactsConsumedAfterRun(state string, wrote agent.WriteCounts) bool {
+	switch state {
+	case "done", "exhausted", "stopped":
+		return wrote.Total() > 0
+	default:
+		return false
+	}
+}
+
+// settleArtifactStatus 把 run 结束状态 + 写回数量翻译成材料消费状态：
+// 写回产出 → consumed；否则 → pending（避免材料卡在 consuming）。
+func settleArtifactStatus(state string, wrote agent.WriteCounts) string {
+	if artifactsConsumedAfterRun(state, wrote) {
+		return "consumed"
+	}
+	return "pending"
 }
 
 // runDetachedIntent runs one paused intent OUTSIDE the worker pool in its own

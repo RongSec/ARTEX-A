@@ -33,12 +33,13 @@ import (
 
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
-	prov     llm.Provider
-	model    string
-	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown time.Duration // min gap between compactions per task (§7 60s)
-	maxDur   time.Duration // hard cap on one background compaction
+	prov        llm.Provider
+	model       string
+	params      coldParams
+	n, m        int           // minor / major thresholds (§7 N=20, M=8)
+	cooldown    time.Duration // min gap between compactions per task (§7 60s)
+	maxDur      time.Duration // hard cap on one background compaction
+	maxTokensFn func() int    // 输出上限，跟随所选 LLM 配置（nil/0=不发送上限）
 
 	mu      sync.Mutex
 	running map[int64]bool
@@ -68,6 +69,20 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		lastRun:    map[int64]time.Time{},
 		blockFails: map[string]blockFailState{},
 	}
+}
+
+// SetMaxTokens wires a resolver for the compaction output cap; nil/0 sends no cap.
+func (c *Compactor) SetMaxTokens(fn func() int) {
+	if c != nil {
+		c.maxTokensFn = fn
+	}
+}
+
+func (c *Compactor) maxTokens() int {
+	if c != nil && c.maxTokensFn != nil {
+		return c.maxTokensFn()
+	}
+	return 0
 }
 
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
@@ -560,14 +575,13 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 }
 
 // compress runs the §4 body LLM call on one block. Uses the same model/endpoint
-// the agent runs on, but explicitly disables thinking and grants a 4096-token
-// output budget: the old 1500-token cap was fully eaten by reasoning when the
-// profile had reasoning_effort=high, producing an empty body every round.
+// the agent runs on and follows the active LLM profile's max_tokens setting
+// (0 = send no cap, letting the provider default apply).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 4096,
+		MaxTokens: c.maxTokens(),
 		Thinking:  "disabled",
 	}
 	msg, _, _, err := c.prov.Complete(ctx, req)

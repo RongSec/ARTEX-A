@@ -29,6 +29,11 @@ var EgressPolicyForTask func(taskID int64) (guard.ScopeAllowlist, bool, error)
 // sandbox (honeypot_events / scope_violations).
 var EgressAuditHook func(taskID, intentID int64, kind string, meta map[string]any)
 
+// EgressPendingScopeHook returns the pending scope-expansion request covering an
+// attempted host:port, so a blocked request can tell the worker "范围扩张待审批
+// #id，已记录事件，请勿重试" instead of a generic out-of-scope message.
+var EgressPendingScopeHook func(taskID, intentID int64, host string, port int) (requestID int64, suggestion string, ok bool)
+
 // EgressBridgeBinary is the host path of the helper executable that is
 // bind-mounted read-only into the sandbox as /run/artex/egress-bridge.
 var EgressBridgeBinary string
@@ -466,9 +471,21 @@ func (p *EgressProxy) handle(c net.Conn) {
 		if reason == "" {
 			reason = "host_not_in_scope"
 		}
+		pendingID, suggestion := int64(0), ""
+		if EgressPendingScopeHook != nil {
+			if id, sug, ok := EgressPendingScopeHook(p.taskID, p.intentID, host, port); ok && id > 0 {
+				pendingID, suggestion = id, sug
+				reason = fmt.Sprintf("pending_scope_expansion#%d", id)
+			}
+		}
 		p.audit("egress_blocked", host, port, req.Method, reason)
-		body := fmt.Sprintf("egress blocked: %s:%d not in task scope (%s)\n", host, port, reason)
-		_, _ = fmt.Fprintf(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+		var body string
+		if pendingID > 0 {
+			body = fmt.Sprintf("范围扩张待审批 #%d，已记录事件，请勿重试：%s:%d（建议范围：%s）\n", pendingID, host, port, suggestion)
+		} else {
+			body = fmt.Sprintf("egress blocked: %s:%d not in task scope (%s)\n", host, port, reason)
+		}
+		_, _ = fmt.Fprintf(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 		return
 	}
 	p.audit("egress_request", host, port, req.Method, "")

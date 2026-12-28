@@ -119,9 +119,9 @@ func (s *Server) reportTemplateChat(w http.ResponseWriter, r *http.Request) {
 		base = draft
 	}
 
-	prov, _, ok := s.globalProvider()
+	prov, cfg, ok := s.globalProvider()
 	if body.LLMProfileID > 0 {
-		prov, _, ok = s.providerForProfile(body.LLMProfileID)
+		prov, cfg, ok = s.providerForProfile(body.LLMProfileID)
 	}
 	if !ok || prov == nil {
 		writeErr(w, 503, "LLM 未配置：请先配置全局模型或指定 llm_profile_id")
@@ -153,7 +153,7 @@ func (s *Server) reportTemplateChat(w http.ResponseWriter, r *http.Request) {
 	req := llm.CompletionRequest{
 		System:    []string{sys},
 		Messages:  chatMsgs,
-		MaxTokens: 4000,
+		MaxTokens: cfg.MaxTokens, // 跟随所选 LLM 配置，0=不发送上限
 		Thinking:  "disabled", // 确定性 JSON 产出任务，关思考省一半往返
 	}
 	msg, _, usage, callErr := prov.Complete(ctx, req)

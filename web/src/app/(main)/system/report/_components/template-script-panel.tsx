@@ -8,8 +8,8 @@
 //   2. 对话：把「自然语言要求 + 当前脚本（含未保存编辑）」发给
 //      POST .../script/chat → 服务端让 LLM 只回「替换片段」再应用 → 回新脚本；
 //      拿到后**自动试渲染**，立刻能看到这次修改的效果；
-//   3. 预览：POST .../script/preview 用当前（未保存）脚本渲染，服务端临时目录
-//      渲染完即删——预览不保留任何文件；
+//   3. 预览：POST .../script/preview 用当前（未保存）脚本渲染出 docx，服务端
+//      临时目录渲染完即删——预览不保留任何文件；前端用 DocxCanvas 浏览器内渲染；
 //   4. 保存：PUT .../script 写入模板对应 skill 同目录（旧版自动备份
 //      .bak.<时间戳>），之后该模板的报告生成都走这份脚本。
 
@@ -18,6 +18,7 @@ import * as React from "react";
 import { EyeIcon, SaveIcon, SendIcon, SparklesIcon, Undo2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { DocxCanvas } from "@/components/docx-canvas";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
@@ -38,7 +39,7 @@ export function TemplateScriptPanel(props: {
   const [busy, setBusy] = React.useState<"" | "chat" | "preview" | "save">("");
   const [messages, setMessages] = React.useState<ChatMsg[]>([]);
   const [input, setInput] = React.useState("");
-  const [previewUrl, setPreviewUrl] = React.useState("");
+  const [previewBlob, setPreviewBlob] = React.useState<Blob | null>(null);
   const [showScript, setShowScript] = React.useState(false);
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -52,10 +53,7 @@ export function TemplateScriptPanel(props: {
       setContent(r.content);
       setDiskContent(r.content);
       setMessages([]);
-      setPreviewUrl((u) => {
-        if (u) URL.revokeObjectURL(u);
-        return "";
-      });
+      setPreviewBlob(null);
     } catch (e) {
       toast.error("加载脚本失败：" + (e as Error).message);
     } finally {
@@ -81,11 +79,7 @@ export function TemplateScriptPanel(props: {
           script: script ?? content,
           task_id: taskId,
         });
-        const url = URL.createObjectURL(blob);
-        setPreviewUrl((old) => {
-          if (old) URL.revokeObjectURL(old);
-          return url;
-        });
+        setPreviewBlob(blob);
       } catch (e) {
         toast.error("预览失败：" + (e as Error).message);
       } finally {
@@ -196,10 +190,13 @@ export function TemplateScriptPanel(props: {
         )}
       </div>
 
-      {/* 预览 */}
-      <div className="h-56 shrink-0 overflow-hidden rounded-md border">
-        {previewUrl ? (
-          <iframe title="脚本预览" src={previewUrl} className="h-full w-full" />
+      {/* 预览（浏览器内 docx 渲染） */}
+      <div className="h-56 shrink-0 overflow-hidden rounded-md border bg-white">
+        {previewBlob ? (
+          <DocxCanvas
+            source={previewBlob}
+            onError={(e) => toast.error(`浏览器渲染 docx 失败：${e.message}`)}
+          />
         ) : (
           <div className="text-muted-foreground flex h-full items-center justify-center text-xs">
             改完会自动预览，也可点「预览当前脚本」

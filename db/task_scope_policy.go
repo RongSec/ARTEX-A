@@ -468,7 +468,7 @@ WHERE l.task_id=$1 AND l.source IN ('task','manual')`, taskID)
 	rows.Close()
 
 	query := `
-SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0)
+SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0), COALESCE(exact_only,false)
 FROM task_scope
 WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`
 	if !includeAuto {
@@ -481,13 +481,19 @@ WHERE task_id=$1 AND COALESCE(state,'approved')='approved'`
 	for srows.Next() {
 		var kind, domain, netStr, value string
 		var companyID int64
-		if err := srows.Scan(&kind, &domain, &netStr, &value, &companyID); err != nil {
+		var exactOnly bool
+		if err := srows.Scan(&kind, &domain, &netStr, &value, &companyID, &exactOnly); err != nil {
 			srows.Close()
 			return rs, companies, err
 		}
+		rowPolicy := pol
+		if exactOnly {
+			// 人工「仅批准精确值」：该条只按严格策略展开，不再按任务策略扩根域 /24。
+			rowPolicy = ScopeAutoApproveStrict
+		}
 		switch kind {
 		case "root_domain", "subdomain", "domain", "service", "url", "ip", "cidr":
-			rs.AddScope(pol, kind, domain, netStr, value)
+			rs.AddScope(rowPolicy, kind, domain, netStr, value)
 		case "company":
 			if companyID > 0 {
 				companies = append(companies, companyID)
@@ -943,6 +949,12 @@ RETURNING id, COALESCE(state,'approved'), source, COALESCE(reason,'')`, curID, n
 //   - standard/strict：被当前策略展开后的基线覆盖则自动 approved，超基线一律 pending
 //     （不再存在“任意合法申请直接批准”的旧 all 档；已有 approved 行不降级）。
 func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, source, policy string) (TaskScope, error) {
+	return s.AddAgentScopeWithPolicyMeta(taskID, kind, value, reason, source, policy, ScopeExpansionMeta{})
+}
+
+// AddAgentScopeWithPolicyMeta 与 AddAgentScopeWithPolicy 相同，但额外携带范围扩张
+// 事件的证据字段；当结果转为 pending 时同步生成/合并 scope_expansion_requests 记录。
+func (s *AssetStore) AddAgentScopeWithPolicyMeta(taskID int64, kind, value, reason, source, policy string, meta ScopeExpansionMeta) (TaskScope, error) {
 	ts, err := s.buildAgentScope(taskID, kind, value, reason, source)
 	if err != nil {
 		return ts, err
@@ -951,6 +963,11 @@ func (s *AssetStore) AddAgentScopeWithPolicy(taskID int64, kind, value, reason, 
 		stored, err := s.upsertTaskScopeState(ts)
 		if err != nil {
 			return stored, err
+		}
+		if stored.State == ScopeStatePending && stored.Source != "manual" {
+			if err := s.upsertScopeExpansionRequest(stored, meta, policy); err != nil {
+				return stored, err
+			}
 		}
 		if stored.State == ScopeStateApproved {
 			if _, err := s.EnsureScopeTargetAsset(taskID, &stored); err != nil {
@@ -1058,8 +1075,8 @@ func (s *AssetStore) SetTaskScopeState(taskID, scopeID int64, state string) (Tas
 	err := s.db.QueryRow(`
 UPDATE task_scope SET state=$3
 WHERE id=$1 AND task_id=$2 AND state='pending'
-RETURNING id, task_id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), source, state, COALESCE(reason,'')`,
-		scopeID, taskID, state).Scan(&ts.ID, &ts.TaskID, &ts.Kind, &companyID, &ts.Domain, &ts.Net, &ts.Value, &ts.Source, &ts.State, &ts.Reason)
+RETURNING id, task_id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), source, state, COALESCE(reason,''), COALESCE(exact_only,false)`,
+		scopeID, taskID, state).Scan(&ts.ID, &ts.TaskID, &ts.Kind, &companyID, &ts.Domain, &ts.Net, &ts.Value, &ts.Source, &ts.State, &ts.Reason, &ts.ExactOnly)
 	if err == sql.ErrNoRows {
 		return TaskScope{}, false, nil
 	}
@@ -1069,6 +1086,16 @@ RETURNING id, task_id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALES
 	if companyID > 0 {
 		ts.CompanyID = &companyID
 	}
+	// 旧范围卡片接口与新的范围扩张审批路线共用同一份 task_scope；这里同步把
+	// 待审事件标记为已处理，避免同一请求在两个入口重复出现。
+	approvalMode := "suggested"
+	if state == ScopeStateRejected {
+		approvalMode = ""
+	}
+	_, _ = s.db.Exec(`
+UPDATE scope_expansion_requests
+SET state=$3, approval_mode=$4, decided_at=now(), updated_at=now()
+WHERE task_id=$1 AND scope_id=$2 AND state='pending'`, taskID, scopeID, state, approvalMode)
 	if ts.State == ScopeStateApproved {
 		if _, err := s.EnsureScopeTargetAsset(taskID, &ts); err != nil {
 			return ts, true, err

@@ -779,8 +779,8 @@ func (s *Server) reportRenderDraft(w http.ResponseWriter, r *http.Request) {
 	if body.Format == "" {
 		body.Format = "docx"
 	}
-	if body.Format != "docx" && body.Format != "md" && body.Format != "html" && body.Format != "pdf" {
-		writeErr(w, 400, "format 仅支持 docx|md|html|pdf")
+	if body.Format != "docx" && body.Format != "md" && body.Format != "html" {
+		writeErr(w, 400, "format 仅支持 docx|md|html")
 		return
 	}
 
@@ -870,12 +870,7 @@ func (s *Server) reportRenderDraft(w http.ResponseWriter, r *http.Request) {
 	} else if tmpl != nil && strings.TrimSpace(tmpl.Name) != "" {
 		tmplName = tmpl.Name
 	}
-	// V9-RPT2：pdf = docx 同源渲染后 LibreOffice 转 PDF（模板页「与最终 docx
-	// 一致」的预览通道）。无 soffice 时明确 502，前端回退 HTML 近似预览。
 	nameExt := body.Format
-	if nameExt == "pdf" {
-		nameExt = "docx" // 先出 docx，再转 pdf；临时文件名沿用 docx
-	}
 	base := report.ReportBaseName("draft-"+tmplName, time.Now(), nameExt)
 
 	tmpDir, err := os.MkdirTemp("", "artex-draft-")
@@ -887,36 +882,13 @@ func (s *Server) reportRenderDraft(w http.ResponseWriter, r *http.Request) {
 	outPath := filepath.Join(tmpDir, base)
 
 	if data, pure := renderDraftBytes(body.Format, in, s.requestOrigin(r)); pure {
-		// md/html 纯 Go 分派（renderDraftBytes 可测）；docx/pdf 走下方子进程管线。
+		// md/html 纯 Go 分派（renderDraftBytes 可测）；docx 走下方子进程管线。
 		if err := os.WriteFile(outPath, data, 0o644); err != nil {
 			writeErr(w, 500, "渲染失败: "+err.Error())
 			return
 		}
 	} else if err := report.GenerateDocx(ctx, in, outPath); err != nil {
 		writeErr(w, 502, "docx 渲染失败（无 python/python-docx？）: "+err.Error())
-		return
-	}
-	if body.Format == "pdf" {
-		if !s.previewCapability().PDF {
-			reason := "未安装 LibreOffice，无法生成 PDF 预览"
-			w.Header().Set("X-Preview-Error", url.PathEscape(reason))
-			writeErr(w, 502, reason)
-			return
-		}
-		pdfPath := pdfCachePath(outPath)
-		res := s.convertPDF(r.Context(), outPath, pdfPath)
-		if res.Err != nil {
-			subj := previewSubject{TemplateID: body.TemplateID, Format: "pdf"}
-			if tmpl != nil && tmpl.ID > 0 {
-				subj.TemplateID = tmpl.ID
-			}
-			s.failPDFConversion(w, subj, res)
-			return
-		}
-		w.Header().Set("X-Preview-Fidelity", "exact")
-		w.Header().Set("Content-Type", "application/pdf")
-		w.Header().Set("Content-Disposition", contentDispositionAttachment(strings.TrimSuffix(base, ".docx")+".pdf"))
-		http.ServeFile(w, r, pdfPath)
 		return
 	}
 	w.Header().Set("Content-Type", reportContentType(outPath))

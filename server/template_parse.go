@@ -49,7 +49,7 @@ func (s *Server) parseTemplateDescription(w http.ResponseWriter, r *http.Request
 	if len(desc) > 12000 {
 		desc = desc[:12000]
 	}
-	prov, _, ok := s.globalProvider()
+	prov, cfg, ok := s.globalProvider()
 	if !ok || prov == nil {
 		writeErr(w, 503, "LLM 未配置：请先在「系统 → LLM」配置模型")
 		return
@@ -59,7 +59,7 @@ func (s *Server) parseTemplateDescription(w http.ResponseWriter, r *http.Request
 	msg, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
 		System:    []string{templateParsePrompt},
 		Messages:  []llm.Message{llm.UserText("任务描述：\n" + desc)},
-		MaxTokens: 3000,
+		MaxTokens: cfg.MaxTokens, // 跟随 LLM 配置，0=不发送上限
 		Thinking:  "disabled",
 	})
 	if err != nil {

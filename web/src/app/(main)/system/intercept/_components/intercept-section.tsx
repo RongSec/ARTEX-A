@@ -721,7 +721,6 @@ function JudgeCard() {
 
 // ---- page ----
 
-
 // ---- 平台自身地址（V12-RULES） ----
 
 // PlatformScopeCard 配「哪些地址算平台自己」：控制面 API 规则的 pattern 里写
@@ -1130,7 +1129,9 @@ export function InterceptSection() {
 
         {/* ---- tab: 模型配置 ---- */}
         <TabsContent value="judge" className="mt-4">
-          <JudgeCard />
+          <div className="space-y-4">
+            <JudgeCard />
+          </div>
         </TabsContent>
       </Tabs>
 

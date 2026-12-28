@@ -44,7 +44,7 @@ func (s *Server) wireInterceptReviewer() {
 		if profileID == 0 {
 			return intercept.Decision{}, fmt.Errorf("未配置可用的裁判模型")
 		}
-		prov, _, ok := s.providerForProfile(profileID)
+		prov, cfg, ok := s.providerForProfile(profileID)
 		if !ok {
 			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("裁判模型 profile %d 不可用", profileID)
 		}
@@ -54,7 +54,7 @@ func (s *Server) wireInterceptReviewer() {
 		// 无响应超时每次从最新设置读取（热更新）：流式调用连续 N 秒没有任何
 		// 输出就中止；整体超时仍由 intercept.judgeWithConfig 的 ctx 控制。
 		idleSecs := s.m.interceptor.GetJudgeConfig().IdleTimeoutSeconds
-		text, err := reviewCompletion(ctx, prov, prompt, input, idleSecs)
+		text, err := reviewCompletion(ctx, prov, prompt, input, cfg.MaxTokens, idleSecs)
 		if err != nil {
 			return intercept.Decision{ProfileID: profileID}, err
 		}
@@ -66,15 +66,15 @@ func (s *Server) wireInterceptReviewer() {
 	})
 }
 
-func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput, idleSecs int) (string, error) {
+func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput, maxTokens, idleSecs int) (string, error) {
 	user, err := json.Marshal(input)
 	if err != nil {
 		return "", err
 	}
-	// 无响应超时（idleSecs）与整体超时（外层 ctx deadline）同时生效：
-	// 任意一方到点都会中止本次模型判定。1024 输出预算在 JSON 解释较长时容易
-	// 截断成「模型裁决格式无效」，放到 2048（仍远小于整体 300s 预算）。
-	return streamCollectTextIdle(ctx, prov, prompt, string(user), 2048, false, idleSecs)
+	// 输出上限跟随所选 LLM 配置的 max_tokens（0=不发送该字段，由服务端默认值决定），
+	// 不再在判官里单独写死 2048，避免长解释/推理模型被截断成格式无效。
+	// 无响应超时（idleSecs）与整体超时（外层 ctx deadline）同时生效。
+	return streamCollectTextIdle(ctx, prov, prompt, string(user), maxTokens, false, idleSecs)
 }
 
 // streamCollectText runs a single non-streaming-style completion (thinking off,

@@ -62,9 +62,9 @@ func (s *Server) parseConstraints(w http.ResponseWriter, r *http.Request) {
 	if len(text) > 8000 {
 		text = text[:8000]
 	}
-	prov, _, ok := s.globalProvider()
+	prov, cfg, ok := s.globalProvider()
 	if req.LLMProfileID > 0 {
-		prov, _, ok = s.providerForProfile(req.LLMProfileID)
+		prov, cfg, ok = s.providerForProfile(req.LLMProfileID)
 	}
 	if !ok || prov == nil {
 		writeErr(w, 503, "LLM 未配置：请先在「系统 → LLM」配置模型")
@@ -75,7 +75,7 @@ func (s *Server) parseConstraints(w http.ResponseWriter, r *http.Request) {
 	msg, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
 		System:    []string{constraintParsePrompt},
 		Messages:  []llm.Message{llm.UserText("用户原文：\n" + text)},
-		MaxTokens: 3000,
+		MaxTokens: cfg.MaxTokens, // 跟随所选 LLM 配置，0=不发送上限
 		Thinking:  "disabled",
 	})
 	if err != nil {

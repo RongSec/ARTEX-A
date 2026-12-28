@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +22,14 @@ import (
 const (
 	jwtKeyFilename = "jwt.key"
 	authPassKey    = "auth.password_hash"
+	authUserKey    = "auth.username"
 	jwtTTL         = 7 * 24 * time.Hour
 	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	// 旧版本固定接受 admin / ARTEX 两个用户名；没设置过 auth.username 时保持兼容，
+	// 一旦用户在「账号与密码」里改成自定义账号，只接受新账号。
+	legacyAdminUsername   = "admin"
+	legacyDisplayUsername = "ARTEX"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -85,10 +92,61 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
+var authUsernameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`)
+
+// validateUsername 返回空串表示通过，否则返回可直接展示给用户的中文原因。
+func validateUsername(u string) string {
+	if !authUsernameRe.MatchString(u) {
+		return "登录账号需为 2-32 位，以字母或数字开头，可包含字母、数字、下划线、点和短横线"
+	}
+	return ""
+}
+
+// authUsernameSetting returns the configured custom login account, if valid.
+func (s *Server) authUsernameSetting() (string, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "", false
+	}
+	v, ok, err := s.m.pg.GetSetting(authUserKey)
+	if err != nil || !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	if validateUsername(v) != "" {
+		return "", false
+	}
+	return v, true
+}
+
+// currentAuthUsername returns the account shown in the UI/account API.
+func (s *Server) currentAuthUsername() string {
+	if v, ok := s.authUsernameSetting(); ok {
+		return v
+	}
+	return legacyAdminUsername
+}
+
+// authUsernameMatches keeps legacy admin/ARTEX logins working until the user
+// explicitly sets a custom login account.
+func (s *Server) authUsernameMatches(input string) bool {
+	if v, ok := s.authUsernameSetting(); ok {
+		return input == v
+	}
+	return input == legacyAdminUsername || input == legacyDisplayUsername
+}
+
+// signJWT issues a 7-day HS256 token for the console administrator (legacy default).
 func signJWT(key []byte) (string, error) {
+	return signJWTFor(key, legacyAdminUsername)
+}
+
+// signJWTFor issues a 7-day HS256 token carrying the current login account in sub.
+func signJWTFor(key []byte, username string) (string, error) {
+	if strings.TrimSpace(username) == "" {
+		username = legacyAdminUsername
+	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
+		Subject:   username,
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
@@ -135,12 +193,12 @@ func verifyJWT(tokenStr string, key []byte) bool {
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// app_session cookie, or ?token= query param (for SSE connections).
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
+	if c, err := r.Cookie("app_session"); err == nil && c.Value != "" {
 		return c.Value
 	}
 	// query token 只给 URL 直连的 SSE 流端点：EventSource 带不了 Authorization
@@ -376,7 +434,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "密码已设置")
 		return
 	}
-	tok, err := signJWT(s.currentJWTKey())
+	tok, err := signJWTFor(s.currentJWTKey(), s.currentAuthUsername())
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -479,7 +537,78 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		// 密码已改成功、轮换失败：不回滚（密码改了比没改安全），但要显式告警。
 		log.Printf("[auth] 改密码后 JWT key 轮换失败: %v（旧 token 仍然有效，请重启服务强制轮换）", err)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if tok, err := signJWTFor(s.currentJWTKey(), s.currentAuthUsername()); err == nil {
+		resp["token"] = tok
+	}
+	writeJSON(w, 200, resp)
+}
+
+// GET /api/auth/account — returns the current login account (JWT required).
+func (s *Server) authAccount(w http.ResponseWriter, r *http.Request) {
+	if !verifyJWT(extractToken(r), s.currentJWTKey()) {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"username": s.currentAuthUsername()})
+}
+
+// POST /api/auth/change-username — changes the login account. Requires a valid
+// JWT AND the current password. Returns a fresh token carrying the new account.
+func (s *Server) authChangeUsername(w http.ResponseWriter, r *http.Request) {
+	if !loginGuard(w, r, "login") {
+		return
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	if !verifyJWT(extractToken(r), s.currentJWTKey()) {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewUsername     string `json:"new_username"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	newName := strings.TrimSpace(req.NewUsername)
+	if msg := validateUsername(newName); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if newName == s.currentAuthUsername() {
+		writeErr(w, 400, "新账号与当前账号相同")
+		return
+	}
+	hash, ok, err := pg.GetSetting(authPassKey)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if !ok || hash == "" {
+		writeErr(w, 403, "密码未初始化，请先设置密码")
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.CurrentPassword)); err != nil {
+		loginGuard(w, r, "login-fail")
+		writeErr(w, 401, "当前密码错误")
+		return
+	}
+	if err := pg.SetSetting(authUserKey, newName); err != nil {
+		writeErr(w, 500, "保存失败: "+err.Error())
+		return
+	}
+	tok, err := signJWTFor(s.currentJWTKey(), newName)
+	if err != nil {
+		writeErr(w, 500, "token 生成失败")
+		return
+	}
+	log.Printf("[auth] 登录账号已修改")
+	writeJSON(w, 200, map[string]any{"ok": true, "username": newName, "token": tok})
 }
 
 // POST /api/auth/login — validates username/password and returns a JWT.
@@ -499,7 +628,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if req.Username != "ARTEX" {
+	username := strings.TrimSpace(req.Username)
+	if !s.authUsernameMatches(username) {
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -520,7 +650,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loginLimit.recordSuccess(clientIP(r))
-	tok, err := signJWT(s.currentJWTKey())
+	loginName := username
+	if stored, ok := s.authUsernameSetting(); ok {
+		loginName = stored
+	}
+	tok, err := signJWTFor(s.currentJWTKey(), loginName)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return

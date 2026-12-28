@@ -84,11 +84,13 @@ RUN set -eux; \
     for f in simfang simhei simsun "times new roman"; do fc-list | grep -qi "$f"; done; \
     echo "排版层就绪：soffice + 仿宋/黑体/宋体/Times"
 
-# Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
+# Node 从 NodeSource 装 24.x：bookworm 自带 apt nodejs 太旧；Playwright 要求 >=20，
+# REA（rea-agents 7.2.0）要求 ^22.23.4 || ^24.22.1。
 RUN set -eux; \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -; \
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -; \
     apt-get install -y --no-install-recommends nodejs; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    node -v; npm -v
 # docx 报告渲染依赖：report/docxgen.go 用子进程 python 调 python-docx。
 # 缺这个包时整条 docx 管线会静默回退成 Markdown 桩——生产容器实测就是缺的，
 # 页面看着「生成了报告」，产物却不是 docx。版本钉住，避免上游破坏兼容。
@@ -107,6 +109,16 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+# REA（Reverse Engineer Anything）CLI + MCP：固定 7.2.0，装到独立前缀 /opt/rea，
+# 避免全局 npm 根路径随 Node 版本漂移（db/mcp_seed.go 按固定路径登记 MCP）。
+RUN set -eux; \
+    mkdir -p /opt/rea; \
+    npm install -g --prefix /opt/rea rea-agents@7.2.0; \
+    test -f /opt/rea/lib/node_modules/rea-agents/scripts/rea.mjs; \
+    ln -sf /opt/rea/bin/rea /usr/local/bin/rea; \
+    ln -sf /opt/rea/bin/rea-agents /usr/local/bin/rea-agents; \
+    rea --version; \
+    npm cache clean --force
 # NetExec（nxc）：AD / 横向移动的核心工具。
 # 为什么烘进底座而不是让页面装：它不在 PyPI（项目 404），依赖里 certipy / impacket /
 # oscrypto 三个都写死成 git+https://github.com/...。受限网络下实测三步全挂：
@@ -183,13 +195,22 @@ RUN (git clone --depth 1 https://github.com/radareorg/radare2 /tmp/r2 \
        && /tmp/r2/sys/install.sh >/dev/null 2>&1 \
        && command -v r2 && echo "[+] radare2 OK" \
        && rm -rf /tmp/r2) || echo "WARN: radare2 安装失败" >&2
-# ligolo-ng：release 下载（agent/proxy 二进制）
-RUN (curl -fsSL --retry 2 --max-time 300 -o /tmp/ligolo.zip \
-       https://github.com/nicocha30/ligolo-ng/releases/download/v0.7.4/ligolo-ng_v0.7.4_linux_amd64.zip \
-       && unzip -oq /tmp/ligolo.zip -d /tmp/ligolo \
-       && install -m0755 /tmp/ligolo/proxy /usr/local/bin/ligolo-proxy \
-       && install -m0755 /tmp/ligolo/agent /usr/local/bin/ligolo-agent \
-       && echo "[+] ligolo-ng OK") || echo "WARN: ligolo-ng 安装失败" >&2
+# ligolo-ng：release 下载（agent/proxy 二进制，v0.9.3 覆盖 amd64/arm64）
+RUN set -eux; \
+    case "${TARGETARCH}" in amd64) larch=amd64 ;; arm64) larch=arm64 ;; *) larch="" ;; esac; \
+    if [ -n "$larch" ]; then \
+      mkdir -p /tmp/ligolo; \
+      curl -fsSL --retry 2 --max-time 300 -o /tmp/ligolo-agent.tar.gz \
+        "https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.3/ligolo-ng_agent_0.9.3_linux_${larch}.tar.gz"; \
+      curl -fsSL --retry 2 --max-time 300 -o /tmp/ligolo-proxy.tar.gz \
+        "https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.3/ligolo-ng_proxy_0.9.3_linux_${larch}.tar.gz"; \
+      tar -xzf /tmp/ligolo-agent.tar.gz -C /tmp/ligolo; \
+      tar -xzf /tmp/ligolo-proxy.tar.gz -C /tmp/ligolo; \
+      install -m0755 "$(find /tmp/ligolo -maxdepth 2 -type f -name agent | head -1)" /usr/local/bin/ligolo-agent; \
+      install -m0755 "$(find /tmp/ligolo -maxdepth 2 -type f -name proxy | head -1)" /usr/local/bin/ligolo-proxy; \
+      rm -rf /tmp/ligolo /tmp/ligolo-*.tar.gz; \
+      echo "[+] ligolo-ng v0.9.3 OK"; \
+    fi
 # evil-winrm：需要 ruby + gem
 RUN (apt-get update && apt-get install -y --no-install-recommends ruby rubygems \
        && gem install evil-winrm --no-document >/dev/null 2>&1 \
@@ -217,5 +238,52 @@ RUN (curl -fsSL --retry 2 --max-time 600 -o /tmp/msfinstall.sh \
        https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb \
        && bash /tmp/msfinstall.sh >/dev/null 2>&1 \
        && command -v msfconsole && echo "[+] metasploit OK") || echo "WARN: metasploit 安装失败（体积大，可用页面装）" >&2
+
+# ---- 逆向 / 非 Web 材料工具链（2026-12-28 与测试机对齐）----
+# JDK 25 + Ghidra 12.2 + jadx 1.5.7 + jadx-headless-mcp 0.8.0 + unblob + apktool/aapt。
+# 这些是 APP/二进制/固件类非 Web 材料审计与 REA MCP 的硬依赖，必须烘进底座，
+# 否则生产容器只有 Web 工具层（测试机手工装的那批工具生产全缺）。
+RUN set -eux; \
+    case "${TARGETARCH}" in amd64) jarch=x64 ;; arm64) jarch=aarch64 ;; *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; esac; \
+    curl -fsSL --retry 3 --max-time 900 -o /tmp/jdk25.tar.gz \
+      "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_${jarch}_linux_hotspot_25.0.5.1_2.tar.gz"; \
+    rm -rf /opt/jdk-25; mkdir -p /opt/jdk-25; \
+    tar -xzf /tmp/jdk25.tar.gz -C /opt/jdk-25 --strip-components=1; \
+    rm -f /tmp/jdk25.tar.gz; \
+    /opt/jdk-25/bin/java -version 2>&1 | head -3
+# jadx + jadx-headless-mcp（REA 的 android/jadx 工具族）。jar 固定 sha256 校验。
+RUN set -eux; \
+    mkdir -p /opt/tools; \
+    curl -fsSL --retry 3 --max-time 600 -o /tmp/jadx.zip \
+      "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip"; \
+    rm -rf /opt/jadx; mkdir -p /opt/jadx; \
+    unzip -q -o /tmp/jadx.zip -d /opt/jadx; rm -f /tmp/jadx.zip; \
+    printf '#!/bin/sh\nexport JAVA_HOME=/opt/jdk-25\nexec /opt/jadx/bin/jadx "$@"\n' > /usr/local/bin/jadx; \
+    chmod 0755 /usr/local/bin/jadx; \
+    /usr/local/bin/jadx --version; \
+    curl -fsSL --retry 3 --max-time 600 -o /opt/tools/jadx-headless-mcp-0.8.0-all.jar \
+      "https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar"; \
+    echo "4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372  /opt/tools/jadx-headless-mcp-0.8.0-all.jar" | sha256sum -c -
+# Ghidra 12.2 PUBLIC（REA analysis provider=ghidra）。
+RUN set -eux; \
+    curl -fsSL --retry 3 --max-time 1800 -o /tmp/ghidra.zip \
+      "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"; \
+    rm -rf /opt/ghidra; mkdir -p /opt/ghidra; \
+    unzip -q -o /tmp/ghidra.zip -d /opt/ghidra; rm -f /tmp/ghidra.zip; \
+    GDIR="$(find /opt/ghidra -maxdepth 1 -mindepth 1 -type d | head -1)"; \
+    test -n "$GDIR"; ln -sfn "$GDIR" /opt/ghidra-current; \
+    sed -i 's/^MAXMEM=.*/MAXMEM=1536M/' "$GDIR/support/launch.properties" 2>/dev/null || true; \
+    test -x "$GDIR/support/analyzeHeadless"; \
+    echo "[+] Ghidra OK: $GDIR"
+# unblob（固件/镜像解包，REA firmware 工具族依赖）：与测试机同版本 26.11.26。
+RUN pip install --no-cache-dir --break-system-packages "unblob==26.11.26" \
+    && command -v unblob && unblob --version
+# apktool + aapt（Android APK 解码/打包）。Debian bookworm 主源有包。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends apktool aapt; \
+    rm -rf /var/lib/apt/lists/*; \
+    apktool --version; \
+    aapt version
 
 WORKDIR /app

@@ -21,6 +21,13 @@ skills/*
 !skills/source-audit/
 !skills/k8s-cloud-audit/
 !skills/middleware-audit/
+# 非 Web 目标专项 skill（2026-12-26，来自 Pojun 并适配 ARTeX）：源码 / APP / 二进制 / 验证
+!skills/source-code-hunting/
+!skills/binary-mobile-reversing/
+!skills/apk-reverse/
+!skills/rea-binary-reversing/
+!skills/rea-app-behavior-analysis/
+!skills/rea-vuln-verification/
 
 # 报告模板样本属于使用数据，不入库（2026-11-26 曾因提交真实模板泄露姓名/手机号）。
 # 本地想跑模板渲染断言，往这个路径放一份自己的模板即可。

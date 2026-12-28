@@ -96,6 +96,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "report", title: "报告中心", url: "/system/report", icon: FileText },
       { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },
       { id: "honeypot", title: "蜜罐对抗", url: "/system/honeypot", icon: ShieldCheck },
+      { id: "security", title: "平台安全", url: "/system/security", icon: ShieldCheck },
       { id: "approvals", title: "审批记录", url: "/system/intercept/approvals", icon: ClipboardList },
       { id: "logs", title: "日志", url: "/system/logs", icon: ScrollText },
       { id: "settings", title: "系统配置", url: "/system/settings", icon: Settings2 },

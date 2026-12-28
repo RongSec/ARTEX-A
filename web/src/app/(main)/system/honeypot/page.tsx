@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 
 import { PagerBar } from "@/components/pager-bar";
+import { ScopeAuditCard } from "@/components/scope-audit-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -909,7 +910,8 @@ export default function HoneypotPage() {
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
                   此处是任务与项目都未单独设置时的系统全局默认策略；项目表单和任务详情（蜜罐对抗页）可分别设置项目级/任务级覆盖，优先级：任务 &gt; 项目 &gt; 全局。
-                  standard（标准）：在基线内自动扩张——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict（严格）：仅给定域名 / 当前 IP，显式 CIDR 原样。两种策略下，输入若带显式端口（http://host:port 或 host:port），仅允许该 host:port；无端口输入允许全端口。超基线申请转人工审批；公共基础设施域名、过宽网段与阅读者外部资产清单仍拒绝或转人工。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标会写入任务「测试资产」。
+                  standard（标准）：在基线内自动扩张——域名扩到根域（eTLD+1），IPv4 单 IP 扩到 /24，显式 CIDR 原样；strict（严格）：仅给定域名 / 当前 IP，显式 CIDR 原样。两种策略下，输入若带显式端口（http://host:port 或 host:port），仅允许该 host:port；无端口输入允许全端口。
+                  超基线申请按原流程生成 pending 范围扩张事件：下方「范围扩张 AI 审计」开启时先由模型审计（模型可直接批准或拒绝，判不了/失败/超时再留人工），关闭时直接人工审批；公共基础设施域名、过宽网段与阅读者外部资产清单仍拒绝或转人工。pending 不进入 egress 白名单与覆盖度分母；自动或人工批准后目标会写入任务「测试资产」。
                 </p>
               </div>
               <div className="max-w-xl space-y-1.5">
@@ -921,13 +923,14 @@ export default function HoneypotPage() {
                     updatePolicy({ scope: { ...policy.scope, auto_approve: e.target.value } })
                   }
                 >
-                  <NativeSelectOption value="standard">standard（标准）：基线内自动扩张（域名→根域、IP→/24、CIDR 原样），超基线转人工审批</NativeSelectOption>
-                  <NativeSelectOption value="strict">strict（严格）：仅给定域名 / 当前 IP（CIDR 原样），不发散，超基线转人工审批</NativeSelectOption>
+                  <NativeSelectOption value="standard">standard（标准）：基线内自动扩张（域名→根域、IP→/24、CIDR 原样），超基线生成待审批申请</NativeSelectOption>
+                  <NativeSelectOption value="strict">strict（严格）：仅给定域名 / 当前 IP（CIDR 原样），不发散，超基线生成待审批申请</NativeSelectOption>
                 </NativeSelect>
                 <p className="text-muted-foreground text-[11px] leading-relaxed">
                   带显式端口（如 https://a.example.com:8443）时，两种策略都只放行 a.example.com:8443；无端口时放行展开后范围的全端口。egress 只吃两路数据：预设公共白名单 + 任务已批准资产范围（域名走当前环境/公网双 DNS，IP 字面量不走 DNS），端口限制由本策略决定。修改后点右上角“保存策略”。
                 </p>
               </div>
+              <ScopeAuditCard />
             </section>
 
             {/* 运行时隔离沙箱（左） + egress 出站强制代理（右） */}

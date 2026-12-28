@@ -208,7 +208,7 @@ func (s *Server) findingEvidenceDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // GET /api/findings/{id}/evidence/{eid} — 原图字节流。<img> 同源自动带
-// artex_token cookie 过 requireAuth；亦支持 ?token=（auth.go extractToken 原生）。
+// app_session cookie 过 requireAuth；亦支持 ?token=（auth.go extractToken 原生）。
 func (s *Server) findingEvidenceServe(w http.ResponseWriter, r *http.Request) {
 	fid, ok := s.evidenceImageAccess(w, r)
 	if !ok {
