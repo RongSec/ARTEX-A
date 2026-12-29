@@ -182,6 +182,12 @@ package_binary() {
     chmod +x "$package_root/start.sh"
   fi
   cp -R skills "$package_root/"
+  # 内置 MCP 脚本随 Release 包分发：裸机解压后 <包目录>/mcp 即可被播种逻辑发现，
+  # 不再依赖容器镜像里的 /opt/artex-mcp 或旧 /opt/artex/bin 残留。
+  mkdir -p "$package_root/mcp"
+  cp nuclei/nuclei_mcp.py oob/oob_mcp.py recon/recon_mcp.py recon/subs.txt \
+     webpath/webpath_mcp.py webshell/webshell_mcp.py "$package_root/mcp/"
+  chmod +x "$package_root"/mcp/*.py
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")

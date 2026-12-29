@@ -134,7 +134,15 @@ func ensureDatabase(dsn string) error {
 }
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
+// 需要让内置 MCP 播种知道真实数据目录时使用 OpenWithDataDir（server.Manager
+// 会把 -data 解析后的绝对路径传进来）。
 func Open(dsn string) (*DB, error) {
+	return OpenWithDataDir(dsn, "")
+}
+
+// OpenWithDataDir 与 Open 相同，但把运行时数据目录交给内置 MCP 播种逻辑，
+// 让裸机 Release 包的数据文件落到 <dataDir> 下，而不是写死容器路径。
+func OpenWithDataDir(dsn, dataDir string) (*DB, error) {
 	if err := ensureDatabase(dsn); err != nil {
 		return nil, err
 	}
@@ -164,7 +172,7 @@ func Open(dsn string) (*DB, error) {
 		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(dataDir); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
 		return nil
@@ -218,7 +226,7 @@ var builtinAgents = []builtinAgent{
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
-func (d *DB) seedBuiltins() error {
+func (d *DB) seedBuiltins(dataDir string) error {
 	for _, a := range builtinAgents {
 		var agentID int64
 		err := d.QueryRow(`
@@ -268,7 +276,7 @@ ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
-	if err := d.seedBuiltinMCPs(); err != nil {
+	if err := d.seedBuiltinMCPs(dataDir); err != nil {
 		return fmt.Errorf("seed builtin mcps: %w", err)
 	}
 	// NOTE: ScopeSentry 数据源 MCP 已下线（V12-MCP-CLEAN）。schema.sql 启动时

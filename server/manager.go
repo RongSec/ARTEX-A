@@ -519,7 +519,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, err
 	}
 	log.Printf("[pg] 数据库配置来源: %s", source)
-	pg, err := pgdb.Open(dsn)
+	pg, err := pgdb.OpenWithDataDir(dsn, dir)
 	if err != nil {
 		return nil, err
 	}
