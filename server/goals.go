@@ -467,6 +467,13 @@ func (s *Server) reconcileConcurrency() {
 		}
 	}
 	sort.SliceStable(queued, func(i, j int) bool {
+		leftPriority, rightPriority := queued[i].lifecycle.PriorityRank, queued[j].lifecycle.PriorityRank
+		if (leftPriority > 0) != (rightPriority > 0) {
+			return leftPriority > 0
+		}
+		if leftPriority > 0 && rightPriority > 0 && leftPriority != rightPriority {
+			return leftPriority < rightPriority
+		}
 		left, right := queued[i].lifecycle.QueuedAt, queued[j].lifecycle.QueuedAt
 		if left == 0 {
 			left = queued[i].task.CreatedAt * int64(1e9)

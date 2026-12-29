@@ -49,6 +49,7 @@ type TaskDTO struct {
 	LastActivity       int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
 	Paused             bool               `json:"paused"`
 	Queued             bool               `json:"queued"`
+	PriorityRank       int64              `json:"priority_rank,omitempty"` // 优先队列位置（1 最优先；0=不在优先队列）
 	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	GoalsTotal         int                `json:"goals_total"`
 	GoalsMet           int                `json:"goals_met"`
@@ -145,6 +146,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CompletedUnix:         lifecycle.CompletedAt,
 		Paused:                lifecycle.Paused,
 		Queued:                lifecycle.Queued,
+		PriorityRank:          lifecycle.PriorityRank,
 		LLMProfileID:          llmState.ProfileID,
 		LLMProfileIDs:         profileIDs,
 		ActiveLLMProfileID:    llmState.ActiveID,

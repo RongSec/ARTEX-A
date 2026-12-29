@@ -2357,3 +2357,8 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_task_scope_ever_set ON task_scope;
 CREATE TRIGGER trg_task_scope_ever_set AFTER INSERT ON task_scope FOR EACH ROW EXECUTE FUNCTION mark_task_scope_ever_set();
+
+-- 2026-12-29：任务优先队列。priority_rank 非空 = 在优先队列中的位置（越小越先）；
+-- 普通排队任务保持 NULL，按 queued_at FIFO。任务开始/暂停/终态/移出时清空。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS priority_rank BIGINT;
+CREATE INDEX IF NOT EXISTS idx_tasks_priority_rank ON tasks(priority_rank) WHERE priority_rank IS NOT NULL;

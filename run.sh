@@ -185,6 +185,50 @@ compose() {
 CID=""
 refresh_cid() { CID="$(compose ps -q "$SERVICE" 2>/dev/null | head -1 || true)"; }
 
+# 页面一键更新依赖宿主侧 update.sh watch 守候在 $STATE_DIR/update-bus。
+# Linux root 部署时安装成 systemd 服务（开机自启）；其他情况退化为后台进程。
+ensure_update_watcher() {
+  mkdir -p "$STATE_DIR/update-bus" 2>/dev/null || true
+  local hb="$STATE_DIR/update-bus/heartbeat" now mtime
+  now="$(date +%s)"
+  mtime=0
+  if [ -f "$hb" ]; then
+    mtime="$(date -r "$hb" +%s 2>/dev/null || echo 0)"
+  fi
+  if [ "$mtime" -gt 0 ] && [ $((now - mtime)) -le 20 ]; then
+    ok "更新助手运行中"
+    return 0
+  fi
+  if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" = "0" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    local unit="/etc/systemd/system/artex-updater.service"
+    cat > "$unit" <<EOF
+[Unit]
+Description=ARTEX host update watcher
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$ROOT
+ExecStart=/bin/bash "$ROOT/update.sh" watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl enable --now artex-updater.service >/dev/null 2>&1; then
+      ok "更新助手已启动（systemd: artex-updater）"
+      return 0
+    fi
+    warn "systemd 启动更新助手失败，改用后台进程"
+  fi
+  nohup bash "$ROOT/update.sh" watch >>"$STATE_DIR/update-bus/watcher.log" 2>&1 &
+  disown 2>/dev/null || true
+  ok "更新助手已在后台启动"
+}
+
 require_docker() {
   command -v docker >/dev/null 2>&1 || die "未检测到 docker，请先安装 Docker（含 compose 插件）"
   docker compose version >/dev/null 2>&1 || die "未检测到 docker compose 插件"
@@ -362,7 +406,7 @@ ensure_templates() {
 
 # ── 子命令 ───────────────────────────────────────────────
 cmd_up() {
-  TOTAL=6
+  TOTAL=7
   require_docker
   load_env
   banner
@@ -424,6 +468,9 @@ cmd_up() {
   ensure_templates
   fi
 
+  step "页面更新助手"
+  ensure_update_watcher
+
   if [ "${ENV_FRESH:-0}" = "1" ]; then
     local admin_pass
     admin_pass="$(grep -m1 '^ARTEX_INIT_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
@@ -433,7 +480,7 @@ cmd_up() {
 }
 
 cmd_ensure() {
-  TOTAL=3
+  TOTAL=4
   require_docker
   load_env
   refresh_cid
@@ -444,6 +491,8 @@ cmd_ensure() {
   ensure_bins
   step "系统级工具"
   ensure_pkgs
+  step "页面更新助手"
+  ensure_update_watcher
 }
 
 cmd_seed_skills() {

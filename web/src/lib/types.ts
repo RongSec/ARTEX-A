@@ -32,6 +32,8 @@ export interface Task {
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
   queued?: boolean;
+  /** 优先队列位次（1 最优先）；缺省/0 表示不在优先队列。 */
+  priority_rank?: number;
   active?: boolean;
   in_flight?: number;
   findings?: { critical: number; high: number; medium: number; low: number }; // 已登记漏洞数(按严重度分档)
@@ -2048,10 +2050,36 @@ export interface UpdateCheck {
   html_url?: string;
   published_at?: string;
   has_update?: boolean;
+  /** 当前版本是否高于 GitHub 最新发布版本（本地构建/未发布的更新版本）。 */
+  ahead?: boolean;
   /** 双方版本号是否可比较；开发构建为 false，此时不提示升级。 */
   comparable?: boolean;
   /** comparable 为 false 时的说明。 */
   reason?: string;
+}
+
+export interface PriorityQueueItem {
+  id: string;
+  name: string;
+  description: string;
+  project_id?: number | null;
+  status: string;
+  priority_rank: number;
+}
+
+export interface UpdateStatus {
+  supported: boolean;
+  agent_alive: boolean;
+  state: "idle" | "queued" | "running" | "done" | "failed" | "unsupported";
+  target?: string;
+  from?: string;
+  request_id?: string;
+  message?: string;
+  started_at?: string;
+  updated_at?: string;
+  log_tail?: string;
+  current: string;
+  hint?: string;
 }
 
 // Original execution selected from an approval, never submitted to the reviewer.

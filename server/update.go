@@ -138,6 +138,7 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 	cmp, comparable := selfupdate.CompareVersions(current, latest)
 	out["comparable"] = comparable
 	out["has_update"] = comparable && cmp < 0
+	out["ahead"] = comparable && cmp > 0
 	if !comparable {
 		// 开发构建（dev / git describe 带后缀）没有可比较的版本号，不提示升级。
 		out["reason"] = fmt.Sprintf("当前版本 %q 不是正式发布版本，已跳过版本比较", current)

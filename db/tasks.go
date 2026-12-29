@@ -23,13 +23,15 @@ type Task struct {
 	Goal          string     `json:"goal"`
 	ExplorationID int64      `json:"exploration_id"`
 	// ProjectID 是 artex-hs 二开的可选项目归属（T05）；nil=无项目，全链路行为与原版一致。
-	ProjectID    *int64     `json:"project_id,omitempty"`
-	Status       string     `json:"status"`
-	Paused       bool       `json:"paused"`
-	Queued       bool       `json:"queued"`
-	QueuedAt     *time.Time `json:"queued_at,omitempty"`
-	QueueMode    string     `json:"queue_mode,omitempty"`
-	LLMProfileID *int64     `json:"llm_profile_id,omitempty"`
+	ProjectID *int64     `json:"project_id,omitempty"`
+	Status    string     `json:"status"`
+	Paused    bool       `json:"paused"`
+	Queued    bool       `json:"queued"`
+	QueuedAt  *time.Time `json:"queued_at,omitempty"`
+	// PriorityRank 非空=在优先队列中的位置（越小越先），普通排队为 NULL/0。
+	PriorityRank int64  `json:"priority_rank,omitempty"`
+	QueueMode    string `json:"queue_mode,omitempty"`
+	LLMProfileID *int64 `json:"llm_profile_id,omitempty"`
 	// Task-level ordered LLM chain. LLMProfileID remains the compatibility alias
 	// for ActiveLLMProfileID while older API clients still send one profile id.
 	LLMProfileIDs      []int64    `json:"llm_profile_ids,omitempty"`
@@ -477,11 +479,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, project_id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), COALESCE(reader_visible,false), first_run_at, deadline_at, COALESCE(scope_enforce, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(honeypot_mode,'off'), COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(max_intents,0), COALESCE(max_input_tokens,0), COALESCE(max_target_requests,0), COALESCE(max_no_progress_seconds,0), COALESCE(budget_exhausted_reason,''), COALESCE(budget_exempt,false), COALESCE(scope_auto_approve,'')`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(priority_rank,0), COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(auto_report,false), COALESCE(reader_visible,false), first_run_at, deadline_at, COALESCE(scope_enforce, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(honeypot_mode,'off'), COALESCE(sandbox_enabled, COALESCE(honeypot_mode,'off') <> 'off'), COALESCE(max_intents,0), COALESCE(max_input_tokens,0), COALESCE(max_target_requests,0), COALESCE(max_no_progress_seconds,0), COALESCE(budget_exhausted_reason,''), COALESCE(budget_exempt,false), COALESCE(scope_auto_approve,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.ReaderVisible, &t.FirstRunAt, &t.DeadlineAt, &t.ScopeEnforce, &t.HoneypotMode, &t.SandboxEnabled, &t.MaxIntents, &t.MaxTotalTokens, &t.MaxTargetRequests, &t.MaxNoProgressSeconds, &t.BudgetExhaustedReason, &t.BudgetExempt, &t.ScopeAutoApprove); err != nil {
+	if err := sc.Scan(&t.ID, &t.ProjectID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.PriorityRank, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AutoReport, &t.ReaderVisible, &t.FirstRunAt, &t.DeadlineAt, &t.ScopeEnforce, &t.HoneypotMode, &t.SandboxEnabled, &t.MaxIntents, &t.MaxTotalTokens, &t.MaxTargetRequests, &t.MaxNoProgressSeconds, &t.BudgetExhaustedReason, &t.BudgetExempt, &t.ScopeAutoApprove); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -592,10 +594,62 @@ func (d *DB) Dequeue(id int64, clearMode bool) error {
 	_, err := d.Exec(`UPDATE tasks
 SET queued=false,
     queued_at=NULL,
+    priority_rank=NULL,
     queue_mode=CASE WHEN $2 THEN '' ELSE queue_mode END
 WHERE id=$1`, id, clearMode)
 	return err
 }
+
+// AddTaskToPriorityQueue 把排队中的任务加入优先队列尾部并返回其位置。
+// 已在优先队列里的任务保持原位置（幂等）。只允许 queued=true 的非终态任务。
+func (d *DB) AddTaskToPriorityQueue(id int64) (int64, error) {
+	var rank int64
+	err := d.QueryRow(`
+UPDATE tasks
+SET priority_rank = COALESCE(priority_rank, (
+    SELECT COALESCE(MAX(priority_rank), 0) + 1
+    FROM tasks
+    WHERE deleted_at IS NULL AND queued=true AND priority_rank IS NOT NULL
+))
+WHERE id=$1 AND deleted_at IS NULL AND queued=true AND paused=false
+  AND status NOT IN ('done','failed','timeout')
+RETURNING priority_rank`, id).Scan(&rank)
+	if err == sql.ErrNoRows {
+		return 0, ErrTaskNotQueued
+	}
+	return rank, err
+}
+
+// RemoveTaskFromPriorityQueue 把任务移出优先队列（仍保持普通排队/原状态）。
+func (d *DB) RemoveTaskFromPriorityQueue(id int64) error {
+	_, err := d.Exec(`UPDATE tasks SET priority_rank=NULL WHERE id=$1 AND priority_rank IS NOT NULL`, id)
+	return err
+}
+
+// ReorderTaskPriorityQueue 按给定任务顺序重写优先队列位置为 1..N。
+func (d *DB) ReorderTaskPriorityQueue(ids []int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, id := range ids {
+		res, err := tx.Exec(`UPDATE tasks SET priority_rank=$2
+WHERE id=$1 AND deleted_at IS NULL AND queued=true AND priority_rank IS NOT NULL`, id, i+1)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrPriorityQueueChanged
+		}
+	}
+	return tx.Commit()
+}
+
+var (
+	ErrTaskNotQueued        = errors.New("task is not queued")
+	ErrPriorityQueueChanged = errors.New("priority queue changed")
+)
 
 // SetQueued is the compatibility helper used by older callers and tests. New
 // scheduling code should use Enqueue/Dequeue so FIFO metadata is explicit.
@@ -617,7 +671,8 @@ UPDATE tasks
        completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
        paused = CASE WHEN $1 IN ('done','failed','timeout') THEN false ELSE paused END,
        queued = CASE WHEN $1 IN ('done','failed','timeout') THEN false ELSE queued END,
-       queued_at = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE queued_at END
+       queued_at = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE queued_at END,
+       priority_rank = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE priority_rank END
  WHERE id = $2`, status, id)
 	return err
 }
@@ -633,7 +688,8 @@ UPDATE tasks
        completed_at = COALESCE(completed_at, now()),
        paused = false,
        queued = false,
-       queued_at = NULL
+       queued_at = NULL,
+       priority_rank = NULL
  WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
 	if err != nil {
 		return false, err

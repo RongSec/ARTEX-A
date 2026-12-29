@@ -16,10 +16,11 @@ import (
 const maxBatchControlIDs = 100
 
 type taskControlResult struct {
-	ID     string `json:"id"`
-	Paused bool   `json:"paused"`
-	Queued bool   `json:"queued"`
-	Status string `json:"status"`
+	ID           string `json:"id"`
+	Paused       bool   `json:"paused"`
+	Queued       bool   `json:"queued"`
+	PriorityRank int64  `json:"priority_rank,omitempty"`
+	Status       string `json:"status"`
 }
 
 type intentControlResult struct {
@@ -151,6 +152,45 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		s.startAdmittedTask(t, mode)
 		out.Status = "running"
 		log.Printf("[control] task %s 强制启动（忽略并发上限）", t.ID)
+	case "priority_enqueue":
+		// 加入优先队列：仍然是排队状态，不绕过并发上限；下一个空位优先拉它。
+		s.concMu.Lock()
+		defer s.concMu.Unlock()
+		current, exists := s.m.Task(t.ID)
+		if !exists || current != t || s.engine.IsDeleting(t.ID) {
+			return out, fmt.Errorf("任务正在删除，无法控制")
+		}
+		if !s.engine.beginTaskOperation(t.ID) {
+			return out, fmt.Errorf("任务正在删除，无法控制")
+		}
+		defer s.engine.decInflight(t.ID)
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) {
+			return out, fmt.Errorf("终态任务不能加入优先队列")
+		}
+		if !lifecycle.Queued || lifecycle.Paused {
+			return out, fmt.Errorf("仅排队中的任务可以加入优先队列")
+		}
+		rank, err := s.m.AddTaskToPriorityQueue(t.ID)
+		if err != nil {
+			return out, fmt.Errorf("加入优先队列失败：%w", err)
+		}
+		out.Status, out.Queued, out.PriorityRank = "queued", true, rank
+		log.Printf("[control] task %s 加入优先队列（第 %d 位）", t.ID, rank)
+	case "priority_remove":
+		// 移出优先队列：回到普通 FIFO 排队（保留原 queued_at，不丢排队位置）。
+		s.concMu.Lock()
+		defer s.concMu.Unlock()
+		if s.engine.IsDeleting(t.ID) || !s.engine.beginTaskOperation(t.ID) {
+			return out, fmt.Errorf("任务正在删除，无法控制")
+		}
+		defer s.engine.decInflight(t.ID)
+		if err := s.m.RemoveTaskFromPriorityQueue(t.ID); err != nil {
+			return out, err
+		}
+		lifecycle := t.lifecycleSnapshot()
+		out.Status, out.Queued = "queued", lifecycle.Queued
+		log.Printf("[control] task %s 移出优先队列", t.ID)
 	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
@@ -235,9 +275,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, fmt.Errorf("action must be pause|resume|force_start|priority_enqueue|priority_remove")
 	}
-	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续"}[action])
+	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续", "priority_enqueue": "已加入优先队列", "priority_remove": "已移出优先队列"}[action])
 	return out, nil
 }
 

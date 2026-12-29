@@ -18,6 +18,7 @@
 #   ./update.sh list            本地镜像 + 备份列表
 #   ./update.sh import <file>   离线导入镜像（tar / tar.gz）并切换
 #   ./update.sh local           源码部署：拉代码 + 重新编译，替换 ./artex
+#   ./update.sh watch           页面一键更新的宿主侧助手（轮询 state/update-bus/）
 #
 # 备份内容（backups/<时间戳>/）：
 #   image.txt   更新前的镜像引用与 digest（回滚靠它）
@@ -71,6 +72,8 @@ load_env() {
   SERVICE="artex-$PROFILE"
   local d="${ARTEX_DATA_DIR:-./data}"
   case "$d" in /*) DATA_DIR="$d" ;; *) DATA_DIR="$(cd "$(dirname "$COMPOSE")" && pwd)/${d#./}" ;; esac
+  local sd="${ARTEX_STATE_DIR:-./state}"
+  case "$sd" in /*) STATE_DIR="$sd" ;; *) STATE_DIR="$(cd "$(dirname "$COMPOSE")" && pwd)/${sd#./}" ;; esac
   CONTAINER="${ARTEX_CONTAINER_NAME:-artex-hs}"
   PORT="${ARTEX_LISTEN_ADDR:-:8801}"
   PORT="${PORT##*:}"
@@ -404,6 +407,82 @@ cmd_local() {
   ok "编译完成 → $ROOT/artex（重启服务后生效）"
 }
 
+# ── 页面一键更新的宿主侧助手 ─────────────────────────────
+# 容器内服务把请求写到 $STATE_DIR/update-bus/request（挂在 /app/state/update-bus），
+# 本进程轮询到后调用同一份 update.sh to，完成备份、拉镜像、重建容器与失败回滚；
+# 状态写 status，页面再通过 /api/update/status 读取。容器被重建不影响助手。
+write_bus_status() { # $1=state $2=target $3=from $4=request_id $5=message $6=started
+  local state="$1" target="$2" from="$3" rid="$4" msg="$5" started="$6"
+  [ -n "$started" ] || started="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  local tmp="$STATE_DIR/update-bus/status.tmp"
+  {
+    printf 'state=%s\n' "$state"
+    printf 'target=%s\n' "$target"
+    printf 'from=%s\n' "$from"
+    printf 'request_id=%s\n' "$rid"
+    printf 'message=%s\n' "$msg"
+    printf 'started_at=%s\n' "$started"
+    printf 'updated_at=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  } > "$tmp"
+  mv -f "$tmp" "$STATE_DIR/update-bus/status"
+}
+
+cmd_watch() {
+  load_env
+  local bus="$STATE_DIR/update-bus"
+  mkdir -p "$bus"
+  chmod 700 "$bus" 2>/dev/null || true
+  local pidfile="$bus/watcher.pid"
+  if [ -f "$pidfile" ]; then
+    local oldpid; oldpid="$(cat "$pidfile" 2>/dev/null || true)"
+    if [ -n "$oldpid" ] && [ "$oldpid" != "$$" ] && kill -0 "$oldpid" 2>/dev/null; then
+      info "更新助手已在运行（PID $oldpid）"
+      return 0
+    fi
+  fi
+  echo "$$" > "$pidfile"
+  trap 'rm -f "$pidfile"' EXIT
+  info "更新助手已启动（PID $$），监听 $bus"
+  while true; do
+    printf '%s\n' "$(date +%s)" > "$bus/heartbeat.tmp" 2>/dev/null && mv -f "$bus/heartbeat.tmp" "$bus/heartbeat" 2>/dev/null || true
+    if [ -f "$bus/request" ] && [ ! -f "$bus/running" ]; then
+      if ! mv -f "$bus/request" "$bus/running" 2>/dev/null; then
+        sleep 1
+        continue
+      fi
+      local rid="" target=""
+      while IFS='=' read -r k v; do
+        case "$k" in
+          id) rid="$v" ;;
+          target) target="$v" ;;
+        esac
+      done < "$bus/running"
+      if ! printf '%s' "$target" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        write_bus_status "failed" "$target" "" "$rid" "非法版本号：$target" ""
+        rm -f "$bus/running"
+        sleep 1
+        continue
+      fi
+      local from started rc=0
+      from="$(version_of 2>/dev/null || echo "$IMAGE_TAG")"
+      started="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+      : > "$bus/update.log"
+      write_bus_status "running" "$target" "$from" "$rid" "正在备份数据库、拉取镜像并重建容器…" "$started"
+      info "收到页面更新请求：$target（请求 $rid）"
+      bash "$0" to "$target" >> "$bus/update.log" 2>&1 || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        write_bus_status "done" "$target" "$from" "$rid" "已升级到 $target" "$started"
+        info "页面更新完成：$target"
+      else
+        write_bus_status "failed" "$target" "$from" "$rid" "更新失败（退出码 $rc），请查看更新日志" "$started"
+        warn "页面更新失败：$target（退出码 $rc）"
+      fi
+      rm -f "$bus/running"
+    fi
+    sleep 2
+  done
+}
+
 cmd_help() {
   # 打印文件头的注释块：从第 2 行到 `set -euo pipefail` 之前。
   sed -n '2,/^set -euo/{
@@ -422,6 +501,7 @@ case "${1:-help}" in
   list|ls)  shift || true; cmd_list "$@" ;;
   import)   shift || true; cmd_import "$@" ;;
   local)    shift || true; cmd_local "$@" ;;
+  watch)    shift || true; cmd_watch "$@" ;;
   help|-h|--help) cmd_help ;;
-  *) die "未知命令：$1（可用：check / to / rollback / backup / list / import / local）" ;;
+  *) die "未知命令：$1（可用：check / to / rollback / backup / list / import / local / watch）" ;;
 esac

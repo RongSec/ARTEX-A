@@ -30,6 +30,7 @@ import {
   PauseIcon,
   PlayIcon,
   ExternalLinkIcon,
+  ListOrderedIcon,
   Zap as ZapIcon,
 } from "lucide-react";
 
@@ -60,6 +61,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
 import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
 import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dialog";
+import { PriorityQueueDialog } from "@/components/priority-queue-dialog";
 import { api } from "@/lib/api";
 import { deriveProjectState, projectStateOrder } from "@/lib/project-status";
 import { departProjectTasks } from "@/lib/project-depart";
@@ -384,7 +386,7 @@ export function ProjectTaskTree({
     }
   }
 
-  async function controlTask(t: Task, action: "pause" | "resume" | "force_start") {
+  async function controlTask(t: Task, action: "pause" | "resume" | "force_start" | "priority_enqueue" | "priority_remove") {
     setBusyTask(t.id);
     try {
       const r = await api.controlTask(t.id, action);
@@ -393,7 +395,11 @@ export function ProjectTaskTree({
           ? `任务已暂停`
           : action === "force_start"
             ? `已强制启动（忽略并发上限）`
-            : `任务已继续${r.queued ? "，已进入队列" : ""}`,
+            : action === "priority_enqueue"
+              ? `已加入优先队列${r.priority_rank ? `（第 ${r.priority_rank} 位）` : ""}`
+              : action === "priority_remove"
+                ? "已移出优先队列"
+                : `任务已继续${r.queued ? "，已进入队列" : ""}`,
       );
       onRefresh();
     } catch (e) {
@@ -454,6 +460,7 @@ export function ProjectTaskTree({
           <p className="text-muted-foreground text-sm">按项目分组的任务树；展开项目看任务，操作与列表页一致。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <PriorityQueueDialog onChanged={onRefresh} />
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -747,7 +754,17 @@ export function ProjectTaskTree({
                           <FindingCells f={t.findings} />
                         </TableCell>
                         <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
-                          {t.queued ? "排队" : (t.in_flight ?? 0) > 0 ? `${t.in_flight} 运行` : "—"}
+                          {t.queued && t.priority_rank ? (
+                            <span className="font-medium text-orange-600 dark:text-orange-400" title="优先队列位次">
+                              优先 #{t.priority_rank}
+                            </span>
+                          ) : t.queued ? (
+                            "排队"
+                          ) : (t.in_flight ?? 0) > 0 ? (
+                            `${t.in_flight} 运行`
+                          ) : (
+                            "—"
+                          )}
                         </TableCell>
                         <TableCell className="text-muted-foreground text-xs tabular-nums">
                           {fmtWhen(t.last_activity || t.created_at)}
@@ -780,6 +797,18 @@ export function ProjectTaskTree({
                                 onClick={() => void controlTask(t, "force_start")}
                               >
                                 <ZapIcon className="size-4" />
+                              </Button>
+                            ) : null}
+                            {t.queued ? (
+                              <Button
+                                size="icon"
+                                variant={t.priority_rank ? "secondary" : "ghost"}
+                                aria-label={t.priority_rank ? "移出优先队列" : "优先排队"}
+                                title={t.priority_rank ? `已在优先队列第 ${t.priority_rank} 位，点击移出` : "优先排队：进入优先队列，有空位时先于普通排队任务启动"}
+                                disabled={busyTask === t.id}
+                                onClick={() => void controlTask(t, t.priority_rank ? "priority_remove" : "priority_enqueue")}
+                              >
+                                <ListOrderedIcon className="size-4" />
                               </Button>
                             ) : null}
                             <DeleteTaskDialog task={t} onDelete={deleteTask} />

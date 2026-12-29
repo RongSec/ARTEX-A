@@ -799,12 +799,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
 
-	// 版本检查（只读）。程序内不再执行更新动作——下载/换装/回滚已删除，
-	// 升级统一走仓库根目录的 update.sh（拉完整镜像 + 数据库备份 + 可回滚）。
+	// 版本检查（只读）。页面「立即更新」只写更新请求文件，由宿主机 update.sh watch
+	// 执行完整升级（拉镜像 + 数据库备份 + 可回滚），不在容器进程内换文件。
 	// 仍然走默认的 JWT 鉴权（auth.go 只放行 /api/auth/* 和 /api/health）。
 	mux.HandleFunc("GET /api/update/check", s.updateCheck)
+	mux.HandleFunc("GET /api/update/status", s.updateStatus)
+	mux.HandleFunc("POST /api/update/apply", s.updateApply)
 
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
+	mux.HandleFunc("GET /api/tasks/priority-queue", s.priorityQueueList)
+	mux.HandleFunc("POST /api/tasks/priority-queue/reorder", s.priorityQueueReorder)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
 	mux.HandleFunc("POST /api/task-categories", s.pgCreateTaskCategory)
@@ -1492,8 +1496,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" && req.Action != "force_start" {
-		writeErr(w, 400, "action must be pause|resume|force_start")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "force_start" && req.Action != "priority_enqueue" && req.Action != "priority_remove" {
+		writeErr(w, 400, "action must be pause|resume|force_start|priority_enqueue|priority_remove")
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)

@@ -47,6 +47,7 @@ type Task struct {
 	// finer than CreatedAt so several tasks enqueued in the same second retain
 	// their real FIFO order.
 	QueuedAt           int64   `json:"queued_at,omitempty"`
+	PriorityRank       int64   `json:"priority_rank,omitempty"`
 	QueueMode          string  `json:"queue_mode,omitempty"`
 	ParentRef          string  `json:"parent_ref,omitempty"`     // 父任务 id(编排 spawn 记录)
 	LLMProfileID       *int64  `json:"llm_profile_id,omitempty"` // 指定运行本任务 planner/worker 的 LLM 配置;nil=用全局激活配置
@@ -103,6 +104,7 @@ type taskLifecycleState struct {
 	Paused                bool
 	Queued                bool
 	QueuedAt              int64
+	PriorityRank          int64
 	QueueMode             string
 	CompletedAt           int64
 	FirstRunAt            int64
@@ -142,6 +144,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		Paused:           t.Paused,
 		Queued:           t.Queued,
 		QueuedAt:         t.QueuedAt,
+		PriorityRank:     t.PriorityRank,
 		QueueMode:        t.QueueMode,
 		CompletedAt:      t.CompletedAt,
 		FirstRunAt:       t.FirstRunAt,
@@ -174,6 +177,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.Paused = state.Paused
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
+	t.PriorityRank = state.PriorityRank
 	t.QueueMode = state.QueueMode
 	t.CompletedAt = state.CompletedAt
 	t.FirstRunAt = state.FirstRunAt
@@ -1155,7 +1159,7 @@ func taskFromPG(m *Manager, pt *pgdb.Task, store *pgdb.ExplorationStore, ic *int
 		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
-		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
+		QueuedAt: unixNanoOrZero(pt.QueuedAt), PriorityRank: pt.PriorityRank, QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID,
@@ -1516,6 +1520,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	}
 
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
+	var priorityRank sql.NullInt64
 	var committedMode string
 	err = m.pg.QueryRow(`UPDATE tasks
 	SET status=$2,
@@ -1529,6 +1534,10 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN NOT $3 THEN NULL
 	        WHEN $5 AND queued THEN COALESCE(queued_at, now())
 	        ELSE now()
+	    END,
+	    priority_rank=CASE
+	        WHEN $3 AND $2 NOT IN ('done','failed','timeout') THEN priority_rank
+	        ELSE NULL
 	    END,
 	    queue_mode=CASE
 	        WHEN NOT $3 THEN ''
@@ -1544,8 +1553,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at, priority_rank`, n, status, queued, mode, preservePosition, expectedStatus).
+		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt, &priorityRank)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
@@ -1563,6 +1572,10 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 			state.QueuedAt = 0
 			if queuedAt.Valid {
 				state.QueuedAt = queuedAt.Time.UnixNano()
+			}
+			state.PriorityRank = 0
+			if priorityRank.Valid {
+				state.PriorityRank = priorityRank.Int64
 			}
 			state.CompletedAt = 0
 			if completedAt.Valid {
@@ -1594,6 +1607,7 @@ func (m *Manager) ForcePausedInMemory(id string) {
 			st.Paused = true
 			st.Queued = false
 			st.QueuedAt = 0
+			st.PriorityRank = 0
 		})
 	}
 }
@@ -1613,6 +1627,7 @@ func (m *Manager) SyncProjectQueuedPausedInMemory(projectID int64) int {
 			t.updateLifecycle(func(st *taskLifecycleState) {
 				st.Paused = true
 				st.Queued = false
+				st.PriorityRank = 0
 				// 刻意保留 QueuedAt：它是「这个任务入过队」的证据，
 				// resolvedTaskStatus 靠它区分「项目暂停」与「仅创建不执行（待发车）」。
 			})
@@ -1635,7 +1650,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	}
 	var mode, newStatus string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL,
+		SET paused=true, queued=false, queued_at=NULL, priority_rank=NULL,
 		    status=CASE WHEN status='running' THEN 'created' ELSE status END
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
@@ -1652,6 +1667,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 			state.Paused = true
 			state.Queued = false
 			state.QueuedAt = 0
+			state.PriorityRank = 0
 			state.QueueMode = mode
 			// 状态归一化（2026-12-24）：暂停任务不再保留持久化的 running，
 			// 与 #83/#90/#106 的 created+paused 约定一致，消除 running+paused 矛盾行。
@@ -1719,10 +1735,85 @@ func (m *Manager) DequeueTask(id string, clearMode bool) error {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Queued = false
 			state.QueuedAt = 0
+			state.PriorityRank = 0
 			if clearMode {
 				state.QueueMode = ""
 			}
 		})
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// AddTaskToPriorityQueue puts a queued task into the priority admission queue.
+// Callers must serialize with admission/reconcile (Server.concMu).
+func (m *Manager) AddTaskToPriorityQueue(id string) (int64, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	rank, err := m.pg.AddTaskToPriorityQueue(n)
+	if err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.PriorityRank = rank
+		})
+	}
+	m.mu.Unlock()
+	return rank, nil
+}
+
+// RemoveTaskFromPriorityQueue clears a task's priority marker without changing
+// its queued state. Callers must serialize with admission/reconcile.
+func (m *Manager) RemoveTaskFromPriorityQueue(id string) error {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return err
+	}
+	if err := m.pg.RemoveTaskFromPriorityQueue(n); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.PriorityRank = 0
+		})
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// ReorderPriorityQueue rewrites priority ranks to the given order (1..N).
+// Callers must serialize with admission/reconcile.
+func (m *Manager) ReorderPriorityQueue(ids []string) error {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	nums := make([]int64, len(ids))
+	for i, id := range ids {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return err
+		}
+		nums[i] = n
+	}
+	if err := m.pg.ReorderTaskPriorityQueue(nums); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	for i, id := range ids {
+		if t := m.tasks[id]; t != nil {
+			rank := int64(i + 1)
+			t.updateLifecycle(func(state *taskLifecycleState) {
+				state.PriorityRank = rank
+			})
+		}
 	}
 	m.mu.Unlock()
 	return nil
@@ -1796,6 +1887,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 			state.Paused = false
 			state.Queued = false
 			state.QueuedAt = 0
+			state.PriorityRank = 0
 			if state.CompletedAt == 0 {
 				state.CompletedAt = time.Now().Unix()
 			}
@@ -1829,6 +1921,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 				state.Paused = false
 				state.Queued = false
 				state.QueuedAt = 0
+				state.PriorityRank = 0
 				if state.CompletedAt == 0 {
 					state.CompletedAt = time.Now().Unix()
 				}

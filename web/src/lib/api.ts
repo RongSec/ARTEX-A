@@ -144,6 +144,8 @@ import type {
   TrafficHost,
   TrafficResp,
   UpdateCheck,
+  UpdateStatus,
+  PriorityQueueItem,
   UsageStats,
   VulnCVESummary,
   VulnDetail,
@@ -519,8 +521,11 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  controlTask: (id: string, action: "pause" | "resume" | "force_start") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  controlTask: (id: string, action: "pause" | "resume" | "force_start" | "priority_enqueue" | "priority_remove") =>
+    post<{ id: string; paused: boolean; queued: boolean; priority_rank?: number; status: string }>(`/tasks/${id}/control`, { action }),
+  priorityQueue: () => get<{ items: PriorityQueueItem[] }>("/tasks/priority-queue"),
+  reorderPriorityQueue: (ids: string[]) =>
+    post<{ items: PriorityQueueItem[] }>("/tasks/priority-queue/reorder", { ids }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
@@ -2058,6 +2063,8 @@ export const api = {
   // 注意：程序内不再执行更新——下载/换装/回滚已删除，升级统一走 update.sh
   // （拉完整镜像 + 数据库备份 + 可回滚）。这里只有查询。
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
+  updateStatus: () => get<UpdateStatus>("/update/status"),
+  applyUpdate: (target: string) => post<{ accepted: boolean; request_id: string; target: string; state: string }>("/update/apply", { target }),
 
   // ---- 发现证据截图（artex-hs T16(3/3)，/api/findings/{id}/evidence）----
   // {id}=findings 表 id（与 detail 页句柄/finding_traffic_* 兄弟路由同口径）。
