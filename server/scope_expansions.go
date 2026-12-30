@@ -105,6 +105,9 @@ func (s *Server) recordScopeExpansionOutcome(req db.ScopeExpansionRequest, ts db
 	if actor == "ai" {
 		prefix = "范围扩张 AI 审计"
 	}
+	if actor == "timeout" {
+		prefix = "范围扩张审批超时"
+	}
 	msg := fmt.Sprintf("%s #%d：%s → %s（策略 %s）", prefix, req.ID, req.Candidate, req.State, req.Policy)
 	switch decision {
 	case "approve":
@@ -128,6 +131,9 @@ func (s *Server) recordScopeExpansionOutcome(req db.ScopeExpansionRequest, ts db
 			if actor == "ai" {
 				by = "AI 审计"
 			}
+			if actor == "timeout" {
+				by = "审批超时"
+			}
 			t.NotifyScopeChange("scope_approved", fmt.Sprintf("范围扩张申请 #%d 已批准（%s%s）：%s [scope #%d]", req.ID, by, modeLabel, req.Suggestion, req.ScopeID))
 		}
 	} else if req.State == db.ScopeStateRejected {
@@ -135,6 +141,9 @@ func (s *Server) recordScopeExpansionOutcome(req db.ScopeExpansionRequest, ts db
 			by := ""
 			if actor == "ai" {
 				by = "AI 审计"
+			}
+			if actor == "timeout" {
+				by = "审批超时"
 			}
 			t.NotifyScopeChange("scope_rejected", fmt.Sprintf("范围扩张申请 #%d 已拒绝（%s）：%s [scope #%d]", req.ID, by, req.Candidate, req.ScopeID))
 		}

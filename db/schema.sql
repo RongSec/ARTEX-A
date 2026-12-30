@@ -897,6 +897,7 @@ ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_state TEXT N
 ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_decision TEXT NOT NULL DEFAULT '';
 ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_trace JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE scope_expansion_requests ADD COLUMN IF NOT EXISTS audit_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_scope_expansion_audit_queue
     ON scope_expansion_requests(created_at, id)

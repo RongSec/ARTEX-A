@@ -40,11 +40,6 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	// mcpReg 持有已连接 MCP 的工具（注入 worker 工具集，2026-12-07）
-	mcpReg struct {
-		mu      sync.RWMutex
-		byAgent map[string]*mcpToolCacheEntry
-	}
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
@@ -367,7 +362,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.wireHoneypotSandboxRuntime()
 	s.startHoneypotBudgetWatchdog(s.ctx)
 	s.startHoneypotSandboxSweeper(s.ctx)
-	s.mcpReg.byAgent = map[string]*mcpToolCacheEntry{}
 	return s
 }
 

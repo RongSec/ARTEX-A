@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 )
 
@@ -60,5 +61,27 @@ func TestScopeAuditPromptContract(t *testing.T) {
 	already := intercept.EffectiveScopeAuditPrompt("规则\n\n" + intercept.ScopeAuditOutputContract)
 	if strings.Count(already, intercept.ScopeAuditOutputContract) != 1 {
 		t.Fatalf("contract should not be duplicated")
+	}
+	// 审计输入必须把操作员登记的测试资产与约束交给模型，且明确 kind=ip 的 exact 语义；
+	// 提示词必须允许并指导模型调用只读取证工具补充上下文。
+	for _, needle := range []string{"task_assets", "task_constraints", "kind=ip", "IP/32（全端口）", "同一批、同一 kind", "取证工具", "read_transcript", "read_artifact", "evidence"} {
+		if !strings.Contains(def, needle) {
+			t.Fatalf("default prompt missing %q", needle)
+		}
+	}
+}
+
+func TestFormatScopeAuditAsset(t *testing.T) {
+	port := 31906
+	a := &db.Asset{Type: "service", URL: "http://10.6.244.94:31906", TaskSource: "task", Port: &port}
+	if got := formatScopeAuditAsset(a); got != "service http://10.6.244.94:31906 [source=task]" {
+		t.Fatalf("service asset format = %q", got)
+	}
+	ip := &db.Asset{Type: "ip", IP: "10.6.244.87", TaskSource: "task"}
+	if got := formatScopeAuditAsset(ip); got != "ip 10.6.244.87 [source=task]" {
+		t.Fatalf("ip asset format = %q", got)
+	}
+	if got := formatScopeAuditAsset(nil); got != "" {
+		t.Fatalf("nil asset = %q", got)
 	}
 }

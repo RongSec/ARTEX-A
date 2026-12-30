@@ -74,7 +74,7 @@ load_env() {
   case "$d" in /*) DATA_DIR="$d" ;; *) DATA_DIR="$(cd "$(dirname "$COMPOSE")" && pwd)/${d#./}" ;; esac
   local sd="${ARTEX_STATE_DIR:-./state}"
   case "$sd" in /*) STATE_DIR="$sd" ;; *) STATE_DIR="$(cd "$(dirname "$COMPOSE")" && pwd)/${sd#./}" ;; esac
-  CONTAINER="${ARTEX_CONTAINER_NAME:-artex-hs}"
+  CONTAINER="${ARTEX_CONTAINER_NAME:-artex-a}"
   PORT="${ARTEX_LISTEN_ADDR:-:8801}"
   PORT="${PORT##*:}"
   if [ "$PROFILE" = "desktop" ] && [ -n "${ARTEX_HTTP_PORT:-}" ]; then PORT="$ARTEX_HTTP_PORT"; fi
@@ -88,24 +88,40 @@ load_env() {
   fi
 }
 
-version_of() { # 读运行中容器的版本（/api/health）
+health_ok() {
   local r
-  if command -v curl >/dev/null 2>&1; then
-    r="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
-  else
-    r="$(docker exec "$CONTAINER" curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
-  fi
-  [ -n "$r" ] || return 1
-  printf '%s' "$r" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'
+  r="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
+  printf '%s' "$r" | grep -q '"ok":true'
+}
+
+# 读运行中容器的版本：/api/health 未认证响应为防指纹不返回 version，宿主机
+# 匿名 curl 解析不到版本。优先取运行容器实际使用的镜像 tag，其次看镜像的
+# OCI version 标签，最后兼容旧容器可能返回 version 的 health 响应。
+version_of() {
+  local ref tag label r
+  ref="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
+  tag="${ref##*:}"
+  case "$tag" in
+    v[0-9]*.[0-9]*.[0-9]*) printf '%s' "$tag"; return 0 ;;
+  esac
+  label="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$CONTAINER" 2>/dev/null || true)"
+  case "$label" in
+    v[0-9]*.[0-9]*.[0-9]*) printf '%s' "$label"; return 0 ;;
+  esac
+  r="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
+  tag="$(printf '%s' "$r" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+  [ -n "$tag" ] || return 1
+  printf '%s' "$tag"
 }
 
 # ── 版本查询 ─────────────────────────────────────────────
 latest_tag() {
   command -v curl >/dev/null 2>&1 || { warn "缺少 curl，无法查询 GitHub"; return 1; }
-  local auth=()
+  local auth=() json
   [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-  curl -fsSL --max-time 30 "${auth[@]}" "$REPO_API" \
-    | grep -m1 '"tag_name"' | sed 's/.*"[[:space:]]*:[[:space:]]*"//;s/".*//'
+  # 先完整拉取再解析，避免 set -o pipefail 下 grep -m1 提前关管道让 curl 报 23。
+  json="$(curl -fsSL --max-time 30 "${auth[@]}" "$REPO_API")" || return 1
+  printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
 # ── 镜像操作 ─────────────────────────────────────────────
@@ -157,14 +173,26 @@ write_ref() { # $1=tag  → 写回 .env 的 ARTEX_IMAGE
 }
 
 wait_health() { # $1=期望 tag（可空），$2=超时秒
-  local expect="${1:-}" timeout="${2:-120}" i=0 v
+  local expect="${1:-}" timeout="${2:-120}" i=0 v want_id has_id
+  want_id=""
+  if [ -n "$expect" ]; then
+    want_id="$(docker image inspect -f '{{.Id}}' "${IMAGE_REPO}:${expect}" 2>/dev/null || true)"
+  fi
   while [ "$i" -lt "$timeout" ]; do
-    if v="$(version_of)"; then
-      ok "健康检查通过，运行版本：$v"
-      if [ -n "$expect" ] && [ "${v#v}" != "${expect#v}" ]; then
-        warn "版本与目标 ${expect} 不一致——可能容器没重建，或拉到的是同名旧镜像"
-        return 1
+    if health_ok; then
+      v="$(version_of 2>/dev/null || true)"
+      if [ -n "$expect" ]; then
+        has_id="$(docker inspect -f '{{.Image}}' "$CONTAINER" 2>/dev/null || true)"
+        if [ -n "$want_id" ] && [ "$has_id" != "$want_id" ]; then
+          warn "容器镜像还不是目标 ${expect}（当前 ${has_id:0:12}，目标 ${want_id:0:12}），继续等待容器重建…"
+          sleep 2; i=$((i + 2)); continue
+        fi
+        if [ "${v#v}" != "${expect#v}" ]; then
+          warn "版本与目标 ${expect} 不一致（当前 ${v:-未知}）——可能容器没重建，或拉到的是同名旧镜像"
+          return 1
+        fi
       fi
+      ok "健康检查通过，运行版本：${v:-未知}"
       return 0
     fi
     sleep 2; i=$((i + 2))
@@ -264,21 +292,40 @@ cmd_to() {
 
   info "升级 $IMAGE_TAG → $tag"
 
-  local dir=""
+  local prev="$REF"
+  local dir="" reuse=""
   if [ "$no_backup" = "1" ]; then
     warn "--no-backup：跳过备份"
   else
-    dir="$BACKUP_ROOT/$(date '+%Y%m%d-%H%M%S')"
-    info "备份当前状态 → $dir"
-    backup "$dir"
+    # 上一次同源→同目标升级如果失败并回滚，已经完整做过一次数据库备份；
+    # 直接复用那份备份，避免 45GB 数据库反复 pg_dump 几十分钟并挤爆磁盘。
+    for f in "$BACKUP_ROOT"/*/upgrade.txt; do
+      [ -f "$f" ] || continue
+      local d; d="$(dirname "$f")"
+      if [ -s "$d/db.dump" ] && grep -qx "from=$prev" "$f" && grep -qx "to=$tag" "$f"; then
+        if [ -z "$reuse" ] || [ "$d" -nt "$reuse" ]; then reuse="$d"; fi
+      fi
+    done
+    if [ -n "$reuse" ]; then
+      dir="$reuse"
+      info "复用上次升级的同源备份 → $dir"
+    else
+      dir="$BACKUP_ROOT/$(date '+%Y%m%d-%H%M%S')"
+      info "备份当前状态 → $dir"
+      backup "$dir"
+    fi
+    mkdir -p "$dir"
+    umask 077
+    printf 'from=%s\nto=%s\ntime=%s\n' "$prev" "$tag" "$(date '+%F %T')" > "$dir/upgrade.txt"
   fi
 
   pull_image "$tag" || die "拉取 ${IMAGE_REPO}:${tag} 失败。离线环境请用 ./update.sh import <镜像tar>"
 
-  local prev="$REF"
   write_ref "$tag"
   info "重建容器…"
-  if compose_up && wait_health "$tag" 120; then
+  # 大库首次升级可能执行结构性迁移（例如 40GB llm_records_default 搬到日分区），
+  # 单事务复制可能需要几分钟到几十分钟，不能沿用 120 秒健康检查超时。
+  if compose_up && wait_health "$tag" 1800; then
     save_state "$prev" "$REF" "$dir"
     ok "已升级到 $tag"
     if [ -x "$ROOT/run.sh" ]; then
@@ -291,7 +338,9 @@ cmd_to() {
   warn "升级失败，自动回滚到 $prev"
   write_ref "${prev##*:}"
   compose_up || true
-  wait_health "" 90 || warn "回滚后健康检查仍未通过，请查看 ./run.sh logs"
+  # 回滚时旧容器可能还有被强杀进程遗留的数据库迁移事务持有 schema 锁，
+  # 放宽等待时间；超过后仍失败则提示检查 pg_stat_activity。
+  wait_health "" 300 || warn "回滚后健康检查仍未通过，请查看 ./run.sh logs 与 pg_stat_activity"
   die "已回滚。原因见上方日志与 $dir"
 }
 

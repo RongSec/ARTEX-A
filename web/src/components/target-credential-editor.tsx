@@ -5,9 +5,10 @@
 // 交互（按用户口径）：
 //   1) 上方大文本框粘贴所有资产（可混 URL/IP/IP:port/CIDR/域名，一行或逗号分隔）；
 //   2) 点「解析」按与后端同语义的 parseTargets 清洗 → 下方一行一个有效资产；
-//   3) 每行默认跟「用户名 + 密码」两个输入位；同一资产有多套口令时点列表
-//      下方中间的「添加凭据」再追加一行该资产（target 相同、凭据不同），
-//      从第二行起左侧不再重复显示资产输入，呈横置树状（资产 → 多条凭据）；
+//   3) 每行默认跟「用户名 + 密码」两个输入位；同一资产有多套口令时点该行
+//      删除按钮左侧的「添加凭据」加号（或列表下方中间的「添加凭据」）再追加
+//      一行该资产（target 相同、凭据不同），从第二行起左侧不再重复显示资产
+//      输入，呈横置树状（资产 → 多条凭据）；
 //   4) 列表下方最左侧的「添加资产」追加一条全新资产行；行尾垃圾桶删除这一条凭据行。
 //
 // 提交时：资产列表 = 行内 target 去重；凭据 = 每行一条 {target,type:password,...}。
@@ -21,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { parseTargets } from "@/lib/target-parse";
 
 export interface TargetCredRow {
@@ -213,6 +215,25 @@ export function TargetCredentialEditor({
     setPage(Math.floor(rows.length / pageSize));
   }
 
+  // 给指定资产追加一条凭据行：插到该资产已有凭据行的末尾，避免把同一资产的
+  // 凭据组拆开；清空搜索保证新行可见。
+  function addCredentialFor(rowIndex: number) {
+    const target = rows[rowIndex]?.target.trim() ?? "";
+    if (!target) return;
+    let lastIdx = rowIndex;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i]?.target.trim() === target) {
+        lastIdx = i;
+        break;
+      }
+    }
+    setFilter("");
+    const next = [...rows];
+    next.splice(lastIdx + 1, 0, { ...EMPTY_TARGET_ROW, target });
+    onChange(next);
+    setPage(Math.floor((lastIdx + 1) / pageSize));
+  }
+
   // 列表下方中间「添加凭据」：给最后一个已填写的资产追加一套账号密码。
   function addCredential() {
     let lastIdx = -1;
@@ -223,12 +244,7 @@ export function TargetCredentialEditor({
       }
     }
     if (lastIdx < 0) return;
-    setFilter("");
-    const t = rows[lastIdx].target.trim();
-    const next = [...rows];
-    next.splice(lastIdx + 1, 0, { ...EMPTY_TARGET_ROW, target: t });
-    onChange(next);
-    setPage(Math.floor((lastIdx + 1) / pageSize));
+    addCredentialFor(lastIdx);
   }
 
   function remove(i: number) {
@@ -303,10 +319,11 @@ export function TargetCredentialEditor({
               {f ? `匹配 ${filtered.length} / ${rows.length}` : ""}
             </span>
           </div>
-          <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] gap-1.5 px-0.5 text-[11px]">
+          <div className="text-muted-foreground grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] gap-1.5 px-0.5 text-[11px]">
             <span>资产</span>
             <span>用户名</span>
             <span>密码</span>
+            <span />
             <span />
           </div>
           {visibleRows.map(({ row, gi, showTarget }) => {
@@ -314,7 +331,7 @@ export function TargetCredentialEditor({
             return (
             <div
               key={i}
-              className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-1.5"
+              className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] items-center gap-1.5"
             >
               {showTarget ? (
                 <Input
@@ -346,6 +363,24 @@ export function TargetCredentialEditor({
                 onChange={(e) => patch(i, { password: e.target.value })}
                 disabled={disabled}
               />
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label="为该资产添加凭据"
+                    className="text-muted-foreground hover:text-foreground h-8 w-8 p-0"
+                    onClick={() => addCredentialFor(i)}
+                    disabled={disabled || !row.target.trim()}
+                  >
+                    <PlusIcon className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {row.target.trim() ? `为 ${row.target.trim()} 添加凭据` : "先填写资产，再添加凭据"}
+                </TooltipContent>
+              </Tooltip>
               <Button
                 type="button"
                 size="sm"
@@ -360,7 +395,7 @@ export function TargetCredentialEditor({
             </div>
             );
           })}
-          <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem] items-center gap-1.5">
+          <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_2rem_2rem] items-center gap-1.5">
             <Button
               type="button"
               size="sm"
@@ -383,6 +418,7 @@ export function TargetCredentialEditor({
             >
               <PlusIcon data-icon="inline-start" /> 添加凭据
             </Button>
+            <span />
             <span />
           </div>
           {pageCount > 1 && (

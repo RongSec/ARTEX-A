@@ -66,6 +66,8 @@ export function ScopeAuditCard() {
         prompt: clearPrompt ? "" : next.prompt,
         timeout_seconds: next.timeout_seconds,
         idle_timeout_seconds: next.idle_timeout_seconds,
+        approval_timeout_seconds: next.approval_timeout_seconds,
+        approval_timeout_action: next.approval_timeout_action,
       });
       setCfg(r.config);
       toast.success(okMsg ?? "范围扩张 AI 审计设置已保存（即时生效）");
@@ -99,6 +101,7 @@ export function ScopeAuditCard() {
       <p className="mt-1 text-muted-foreground text-xs leading-relaxed">
         独立开关，不是第三种范围策略：仅对 standard / strict 已按原流程生成的 <b>pending</b> 范围扩张事件做审计，不建议、也不接管基线内自动放行。
         模型可直接批准建议范围 / 仅批准精确值 / 拒绝；模型判不了（ask_human）、超时、出错或无法解析时保留人工审批。
+        超过下方「审批等待超时」仍未处理的待审批事件，会按「超时后默认动作」自动裁决（默认自动拒绝）。
       </p>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-5">
@@ -218,6 +221,54 @@ export function ScopeAuditCard() {
             无响应超时：模型连续无任何流式输出达到该秒数即中止本次审计；整体超时：单次审计（含上下文构建）的总时长上限。
             排队等待并发槽位的时间不计入超时。
           </p>
+
+          <div className="rounded-lg border p-3">
+            <p className="text-xs font-semibold text-muted-foreground">人工审批 / 待审批事件超时</p>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <Field label="审批等待超时（秒）">
+                <Input
+                  type="number"
+                  min={5}
+                  max={86400}
+                  value={cfg.approval_timeout_seconds}
+                  disabled={saving}
+                  onChange={(e) => {
+                    const n = parseInt(e.target.value, 10);
+                    if (n > 0) patch({ approval_timeout_seconds: n });
+                  }}
+                  onBlur={(e) => {
+                    const n = Math.min(86400, Math.max(5, parseInt(e.target.value, 10) || 300));
+                    if (n !== cfg.approval_timeout_seconds) patch({ approval_timeout_seconds: n });
+                    void saveCfg({ approval_timeout_seconds: n }, "审批超时设置已保存");
+                  }}
+                />
+              </Field>
+              <Field label="超时后默认动作">
+                <Select
+                  value={cfg.approval_timeout_action}
+                  disabled={saving}
+                  onValueChange={(v) =>
+                    void saveCfg(
+                      { approval_timeout_action: v as ScopeAuditConfig["approval_timeout_action"] },
+                      v === "allow" ? "已设置为超时自动允许" : "已设置为超时自动拒绝",
+                    )
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="deny">拒绝（自动拒绝）</SelectItem>
+                    <SelectItem value="allow">允许（自动批准建议范围）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              范围扩张申请超过该时长仍为待审批（包括 AI 审计关闭、判转人工、审计失败或纯人工审批）时，
+              系统按上方动作自动裁决并写入审批记录；默认 300 秒后自动拒绝。
+            </p>
+          </div>
         </div>
       </div>
     </div>

@@ -2,6 +2,16 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.57] - 2026-12-30
+
+### 范围扩张 AI 审计主动取证、MCP 懒加载与凭据/审批体验改进
+- **范围扩张 AI 审计升级为只读取证 Agent**：审计模型最多 4 轮按需调用 `read_transcript` / `search_activity` / `read_intent` / `read_file` / `read_artifact`，静态输入补充近期活动、意图活动、材料风险状态与正文节选；新增 `scope_expansion_requests.audit_trace` 持久化轮次、工具、引用证据与推理链，并在审批页展示「AI 取证记录」。修复 `read_artifact` 把材料 ID 当路径读取的问题，支持按 ID 查元信息与内容、风险材料阻断、目录越界校验与截断。
+- **范围扩张审批 UI 与超时**：意图独立成行、默认单行省略并可展开更多，历史表增加独立意图列；修正带 URL 候选重复显示端口的问题；待审批事件超时无操作时按配置自动允许/拒绝（默认 300 秒拒绝）。
+- **资产凭据编辑**：项目资产每一行在删除按钮左侧增加「添加凭据」加号按钮与悬浮提示，不再只有最后一个资产可添加。
+- **MCP 懒加载**：缓存 MCP 工具元数据与完整 input schema，agent 组装时仅暴露缓存元数据，首次实际调用工具时才启动对应 MCP 进程；启动自动发现仅补齐缺失/不完整缓存；worker 去掉重复 eager MCP 注入，降低 CPU 峰值。
+- **更新脚本修正**：`update.sh` 版本检查改用容器实际镜像 tag/OCI version 作为版本依据，修复匿名 `/api/health` 不返回 version 导致的等待/误判；同一源版本到目标版本升级失败回滚后复用已有数据库备份，避免重复 `pg_dump` 挤爆磁盘；默认容器名改为 `artex-a`。
+- **验证与发布**：测试机完成范围审计两轮主动取证（`read_artifact` + `read_file`）、`audit_trace` 落库与审批 UI 验收；前端 `next build`、定向 Go 单测与 `go build ./...` 通过；生产已先行部署 v0.4.57，随本 tag 正式发布 GitHub Release 与 Docker Hub 镜像。
+
 ## [v0.4.56] - 2026-12-30
 
 ### 存储 24h 真实增量、LLM 分区自愈与性能页平均值口径修复

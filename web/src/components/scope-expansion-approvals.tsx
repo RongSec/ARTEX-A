@@ -114,6 +114,16 @@ function auditConclusionText(req: ScopeExpansionRequest) {
 function candidateLabel(req: ScopeExpansionRequest) {
   const c = req.candidate || "—";
   if (!req.port) return c;
+  // 带 scheme 的候选（如 http://host:8080/）可能已经包含端口，不能只看结尾字符串，
+  // 否则会拼出 http://host:8080/:8080；用 URL 解析确认是否已有端口。
+  try {
+    const u = new URL(c);
+    if (u.port) return c;
+    u.port = String(req.port);
+    return u.toString();
+  } catch {
+    // 裸 host / IP 等非 URL 候选，继续走字符串拼接。
+  }
   if (c.endsWith(`:${req.port}`)) return c;
   return `${c}:${req.port}`;
 }
@@ -123,6 +133,61 @@ function MetaLine({ label, children }: { label: string; children: React.ReactNod
     <div className="flex min-w-0 flex-col gap-1">
       <span className="text-muted-foreground text-xs">{label}</span>
       <div className="min-w-0 break-words text-sm">{children}</div>
+    </div>
+  );
+}
+
+// ExpandableLine 默认只显示一行，实际发生溢出时才出现「展开更多」；用于意图、
+// 原因、AI 审计理由等可能很长的文本，避免每条审批记录被长文本撑开。
+function ExpandableLine({ text, empty = "—" }: { text?: string; empty?: string }) {
+  const value = (text ?? "").trim();
+  const [expanded, setExpanded] = React.useState(false);
+  const [overflowing, setOverflowing] = React.useState(false);
+  const ref = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    setExpanded(false);
+  }, [value]);
+
+  React.useEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return;
+    const measure = () => setOverflowing(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [value, expanded]);
+
+  if (!value) {
+    return <span className="text-muted-foreground text-sm">{empty}</span>;
+  }
+  return (
+    <div className="flex min-w-0 items-start gap-2">
+      <div
+        ref={ref}
+        title={expanded ? undefined : value}
+        className={cn(
+          "min-w-0 flex-1 break-words text-sm [overflow-wrap:anywhere]",
+          !expanded && "line-clamp-1",
+        )}
+      >
+        {value}
+      </div>
+      {expanded || overflowing ? (
+        <button
+          type="button"
+          className="text-primary shrink-0 text-xs underline-offset-4 hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? "收起" : "展开更多"}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -138,65 +203,120 @@ function EvidenceBlock({ text }: { text?: string }) {
   );
 }
 
-function RequestFields({ req }: { req: ScopeExpansionRequest }) {
+// AuditTraceBlock 展示范围审计模型主动取证得到的推理链与引用证据；旧记录没有该字段时不渲染。
+function AuditTraceBlock({ trace }: { trace?: ScopeExpansionRequest["audit_trace"] }) {
+  const chain = (trace?.chain ?? []).filter((s) => s.step || s.find || s.ref);
+  const evidence = (trace?.evidence ?? []).filter((e) => e.ref || e.quote);
+  if (!chain.length && !evidence.length) return null;
+  const tools = (trace?.tools_used ?? []).filter(Boolean);
   return (
-    <div className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      <MetaLine label="任务">
-        <a className="text-primary underline-offset-4 hover:underline" href={`/function/tasks/detail?id=${req.task_id}`}>
-          任务 #{req.task_id}
-        </a>
-      </MetaLine>
-      <MetaLine label="材料（artifact_id）">
-        {req.artifact_id ? (
-          <span>
-            #{req.artifact_id}
-            {req.artifact_name ? ` · ${req.artifact_name}` : ""}
+    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-dashed p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-muted-foreground text-xs">AI 取证记录</span>
+        {tools.length ? (
+          <span className="text-muted-foreground text-xs">
+            第 {trace?.rounds ?? "—"} 轮 · 工具：{tools.join("、")}
           </span>
-        ) : (
-          <span className="text-muted-foreground">未关联材料</span>
-        )}
-      </MetaLine>
+        ) : null}
+      </div>
+      {chain.length ? (
+        <ol className="flex min-w-0 flex-col gap-1.5 text-xs">
+          {chain.map((step, idx) => (
+            <li key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
+              <span className="font-medium text-foreground">{idx + 1}. {step.step || "取证步骤"}</span>
+              {step.find ? <span className="text-muted-foreground"> — {step.find}</span> : null}
+              {step.ref ? <span className="text-muted-foreground">（{step.ref}）</span> : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {evidence.length ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <span className="text-muted-foreground text-xs">引用证据</span>
+          <ul className="flex min-w-0 flex-col gap-1.5 text-xs">
+            {evidence.map((item, idx) => (
+              <li key={idx} className="min-w-0 rounded bg-muted/50 px-2 py-1 break-words [overflow-wrap:anywhere]">
+                {item.ref ? <span className="font-mono text-muted-foreground">{item.ref}</span> : null}
+                {item.quote ? <div className="mt-0.5 whitespace-pre-wrap font-mono">{item.quote}</div> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RequestFields({ req }: { req: ScopeExpansionRequest }) {
+  const intentText = req.intent_id
+    ? `#${req.intent_id}${req.intent_summary ? ` · ${req.intent_summary}` : ""}`
+    : "";
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
       <MetaLine label="意图（intent_id）">
-        {req.intent_id ? (
-          <span>
-            #{req.intent_id}
-            {req.intent_summary ? ` · ${req.intent_summary}` : ""}
-          </span>
-        ) : (
-          <span className="text-muted-foreground">未关联意图</span>
-        )}
+        {intentText ? <ExpandableLine text={intentText} /> : <span className="text-muted-foreground">未关联意图</span>}
       </MetaLine>
-      <MetaLine label="候选目标 / 端口">{candidateLabel(req)}</MetaLine>
-      <MetaLine label="范围类型">{req.kind || "—"}</MetaLine>
-      <MetaLine label="策略快照">{policyLabel(req.policy)}</MetaLine>
-      <MetaLine label="建议扩张结果">
-        <span className="font-medium text-foreground">{req.suggestion || "—"}</span>
-      </MetaLine>
-      <MetaLine label="原因">{req.reason || "—"}</MetaLine>
-      <MetaLine label="提交时间">{fmtTime(req.created_at)}</MetaLine>
-      {req.audit_state && req.audit_state !== "pending" ? (
-        <>
-          <MetaLine label="AI 审计结论">
-            <span className="inline-flex flex-wrap items-center gap-1.5">
-              {auditConclusionText(req)}
-              {auditBadge(req)}
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <MetaLine label="任务">
+          <a className="text-primary underline-offset-4 hover:underline" href={`/function/tasks/detail?id=${req.task_id}`}>
+            任务 #{req.task_id}
+          </a>
+        </MetaLine>
+        <MetaLine label="材料（artifact_id）">
+          {req.artifact_id ? (
+            <span>
+              #{req.artifact_id}
+              {req.artifact_name ? ` · ${req.artifact_name}` : ""}
             </span>
-          </MetaLine>
-          <MetaLine label={req.audit_state === "failed" ? "AI 审计失败原因" : "AI 审计理由"}>
-            {req.audit_reason || "—"}
-          </MetaLine>
-          <MetaLine label="AI 审计模型 / 时间">
-            {req.audit_model || "—"}
-            {req.audit_at ? ` · ${fmtTime(req.audit_at)}` : ""}
-          </MetaLine>
-        </>
-      ) : null}
-      {req.decided_at ? (
-        <>
-          <MetaLine label="裁决时间">{fmtTime(req.decided_at)}</MetaLine>
-          <MetaLine label="裁决备注">{req.decision_note || "—"}</MetaLine>
-        </>
-      ) : null}
+          ) : (
+            <span className="text-muted-foreground">未关联材料</span>
+          )}
+        </MetaLine>
+        <MetaLine label="候选目标 / 端口">{candidateLabel(req)}</MetaLine>
+        <MetaLine label="范围类型">{req.kind || "—"}</MetaLine>
+        <MetaLine label="策略快照">{policyLabel(req.policy)}</MetaLine>
+        <MetaLine label="建议扩张结果">
+          <span className="font-medium text-foreground">{req.suggestion || "—"}</span>
+        </MetaLine>
+        <MetaLine label="原因">
+          <ExpandableLine text={req.reason} />
+        </MetaLine>
+        <MetaLine label="提交时间">{fmtTime(req.created_at)}</MetaLine>
+        {req.audit_state && req.audit_state !== "pending" ? (
+          <>
+            <MetaLine label="AI 审计结论">
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                {auditConclusionText(req)}
+                {auditBadge(req)}
+              </span>
+            </MetaLine>
+            <div className="min-w-0 sm:col-span-2 lg:col-span-3">
+              <MetaLine label={req.audit_state === "failed" ? "AI 审计失败原因" : "AI 审计理由"}>
+                <ExpandableLine text={req.audit_reason} />
+              </MetaLine>
+            </div>
+            {req.audit_trace && (req.audit_trace.chain?.length || req.audit_trace.evidence?.length) ? (
+              <div className="min-w-0 sm:col-span-2 lg:col-span-3">
+                <AuditTraceBlock trace={req.audit_trace} />
+              </div>
+            ) : null}
+            <MetaLine label="AI 审计模型 / 时间">
+              {req.audit_model || "—"}
+              {req.audit_at ? ` · ${fmtTime(req.audit_at)}` : ""}
+            </MetaLine>
+          </>
+        ) : null}
+        {req.decided_at ? (
+          <>
+            <MetaLine label="裁决时间">{fmtTime(req.decided_at)}</MetaLine>
+            <div className="min-w-0 sm:col-span-2">
+              <MetaLine label="裁决备注">
+                <ExpandableLine text={req.decision_note} />
+              </MetaLine>
+            </div>
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -291,7 +411,7 @@ function HistoryTable({
           <TableHead className="w-8" />
           <TableHead>状态</TableHead>
           <TableHead>任务</TableHead>
-          <TableHead>来源（材料 / 意图）</TableHead>
+          <TableHead>意图</TableHead>
           <TableHead>候选目标</TableHead>
           <TableHead>建议范围</TableHead>
           <TableHead>提交时间</TableHead>
@@ -331,13 +451,18 @@ function HistoryTable({
                     #{req.task_id}
                   </a>
                 </TableCell>
-                <TableCell className="text-xs">
-                  <div className="flex flex-col gap-0.5">
-                    <span>{req.artifact_id ? `材料 #${req.artifact_id}${req.artifact_name ? ` · ${req.artifact_name}` : ""}` : "—"}</span>
-                    <span className="text-muted-foreground">
-                      {req.intent_id ? `意图 #${req.intent_id}${req.intent_summary ? ` · ${req.intent_summary}` : ""}` : "—"}
+                <TableCell className="max-w-64 text-xs">
+                  {req.intent_id ? (
+                    <span
+                      className="block truncate"
+                      title={`#${req.intent_id}${req.intent_summary ? ` · ${req.intent_summary}` : ""}`}
+                    >
+                      #{req.intent_id}
+                      {req.intent_summary ? ` · ${req.intent_summary}` : ""}
                     </span>
-                  </div>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
                 </TableCell>
                 <TableCell className="max-w-64 break-words text-sm">{candidateLabel(req)}</TableCell>
                 <TableCell className="max-w-72 break-words text-sm">{req.suggestion}</TableCell>

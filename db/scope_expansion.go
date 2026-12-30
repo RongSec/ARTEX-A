@@ -1,8 +1,10 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -46,6 +48,7 @@ type ScopeExpansionRequest struct {
 	AuditDecision  string     `json:"audit_decision,omitempty"`
 	AuditReason    string     `json:"audit_reason,omitempty"`
 	AuditModel     string     `json:"audit_model,omitempty"`
+	AuditTrace     json.RawMessage `json:"audit_trace,omitempty"`
 	AuditAt        *time.Time `json:"audit_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
@@ -233,6 +236,7 @@ DO UPDATE SET
   audit_decision = CASE WHEN $12 THEN '' ELSE scope_expansion_requests.audit_decision END,
   audit_reason = CASE WHEN $12 THEN '' ELSE scope_expansion_requests.audit_reason END,
   audit_model = CASE WHEN $12 THEN '' ELSE scope_expansion_requests.audit_model END,
+  audit_trace = CASE WHEN $12 THEN '{}'::jsonb ELSE scope_expansion_requests.audit_trace END,
   audit_at = CASE WHEN $12 THEN NULL ELSE scope_expansion_requests.audit_at END,
   updated_at = now()`,
 		ts.TaskID, ts.ID, nullablePositiveID(meta.ArtifactID), nullablePositiveID(meta.IntentID),
@@ -254,7 +258,7 @@ const scopeExpansionSelect = `
 SELECT r.id, r.task_id, r.scope_id, r.artifact_id, COALESCE(ta.name,''),
        r.intent_id, COALESCE(en.payload->>'summary',''), r.kind, r.candidate, r.port,
        r.evidence, r.reason, r.policy, r.suggestion, r.state, r.approval_mode, r.decision_note,
-       r.decided_at, r.audit_state, r.audit_decision, r.audit_reason, r.audit_model, r.audit_at,
+       r.decided_at, r.audit_state, r.audit_decision, r.audit_reason, r.audit_model, r.audit_trace, r.audit_at,
        r.created_at, r.updated_at,
        ts.kind, COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''),
        COALESCE(ts.source,''), COALESCE(ts.state,'approved'), COALESCE(ts.reason,''), COALESCE(ts.exact_only,false)
@@ -271,13 +275,14 @@ func scanScopeExpansionRequest(sc scopeExpansionScanner) (*ScopeExpansionRequest
 	var out ScopeExpansionRequest
 	var artifactID, intentID sql.NullInt64
 	var decidedAt, auditAt sql.NullTime
+	var auditTrace []byte
 	var scope TaskScope
 	var exactOnly bool
 	if err := sc.Scan(
 		&out.ID, &out.TaskID, &out.ScopeID, &artifactID, &out.ArtifactName,
 		&intentID, &out.IntentSummary, &out.Kind, &out.Candidate, &out.Port,
 		&out.Evidence, &out.Reason, &out.Policy, &out.Suggestion, &out.State, &out.ApprovalMode, &out.DecisionNote,
-		&decidedAt, &out.AuditState, &out.AuditDecision, &out.AuditReason, &out.AuditModel, &auditAt,
+		&decidedAt, &out.AuditState, &out.AuditDecision, &out.AuditReason, &out.AuditModel, &auditTrace, &auditAt,
 		&out.CreatedAt, &out.UpdatedAt,
 		&scope.Kind, &scope.Domain, &scope.Net, &scope.Value,
 		&scope.Source, &scope.State, &scope.Reason, &exactOnly,
@@ -299,6 +304,9 @@ func scanScopeExpansionRequest(sc scopeExpansionScanner) (*ScopeExpansionRequest
 	if auditAt.Valid {
 		t := auditAt.Time
 		out.AuditAt = &t
+	}
+	if len(auditTrace) > 0 {
+		out.AuditTrace = append(json.RawMessage(nil), auditTrace...)
 	}
 	scope.ID = out.ScopeID
 	scope.TaskID = out.TaskID
@@ -529,7 +537,7 @@ func (rs ScopeRuleSet) AllowsTarget(host string, port int) bool {
 func (s *AssetStore) ResetStaleScopeExpansionAudits() (int64, error) {
 	res, err := s.db.Exec(`
 UPDATE scope_expansion_requests
-SET audit_state='pending', audit_decision='', audit_reason='', audit_model='', audit_at=NULL, updated_at=now()
+SET audit_state='pending', audit_decision='', audit_reason='', audit_model='', audit_trace='{}'::jsonb, audit_at=NULL, updated_at=now()
 WHERE state='pending' AND audit_state='running'`)
 	if err != nil {
 		return 0, err
@@ -563,6 +571,32 @@ LIMIT $1`, limit)
 	return ids, rows.Err()
 }
 
+// ListExpiredPendingScopeExpansionIDs returns still-pending events created at or
+// before cutoff, oldest first. Used by the approval-timeout sweeper.
+func (s *AssetStore) ListExpiredPendingScopeExpansionIDs(cutoff time.Time, limit int) ([]int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+SELECT id FROM scope_expansion_requests
+WHERE state='pending' AND created_at <= $1
+ORDER BY created_at ASC, id ASC
+LIMIT $2`, cutoff, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // ClaimScopeExpansionAudit atomically moves one event from pending→running so
 // multiple workers/ticks never audit the same pending request twice.
 func (s *AssetStore) ClaimScopeExpansionAudit(id int64) (bool, error) {
@@ -578,8 +612,9 @@ WHERE id=$1 AND state='pending' AND audit_state='pending'`, id)
 }
 
 // RecordScopeExpansionAudit stores the model audit outcome without changing the
-// human approval state. decision empty for failed/skipped runs.
-func (s *AssetStore) RecordScopeExpansionAudit(id int64, state, decision, reason, model string) error {
+// human approval state. decision empty for failed/skipped runs. Optional trace
+// is the evidence/chain JSON produced by the agentic auditor.
+func (s *AssetStore) RecordScopeExpansionAudit(id int64, state, decision, reason, model string, trace ...json.RawMessage) error {
 	state = strings.ToLower(strings.TrimSpace(state))
 	switch state {
 	case "pending", "running", "done", "failed", "skipped":
@@ -589,10 +624,14 @@ func (s *AssetStore) RecordScopeExpansionAudit(id int64, state, decision, reason
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	reason = truncateScopeRunes(reason, 2000)
 	model = truncateScopeRunes(model, 200)
+	traceText := "{}"
+	if len(trace) > 0 && len(bytes.TrimSpace(trace[0])) > 0 && json.Valid(trace[0]) {
+		traceText = string(trace[0])
+	}
 	_, err := s.db.Exec(`
 UPDATE scope_expansion_requests
-SET audit_state=$2, audit_decision=$3, audit_reason=$4, audit_model=$5, audit_at=now(), updated_at=now()
-WHERE id=$1`, id, state, decision, reason, model)
+SET audit_state=$2, audit_decision=$3, audit_reason=$4, audit_model=$5, audit_trace=$6::jsonb, audit_at=now(), updated_at=now()
+WHERE id=$1`, id, state, decision, reason, model, traceText)
 	return err
 }
 

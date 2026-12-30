@@ -565,8 +565,11 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
-	// MCP 工具按 worker agent 的**可见性配置**注入（原生 agent_visibility 表）。
-	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"), s.mcpToolsForAgent(context.Background(), "worker")...)
+	// MCP 工具统一走 AugmentTools→ToolAugment（与 planner/mainagent 同一条
+	// 可见性/延迟加载装配路径）。此前这里额外传 s.mcpToolsForAgent(...) 会在
+	// 建任务时立刻 eager 启动 worker 的全部 MCP 并常驻，既绕过懒加载又造成
+	// 每任务重复的 MCP 进程与 CPU 峰值；TaskAugment 已经注入相同工具。
+	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetReproEnricher(s.reproEnricherFor()) // T14(2/2): report_finding 落库后异步回填复现步骤↔exchange（nil 语义=traffic 未开时零行为）
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)

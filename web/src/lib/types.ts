@@ -596,6 +596,14 @@ export interface TaskScopeRow {
   exact_only?: boolean;
 }
 
+/** AI 范围扩张审计的取证轨迹（主动读取工具后产出的证据/推理链）。 */
+export interface ScopeAuditTrace {
+  rounds?: number;
+  tools_used?: string[];
+  evidence?: { ref?: string; quote?: string }[];
+  chain?: { step?: string; find?: string; ref?: string }[];
+}
+
 /** 范围扩张审批事件（审批/澄清 → 范围扩张）。 */
 export interface ScopeExpansionRequest {
   id: number;
@@ -620,6 +628,7 @@ export interface ScopeExpansionRequest {
   audit_decision?: "" | "approve" | "approve_exact" | "reject" | "ask_human" | string;
   audit_reason?: string;
   audit_model?: string;
+  audit_trace?: ScopeAuditTrace | null;
   audit_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -633,6 +642,8 @@ export interface ScopeAuditConfig {
   prompt: string; // GET 未自定义时后端回填内置模板 + 输出协议
   timeout_seconds: number; // 整体超时（秒）
   idle_timeout_seconds: number; // 无响应超时（秒）
+  approval_timeout_seconds: number; // 审批等待超时（秒），超时后按 approval_timeout_action 自动裁决
+  approval_timeout_action: "allow" | "deny"; // allow=自动批准建议范围，deny=自动拒绝
   is_default?: boolean;
   default_prompt?: string;
 }

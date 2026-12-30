@@ -83,16 +83,42 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				cl, err := connectMCP(ctx, m)
-				if err != nil {
-					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
-					continue
-				}
-				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
-					continue
+				// Lazy MCP: cached tool metadata (mcp_tools_cache with full input
+				// schemas) lets us expose identical tool names/descriptions/schemas
+				// without spawning the server. The process starts only when a tool is
+				// actually called. Missing/incomplete cache (old rows without schema,
+				// first start) falls back to eager discovery once and fills the cache.
+				var ts []actool.CoreTool
+				cached, cerr := pg.MCPToolsDetailed(m.ID)
+				if cerr == nil && cachedMCPSpecsComplete(cached) {
+					ls := newLazyMCPServer(m)
+					closers = append(closers, ls)
+					ts = ls.wrappers(cached)
+				} else {
+					cl, err := connectMCP(ctx, m)
+					if err != nil {
+						log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
+						continue
+					}
+					closers = append(closers, cl)
+					live, err := cl.Tools(ctx)
+					if err != nil {
+						log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
+						continue
+					}
+					// Backfill mcp_tools_cache (including input schema) so later runs
+					// take the lazy path without spawning this server at assembly time.
+					cacheTools := make([]db.MCPTool, 0, len(live))
+					for _, t := range live {
+						schema, _ := json.Marshal(t.InputSchema())
+						cacheTools = append(cacheTools, db.MCPTool{Name: t.Name(), Description: t.Description(), Schema: schema})
+					}
+					if err := pg.SaveMCPTools(m.ID, cacheTools); err != nil {
+						log.Printf("[mcp] %s 回填工具缓存失败: %v", m.Name, err)
+					} else {
+						log.Printf("[mcp] %s 缓存缺少 schema，本次先连接并回填 %d 个工具供后续懒加载", m.Name, len(cacheTools))
+					}
+					ts = live
 				}
 				for _, t := range ts {
 					extra = append(extra, t)

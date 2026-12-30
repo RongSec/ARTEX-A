@@ -900,15 +900,16 @@ func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// MCPTool is one cached tool of an MCP server (name + description).
+// MCPTool is one cached tool of an MCP server (name + description + optional schema).
 type MCPTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
 }
 
-// MCPToolsDetailed returns the cached tools (name + description) for a server.
+// MCPToolsDetailed returns the cached tools (name + description + schema) for a server.
 func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.Query(`SELECT tool_name, COALESCE(description,''), schema FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -916,12 +917,31 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	var out []MCPTool
 	for rows.Next() {
 		var t MCPTool
-		if err := rows.Scan(&t.Name, &t.Description); err != nil {
+		var schema []byte
+		if err := rows.Scan(&t.Name, &t.Description, &schema); err != nil {
 			return nil, err
+		}
+		if len(schema) > 0 {
+			t.Schema = append(json.RawMessage(nil), schema...)
 		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// MCPToolsNeedDiscovery reports whether a server's cached tool list is empty or
+// lacks full input schemas (old cache rows stored only name/description). Lazy
+// MCP assembly requires schemas from cache so it can expose tool metadata without
+// spawning the server process on every agent run.
+func (d *DB) MCPToolsNeedDiscovery(serverID int64) (bool, error) {
+	var need bool
+	err := d.QueryRow(`SELECT NOT EXISTS (
+		SELECT 1 FROM mcp_tools_cache WHERE server_id=$1
+	) OR EXISTS (
+		SELECT 1 FROM mcp_tools_cache
+		WHERE server_id=$1 AND (schema IS NULL OR jsonb_typeof(schema) <> 'object')
+	)`, serverID).Scan(&need)
+	return need, err
 }
 
 // SaveMCPTools replaces the cached tool list for a server (called after discovery).
@@ -935,8 +955,12 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
+		schema := t.Schema
+		if len(schema) == 0 {
+			schema = json.RawMessage(`{}`)
+		}
+		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description, schema) VALUES ($1,$2,$3,$4::jsonb)
+ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description, schema=EXCLUDED.schema`, serverID, t.Name, t.Description, string(schema)); err != nil {
 			return err
 		}
 	}
