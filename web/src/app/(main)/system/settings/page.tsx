@@ -564,6 +564,9 @@ export default function SystemSettingsPage() {
                 </tbody>
               </table>
             </div>
+            <div className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+              24h 新增按真实占用增量统计：当前占用 − 24 小时前基准采样 + 期间清理释放量（每分钟采样；快照按创建时间统计，并补回 24h 内创建后被清理掉的字节）。新部署首次启动后从空基准开始累计，24 小时后进入完整滚动窗口。
+            </div>
           </CardContent>
         </Card>
 

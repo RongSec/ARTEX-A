@@ -2362,3 +2362,24 @@ CREATE TRIGGER trg_task_scope_ever_set AFTER INSERT ON task_scope FOR EACH ROW E
 -- 普通排队任务保持 NULL，按 queued_at FIFO。任务开始/暂停/终态/移出时清空。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS priority_rank BIGINT;
 CREATE INDEX IF NOT EXISTS idx_tasks_priority_rank ON tasks(priority_rank) WHERE priority_rank IS NOT NULL;
+
+-- 2026-12-29：存储管理“24h 新增”改成真实占用增量（不再按行数比例估算）。
+-- 每分钟记录各数据集实际占用大小；各清理入口记录实际释放字节（快照额外记录
+-- 创建时间，用于把 24h 内创建又被自动清理的快照补回）。
+-- 计算：24h 新增 = 当前占用 - 24h 前基准采样 + 基准之后清理释放。
+CREATE TABLE IF NOT EXISTS storage_usage_samples (
+  id         BIGSERIAL PRIMARY KEY,
+  ts         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  kind       TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_storage_usage_samples_kind_ts ON storage_usage_samples(kind, ts DESC);
+CREATE TABLE IF NOT EXISTS storage_cleanup_events (
+  id          BIGSERIAL PRIMARY KEY,
+  ts          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  kind        TEXT NOT NULL,
+  freed_bytes BIGINT NOT NULL DEFAULT 0,
+  birth_ts    TIMESTAMPTZ,
+  note        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_storage_cleanup_events_kind_ts ON storage_cleanup_events(kind, ts DESC);

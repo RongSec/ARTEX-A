@@ -42,7 +42,8 @@ type LLMWindowMetrics struct {
 	OutputTokens              int     `json:"output_tokens"`
 	CacheRead                 int     `json:"cache_read_tokens"`
 	CacheWrite                int     `json:"cache_write_tokens"`
-	// 延迟分位（毫秒）。P50 看体感，P95 看长尾。
+	// 延迟统计（毫秒）。平均=算术平均；P50=中位数，看体感；P95 看长尾。
+	LatencyAvg int `json:"latency_avg_ms"`
 	LatencyP50 int `json:"latency_p50_ms"`
 	LatencyP95 int `json:"latency_p95_ms"`
 	LatencyMax int `json:"latency_max_ms"`
@@ -179,6 +180,7 @@ SELECT count(*),
        COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0)::int,
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::int,
        COALESCE(max(latency_ms),0)::int,
+       COALESCE(avg(latency_ms),0)::int,
        -- 生成速率只算成功的调用：失败调用的耗时不该摊到「模型有多快」里。
        COALESCE(sum(output_tokens) FILTER (WHERE COALESCE(error,'') = ''),0)::bigint,
        COALESCE(sum(latency_ms)   FILTER (WHERE COALESCE(error,'') = ''),0)::bigint
@@ -187,6 +189,7 @@ FROM llm_records WHERE ts >= $1`+profileFilter, args...).
 			&out.Summary.InputTokens, &out.Summary.OutputTokens,
 			&out.Summary.CacheRead, &out.Summary.CacheWrite,
 			&out.Summary.LatencyP50, &out.Summary.LatencyP95, &out.Summary.LatencyMax,
+			&out.Summary.LatencyAvg,
 			&succOutputTokens, &succLatencyMs)
 	if err != nil {
 		return nil, fmt.Errorf("llm metrics summary: %w", err)

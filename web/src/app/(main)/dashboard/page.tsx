@@ -868,7 +868,7 @@ export default function DashboardPage() {
                   // 下方小字保留单路均值（旧口径）作对照。
                   label: "总生成速率",
                   value: `${perf.summary.output_tokens_per_sec.toFixed(1)} tok/s`,
-                  sub: `单路均值 ${perf.summary.per_call_output_tokens_per_sec.toFixed(1)} tok/s · 平均 ${(perf.summary.latency_p50_ms / 1000).toFixed(1)}s/次 · ${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
+                  sub: `单路均值 ${perf.summary.per_call_output_tokens_per_sec.toFixed(1)} tok/s · 平均 ${(perf.summary.latency_avg_ms / 1000).toFixed(1)}s/次 · ${perf.summary.requests_per_min.toFixed(1)} 请求/min`,
                   tone: "text-blue-400",
                 },
                 {
@@ -883,9 +883,9 @@ export default function DashboardPage() {
                         : "text-emerald-400",
                 },
                 {
-                  label: "延迟 P50",
+                  label: "延迟 P50（中位数）",
                   value: `${perf.summary.latency_p50_ms} ms`,
-                  sub: `最大 ${perf.summary.latency_max_ms} ms`,
+                  sub: `平均 ${(perf.summary.latency_avg_ms / 1000).toFixed(1)}s/次 · 最大 ${perf.summary.latency_max_ms} ms`,
                   tone: "text-foreground",
                 },
                 {

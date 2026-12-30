@@ -2817,6 +2817,7 @@ export interface LLMWindowMetrics {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  latency_avg_ms: number;
   latency_p50_ms: number;
   latency_p95_ms: number;
   latency_max_ms: number;

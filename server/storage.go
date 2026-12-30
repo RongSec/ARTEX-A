@@ -146,6 +146,8 @@ func (s *Server) collectStorageStats() map[string]any {
 			keep := s.storageKeepDays(t.Key)
 			if t.Key == "snapshots" {
 				size, rows, last24, last24Bytes := s.snapshotStats()
+				// 24h 内创建、但随后被清理掉的快照不在磁盘上，按清理事件补回。
+				last24Bytes += s.snapshotDeletedRecentBytes()
 				items = append(items, map[string]any{
 					"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows,
 					"last24h_rows": last24, "last24h_bytes": last24Bytes, "keep_days": keep,
@@ -153,12 +155,10 @@ func (s *Server) collectStorageStats() map[string]any {
 				})
 				continue
 			}
-			// 目录型数据集（流量）：大小取目录内文件总和，行数取 SQLite 索引的行数。
-			size, rows, last24 = s.dirStats(t.Dir)
-			var last24Bytes int64
-			if rows > 0 && last24 > 0 {
-				last24Bytes = size * last24 / rows
-			}
+			// 目录型数据集（流量）：占用取目录内文件总和；24h 新增按真实占用
+			// 采样增量计算（含期间清理释放），不再用目录大小×行数占比估算。
+			size, rows, _ := s.dirStats(t.Dir)
+			last24Bytes := s.storageLast24hBytes(t.Key, size)
 			items = append(items, map[string]any{
 				"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows,
 				"last24h_rows": last24, "last24h_bytes": last24Bytes, "keep_days": keep,
@@ -176,16 +176,13 @@ func (s *Server) collectStorageStats() map[string]any {
 		_ = s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table).Scan(&rows)
 		// 保留天数（settings 里可配，默认 7）
 		keep := s.storageKeepDays(t.Key)
-		// 近 24h 增量（2026-12-09 用户要求）：PG 没有「24 小时前的表大小」快照，
-		// 用「24h 新增行数 × 当前平均行字节」估算；行数很少时误差可忽略。
+		// 近 24h 真实增量（2026-12-29）：每分钟采样实际占用 + 清理释放事件，
+		// 不再用“当前平均行字节 × 行数”估算。
 		var last24Rows int64
 		if err := s.m.pg.QueryRow(`SELECT COUNT(*) FROM ` + t.Table + ` WHERE ` + t.TSCol + ` > now() - interval '24 hours'`).Scan(&last24Rows); err != nil {
-			log.Printf("[storage] %s 24h 增量统计失败（表或时间列不存在）: %v", t.Key, err)
+			log.Printf("[storage] %s 24h 行数统计失败（表或时间列不存在）: %v", t.Key, err)
 		}
-		var last24Bytes int64
-		if rows > 0 && last24Rows > 0 {
-			last24Bytes = size * last24Rows / rows
-		}
+		last24Bytes := s.storageLast24hBytes(t.Key, size)
 		items = append(items, map[string]any{
 			"key": t.Key, "name": t.Name, "size_bytes": size, "rows": rows, "keep_days": keep,
 			"last24h_rows": last24Rows, "last24h_bytes": last24Bytes,
@@ -239,10 +236,14 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 	// （storage_keep_days_traffic）；0=全清（删除全部分片目录）。
 	if target.Dir != "" {
 		if target.Key == "snapshots" {
+			beforeSize := s.storageTypeSize(*target)
 			n, freed, err := s.cleanupSandboxSnapshots(ctx, keep)
 			if err != nil {
 				writeErr(w, 500, "清理沙箱快照失败: "+err.Error())
 				return
+			}
+			if afterSize := s.storageTypeSize(*target); beforeSize > afterSize {
+				s.recordStorageCleanup(target.Key, beforeSize-afterSize, "手动清理沙箱快照")
 			}
 			s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 个快照，释放 "+strconv.FormatInt(freed, 10)+" 字节")
 			writeJSON(w, 200, map[string]any{"ok": true, "deleted": n, "freed_bytes": freed})
@@ -253,6 +254,7 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "流量记录：流量捕获未启用，无法清理")
 			return
 		}
+		beforeSize := s.storageTypeSize(*target)
 		days := keep
 		var n int64
 		var err error
@@ -264,6 +266,9 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeErr(w, 500, "清理流量失败: "+err.Error())
 			return
+		}
+		if afterSize := s.storageTypeSize(*target); beforeSize > afterSize {
+			s.recordStorageCleanup(target.Key, beforeSize-afterSize, "手动清理流量")
 		}
 		s.appendRunLog("存储", "清理 "+target.Name+"："+strconv.FormatInt(n, 10)+" 条（整片删除过期日分片）")
 		writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
@@ -289,32 +294,47 @@ func (s *Server) storageCleanup(w http.ResponseWriter, r *http.Request) {
 // cleanupPGDataset 清理一个 PG 数据集；LLM 录制在分区模式下走 DROP 过期日分区
 // （keep=0 走 TRUNCATE 清空），其它表及未迁移的旧版 llm_records 仍走原分批 DELETE。
 func (s *Server) cleanupPGDataset(ctx context.Context, tbl storageTable, keep int) (int64, string, error) {
+	beforeSize := s.pgDatasetSize(tbl.Table)
+	var (
+		deleted int64
+		detail  string
+		err     error
+	)
 	if tbl.Key == "llm" {
-		if partitioned, err := s.m.pg.IsLLMRecordsPartitioned(ctx); err == nil && partitioned {
+		if partitioned, perr := s.m.pg.IsLLMRecordsPartitioned(ctx); perr == nil && partitioned {
 			if keep == 0 {
-				n, err := s.m.pg.ClearLLMRecordsPartitioned(ctx)
-				if err != nil {
-					return 0, "", err
+				deleted, err = s.m.pg.ClearLLMRecordsPartitioned(ctx)
+				detail = "分区表 TRUNCATE 清空"
+			} else {
+				cutoffDay := time.Now().AddDate(0, 0, -keep)
+				var dropped []string
+				deleted, dropped, err = s.m.pg.DropLLMPartitionsOlderThan(ctx, cutoffDay)
+				if len(dropped) > 0 {
+					detail = "DROP 过期分区 " + strconv.Itoa(len(dropped)) + " 个: " + strings.Join(dropped, ",")
 				}
-				return n, "分区表 TRUNCATE 清空", nil
 			}
-			cutoffDay := time.Now().AddDate(0, 0, -keep)
-			n, dropped, err := s.m.pg.DropLLMPartitionsOlderThan(ctx, cutoffDay)
-			if err != nil {
-				return n, "", err
-			}
-			if len(dropped) == 0 {
-				return n, "", nil
-			}
-			return n, "DROP 过期分区 " + strconv.Itoa(len(dropped)) + " 个: " + strings.Join(dropped, ","), nil
 		}
 	}
-	if keep == 0 {
-		n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Time{}, true, storageDeleteBatch)
-		return n, "", err
+	if detail == "" && err == nil && (tbl.Key != "llm" || keep != 0) {
+		if partitioned, perr := s.m.pg.IsLLMRecordsPartitioned(ctx); !(tbl.Key == "llm" && perr == nil && partitioned) {
+			if keep == 0 {
+				deleted, err = s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Time{}, true, storageDeleteBatch)
+			} else {
+				cutoff := time.Now()
+				if keep > 0 {
+					cutoff = cutoff.AddDate(0, 0, -keep)
+				}
+				deleted, err = s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, cutoff, false, storageDeleteBatch)
+			}
+		}
 	}
-	n, err := s.deleteWherePG(ctx, tbl.Table, tbl.TSCol, time.Now().AddDate(0, 0, -keep), false, storageDeleteBatch)
-	return n, "", err
+	if err != nil {
+		return deleted, detail, err
+	}
+	if afterSize := s.pgDatasetSize(tbl.Table); beforeSize > afterSize {
+		s.recordStorageCleanup(tbl.Key, beforeSize-afterSize, detail)
+	}
+	return deleted, detail, nil
 }
 
 // trafficKeepHosts 读 traffic_keep_hosts 白名单（逗号分隔）。
@@ -460,6 +480,9 @@ func (s *Server) cleanupSandboxSnapshots(ctx context.Context, keep int) (deleted
 		taskPath := filepath.Join(absBase, e.Name())
 		taskID, _ := strconv.ParseInt(strings.TrimPrefix(e.Name(), "task-"), 10, 64)
 		if keep == 0 {
+			for _, tsPath := range snapshotDirsInTask(taskPath) {
+				s.recordSnapshotDeletionOfDir(tsPath, "清空沙箱快照")
+			}
 			cnt := int64(countSandboxSnapshotDirs(taskPath))
 			if cnt <= 0 {
 				cnt = 1
@@ -520,6 +543,7 @@ func (s *Server) cleanupSandboxSnapshots(ctx context.Context, keep int) (deleted
 				created = fi.ModTime()
 			}
 			if created.Before(cutoff) {
+				s.recordSnapshotDeletionOfDir(tsPath, "清理过期沙箱快照")
 				n, b := removeTree(tsPath)
 				deleted += n
 				freed += b
@@ -742,6 +766,7 @@ func (s *Server) autoCleanupIfNeeded(ctx context.Context) diskStatus {
 // 触发方式只影响运行日志措辞：trigger =「水位触发」/「按天定时」。
 // 流量记录走 PruneOlderThanCtx → 整片删除过期的日分片目录（磁盘级删除）。
 func (s *Server) cleanupByKeepDays(ctx context.Context, trigger string) {
+	defer s.invalidateStorageStatsCache()
 	for _, tbl := range storageTables {
 		keep := s.storageKeepDays(tbl.Key)
 		if keep <= 0 {
@@ -763,10 +788,14 @@ func (s *Server) cleanupByKeepDays(ctx context.Context, trigger string) {
 			if tr == nil {
 				continue
 			}
+			beforeSize := s.storageTypeSize(tbl)
 			n, err := tr.PruneOlderThanCtx(ctx, keep, s.trafficKeepHosts())
 			if err != nil {
 				log.Printf("[storage] 自动清理 %s 失败: %v", tbl.Key, err)
 				continue
+			}
+			if afterSize := s.storageTypeSize(tbl); beforeSize > afterSize {
+				s.recordStorageCleanup(tbl.Key, beforeSize-afterSize, "按保留天数自动清理 "+trigger)
 			}
 			if n > 0 {
 				s.appendRunLog("存储", "自动清理 "+tbl.Name+"："+strconv.FormatInt(n, 10)+" 条（"+trigger+"，整片删除过期分片）")

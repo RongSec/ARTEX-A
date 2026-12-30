@@ -162,7 +162,25 @@ func (s *Server) purgeOldestTraffic(limit int) (int64, int) {
 	if tr == nil {
 		return 0, 0
 	}
-	return tr.DeleteOldestShards(limit)
+	var before int64
+	for _, tbl := range storageTables {
+		if tbl.Key == "traffic" {
+			before = s.storageTypeSize(tbl)
+			break
+		}
+	}
+	b, n := tr.DeleteOldestShards(limit)
+	if n > 0 && before > 0 {
+		for _, tbl := range storageTables {
+			if tbl.Key == "traffic" {
+				if after := s.storageTypeSize(tbl); before > after {
+					s.recordStorageCleanup("traffic", before-after, "磁盘告急清理流量分片")
+				}
+				break
+			}
+		}
+	}
+	return b, n
 }
 
 // diskGuardStatus 给前端用：当前水位 + 阈值 + 最近动作。

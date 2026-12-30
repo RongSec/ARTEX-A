@@ -81,7 +81,12 @@ func (s *Server) llmRecordsSetRetention(w http.ResponseWriter, r *http.Request) 
 	}
 	// 立即执行一次（用户改完能看到效果，不用等 5 分钟轮询）。
 	if s.settingBool("llm_record_autotrim", true) {
+		beforeSize := s.pgDatasetSize("llm_records")
 		if n, freed, err := s.m.pg.TrimLLMRecordsRaw(int(s.settingFloat("llm_record_retention_days", llmRetentionDef))); err == nil && n > 0 {
+			if afterSize := s.pgDatasetSize("llm_records"); beforeSize > afterSize {
+				s.recordStorageCleanup("llm", beforeSize-afterSize, "LLM 原始报文保留策略清理")
+				s.invalidateStorageStatsCache()
+			}
 			s.appendRunLog("llm-trim", "按保留策略清理 "+strconv.FormatInt(n, 10)+" 条原始报文，释放约 "+strconv.FormatInt(freed/1048576, 10)+"MB")
 		}
 	}

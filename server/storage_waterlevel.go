@@ -42,7 +42,7 @@ func (s *Server) storageTypeSize(tbl storageTable) int64 {
 		size, _, _, _ := s.snapshotStats()
 		return size
 	case tbl.Dir != "":
-		size, _, _ := s.dirStats(tbl.Dir)
+		size, _ := dirSize(filepath.Join(s.m.dir, tbl.Dir))
 		return size
 	default:
 		return s.pgDatasetSize(tbl.Table)
@@ -52,6 +52,7 @@ func (s *Server) storageTypeSize(tbl storageTable) int64 {
 // cleanupHalfBySize 按当前占用从大到小依次清理每个数据集约 50%。每次清理后
 // 重读水位，达标（不再 Alarm）立即停止，返回最后一次水位。
 func (s *Server) cleanupHalfBySize(ctx context.Context, minFree float64) diskStatus {
+	defer s.invalidateStorageStatsCache()
 	st := diskUsage(s.m.dir, minFree)
 	if !st.Alarm {
 		return st
@@ -109,6 +110,17 @@ func (s *Server) cleanupHalfBySize(ctx context.Context, minFree float64) diskSta
 			s.appendRunLog("存储", "水位半量清理 "+it.tbl.Name+" 失败："+err.Error())
 			continue
 		}
+		// 用真实占用差值记账（DELETE 不缩表时为 0；DROP/TRUNCATE/删文件才计入）。
+		// 采样/水位清理只需要目录大小，不调用 dirStats 的行数查询。
+		afterCur := s.storageTypeSize(it.tbl)
+		actual := cur - afterCur
+		if actual < 0 {
+			actual = 0
+		}
+		if actual > 0 {
+			s.recordStorageCleanup(it.tbl.Key, actual, "水位半量清理: "+detail)
+		}
+		freed = actual
 		if freed > 0 {
 			msg := fmt.Sprintf("水位半量清理 %s：清理前占用 %.1fG，目标 %.1fG，实际释放 %.1fG（%s）",
 				it.tbl.Name, float64(cur)/1073741824, float64(target)/1073741824, float64(freed)/1073741824, detail)
@@ -145,8 +157,14 @@ func (s *Server) cleanupLLMHalf(ctx context.Context, cur, target int64) (int64, 
 	}
 	var names []string
 	var planned int64
+	todayKey := time.Now().Format("20060102")
 	for _, p := range stats {
 		if p.SizeBytes <= 0 {
+			continue
+		}
+		// 当天/未来分区永远保护：清掉当天分区会把后续数据逼进 default 分区，
+		// 正是生产出现 default 膨胀、无法新建日分区的根源。
+		if p.DayKey >= todayKey {
 			continue
 		}
 		if len(names) > 0 && planned+p.SizeBytes > target {
@@ -391,10 +409,12 @@ func (s *Server) cleanupSnapshotsHalf(ctx context.Context, target int64) (int64,
 		if deleted > 0 && freed+e.size > target {
 			break
 		}
+		_, filesBytes := snapshotDirMeta(e.path)
 		if err := os.RemoveAll(e.path); err != nil {
 			log.Printf("[storage] 删除沙箱快照 %s 失败: %v", e.path, err)
 			continue
 		}
+		s.recordSnapshotDeletion(e.created, filesBytes, "水位半量清理")
 		freed += e.size
 		deleted++
 		if e.taskID > 0 {
