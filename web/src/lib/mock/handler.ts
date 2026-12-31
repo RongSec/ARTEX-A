@@ -1847,20 +1847,27 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/exploration/frontier") return D.frontier;
   if (path === "/exploration/findings/stats") {
     const vulnclasses = Array.from(new Set(mockFindings.map((f) => f.vulnclass))).sort();
-    // 「按任务」下拉:有漏洞的任务 + 描述 + 条数(mock 任务 id 是字符串,直接当 id 用)。
-    const taskMap = new Map<string, { name: string; description: string; count: number }>();
+    // 「按任务」下拉:有漏洞的任务 + 描述 + 所属项目 + 条数(mock 任务 id 是字符串,直接当 id 用)。
+    const taskMap = new Map<string, { name: string; description: string; project_id: number | null; count: number }>();
     for (const f of mockFindings) {
       if (!f.task_id) continue;
       const owner = mockTasks.find((candidate) => candidate.id === f.task_id);
       const cur = taskMap.get(f.task_id) ?? {
         name: owner?.name ?? "",
         description: f.task_description ?? "",
+        project_id: owner?.project_id ?? null,
         count: 0,
       };
       cur.count++;
       taskMap.set(f.task_id, cur);
     }
-    const tasks = Array.from(taskMap, ([id, v]) => ({ id, name: v.name, description: v.description, count: v.count }));
+    const tasks = Array.from(taskMap, ([id, v]) => ({
+      id,
+      name: v.name,
+      description: v.description,
+      project_id: v.project_id,
+      count: v.count,
+    }));
     return {
       total: mockFindings.length,
       pending: mockFindings.filter((f) => f.status === "pending").length,

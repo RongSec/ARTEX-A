@@ -563,6 +563,7 @@ type FindingTaskOption struct {
 	ID          int64  `json:"id"`
 	Name        string `json:"name"` // 可选任务名称;空=未命名
 	Description string `json:"description"`
+	ProjectID   *int64 `json:"project_id"` // 任务所属项目;nil=无项目/任务已删除
 	Count       int    `json:"count"`
 }
 
@@ -597,12 +598,13 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 		return nil, err
 	}
 
-	// 任务下拉:有漏洞的任务,带描述(任务删除后为空,前端回退 id)和条数,最新有漏洞的排前。
-	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)
+	// 任务下拉:有漏洞的任务,带描述(任务删除后为空,前端回退 id)、所属项目
+	// (前端按选中的项目联动过滤任务下拉)和条数,最新有漏洞的排前。
+	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), t.project_id, COUNT(*)
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.task_id IS NOT NULL
-		GROUP BY f.task_id, t.name, t.description
+		GROUP BY f.task_id, t.name, t.description, t.project_id
 		ORDER BY MAX(f.created_at) DESC`)
 	if err != nil {
 		return nil, err
@@ -610,8 +612,13 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	defer trows.Close()
 	for trows.Next() {
 		var opt FindingTaskOption
-		if err := trows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); err != nil {
+		var projectID sql.NullInt64
+		if err := trows.Scan(&opt.ID, &opt.Name, &opt.Description, &projectID, &opt.Count); err != nil {
 			return nil, err
+		}
+		if projectID.Valid {
+			pid := projectID.Int64
+			opt.ProjectID = &pid
 		}
 		st.Tasks = append(st.Tasks, opt)
 	}

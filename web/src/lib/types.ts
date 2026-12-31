@@ -884,6 +884,7 @@ export interface FindingTaskOption {
   id: string | number;
   name?: string; // 可选任务名称;空/缺省=未命名
   description: string;
+  project_id?: number | null; // 所属项目;空=无项目/任务已删除
   count: number;
 }
 

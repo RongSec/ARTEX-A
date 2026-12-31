@@ -657,17 +657,37 @@ export default function FindingsPage() {
     };
   }, []);
 
+  const taskOptions = React.useMemo(() => {
+    const all = stats.tasks ?? [];
+    if (project === "all") return all;
+    return all.filter((option) => option.project_id != null && String(option.project_id) === project);
+  }, [project, stats.tasks]);
+
+  const handleProjectChange = React.useCallback(
+    (value: string) => {
+      setProject(value);
+      if (value === "all") return;
+      setTask((current) => {
+        if (current === "all") return current;
+        const selected = (stats.tasks ?? []).find((option) => String(option.id) === current);
+        return selected?.project_id != null && String(selected.project_id) === value ? current : "all";
+      });
+    },
+    [stats.tasks],
+  );
+
   React.useEffect(() => {
     if (!statsLoaded) return;
     if (vulnclass !== "all" && !stats.vulnclasses.includes(vulnclass)) setVulnclass("all");
     if (
       task !== "all" &&
-      task !== UNASSIGNED_TASK &&
-      !(stats.tasks ?? []).some((option) => String(option.id) === task)
+      (task === UNASSIGNED_TASK
+        ? project !== "all"
+        : !taskOptions.some((option) => String(option.id) === task))
     ) {
       setTask("all");
     }
-  }, [stats, statsLoaded, task, vulnclass]);
+  }, [project, stats, statsLoaded, task, taskOptions, vulnclass]);
 
   // updateStatus optimistically flips one finding's triage state, reverting on error.
   const updateStatus = React.useCallback(
@@ -1169,7 +1189,7 @@ export default function FindingsPage() {
             </SelectContent>
           </Select>
 
-          <Select value={project} onValueChange={setProject}>
+          <Select value={project} onValueChange={handleProjectChange}>
             <SelectTrigger size="sm" className="w-44">
               <SelectValue placeholder="项目" />
             </SelectTrigger>
@@ -1191,8 +1211,10 @@ export default function FindingsPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">全部任务</SelectItem>
-              <SelectItem value={UNASSIGNED_TASK}>未关联 / 任务已删除</SelectItem>
-              {(stats.tasks ?? []).map((t) => {
+              {project === "all" && (
+                <SelectItem value={UNASSIGNED_TASK}>未关联 / 任务已删除</SelectItem>
+              )}
+              {taskOptions.map((t) => {
                 const id = String(t.id);
                 const label = t.name || t.description || `任务 #${id}（已删除）`;
                 return (
