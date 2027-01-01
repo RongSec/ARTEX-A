@@ -18,7 +18,6 @@ import {
   ChevronsDownIcon,
   ChevronsUpIcon,
   FolderKanbanIcon,
-  FileTextIcon,
   InboxIcon,
   MoreHorizontalIcon,
   CheckIcon,
@@ -59,7 +58,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
-import { DeleteTaskDialog } from "@/app/(main)/function/tasks/page";
+import { DeleteTaskDialog } from "@/components/delete-task-dialog";
 import { ConcurrencySettingsDialog } from "@/components/concurrency-settings-dialog";
 import { PriorityQueueDialog } from "@/components/priority-queue-dialog";
 import { api } from "@/lib/api";
@@ -495,11 +494,6 @@ export function ProjectTaskTree({
           </Button>
           <Button size="sm" variant="outline" onClick={onRefresh} disabled={loading}>
             <RefreshCwIcon className={loading ? "animate-spin" : ""} /> 刷新
-          </Button>
-          <Button size="sm" variant="outline" asChild>
-            <Link prefetch={false} href="/function/tasks?tab=summary">
-              <FileTextIcon /> 任务小结
-            </Link>
           </Button>
           <ConcurrencySettingsDialog />
           <Button size="sm" variant="outline" onClick={onCreateProject}>

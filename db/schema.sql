@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS exploration_edges (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (exploration_id, src_id, rel, dst_id),
     CONSTRAINT ck_edge_noself CHECK (src_id <> dst_id),
-    CONSTRAINT ck_edge_rel CHECK (rel IN ('spawns','derived_from','yields','proves','covers'))
+    CONSTRAINT ck_edge_rel CHECK (rel IN ('spawns','derived_from','yields','proves','covers','retries'))
 );
 CREATE INDEX IF NOT EXISTS idx_expedges_src ON exploration_edges(src_id, rel);
 CREATE INDEX IF NOT EXISTS idx_expedges_dst ON exploration_edges(dst_id, rel);
@@ -265,13 +265,17 @@ BEGIN
     SELECT conname INTO cname FROM pg_constraint
      WHERE conrelid='exploration_edges'::regclass AND contype='c'
        AND pg_get_constraintdef(oid) LIKE '%rel%'
-       AND pg_get_constraintdef(oid) NOT LIKE '%covers%';
+       AND pg_get_constraintdef(oid) NOT LIKE '%retries%';
     IF cname IS NOT NULL THEN
         EXECUTE 'ALTER TABLE exploration_edges DROP CONSTRAINT '||quote_ident(cname);
         ALTER TABLE exploration_edges ADD CONSTRAINT ck_edge_rel
-            CHECK (rel IN ('spawns','derived_from','yields','proves','covers'));
+            CHECK (rel IN ('spawns','derived_from','yields','proves','covers','retries'));
     END IF;
 END $$;
+-- One retry child per failed intent and one retry parent per successor: the retry
+-- chain is strictly linear (a planner retry must point at the current chain end).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_expedges_retry_parent ON exploration_edges(exploration_id, src_id) WHERE rel='retries';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_expedges_retry_child ON exploration_edges(exploration_id, dst_id) WHERE rel='retries';
 
 CREATE TABLE IF NOT EXISTS exploration_anchors (
     node_id   BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,

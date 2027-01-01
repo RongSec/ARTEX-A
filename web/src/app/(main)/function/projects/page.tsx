@@ -44,7 +44,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { DeleteOptionFields, emptyDeleteOptions } from "@/components/delete-option-fields";
 import { ProjectTaskTree } from "./_components/project-task-tree";
 import { ProjectFormDialog } from "@/components/project-form-dialog";
-import { CreateTaskSheet } from "@/app/(main)/function/tasks/page";
+import { CreateTaskSheet } from "@/components/task-create-sheet";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
   TargetCredentialEditor,

@@ -79,7 +79,7 @@ export default function LoginPage() {
           if (cancelled) return;
           if (r.ok) {
             auth.setToken(token);
-            window.location.replace("/function/tasks");
+            window.location.replace("/function/projects");
             return;
           }
           auth.clearToken();
@@ -122,7 +122,7 @@ export default function LoginPage() {
         // ignore
       }
       auth.setToken(token);
-      window.location.replace("/function/tasks");
+      window.location.replace("/function/projects");
     } catch (err) {
       setError((err as Error).message || "用户名或密码错误");
     } finally {

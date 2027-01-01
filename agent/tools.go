@@ -23,7 +23,11 @@ var reReaderHintRef = regexp.MustCompile(`#(\d+)|related_task_id\s*[=:]\s*"?(\d+
 // upstream nodes it derived from: facts/intents/findings) and yields (the facts/
 // findings it produced) — without pulling full payloads. parentsOf/yieldsOf are
 // built from the exploration edges in graph_overview.
-func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[string]any {
+func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64, chainOf ...map[int64]*db.IntentChainMeta) []map[string]any {
+	var chains map[int64]*db.IntentChainMeta
+	if len(chainOf) > 0 {
+		chains = chainOf[0]
+	}
 	out := make([]map[string]any, 0, len(ns))
 	for _, n := range ns {
 		var p map[string]any
@@ -32,6 +36,11 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		if n.Inherited {
 			m["source_task_id"] = n.SourceTaskID
 			m["inherited"] = true
+		}
+		if chains != nil {
+			if c := chains[n.ID]; c != nil {
+				m["chain"] = c
+			}
 		}
 		// asset_ids is the structured "which assets this direction covers" signal for
 		// dedup; fall back to legacy payload keys (target_ids plural, then target_id
@@ -81,6 +90,9 @@ type ToolSet struct {
 	GoalMet   bool
 	Reason    string
 	writes    WriteCounts
+	// retiredThisRun 是本轮规划已退役的意图数（护栏：每轮最多 6 条）。ToolSet 每轮
+	// Plan 新建一次，计数器随轮次自动归零。
+	retiredThisRun int
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	// Queued/paused intents do not need the engine: kill_work directly CAS-marks
@@ -417,7 +429,7 @@ func jsonResult(v any) (actool.Result, error) {
 
 func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
-		"(探索链路图)探索态势蒸馏摘要：资产计数、无接口的站点、frontier、发现、hints(人类/主 agent 的战略提示，生成意图时须纳入)。规划时先调它。",
+		"(探索链路图)探索态势蒸馏摘要：资产计数、无接口的站点、frontier、发现、hints(人类/主 agent 的战略提示，生成意图时须纳入)。意图带 chain 重试链元数据（retry_of/root/attempt/chain_state/chain_facts）。规划时先调它。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			return jsonResult(t.graphOverviewData())
@@ -492,8 +504,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 30
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
-	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	all, _ := t.ts.ListByKind(db.KindIntent, 300)
+	// 重试链派生索引：用 payload(retry_of/root/attempt/limit) + retries 边计算链状态、
+	// flush 链上所有代际产出的事实 id（chain_facts）。include frontier 里可能早于 300 窗口的旧 open 意图。
+	chainNodes := make([]*db.Node, 0, len(all)+len(fr))
+	chainNodes = append(chainNodes, all...)
+	chainNodes = append(chainNodes, fr...)
+	chainOf := db.BuildIntentChainIndex(chainNodes, edges)
+	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf, chainOf)
 	var running, recentDone []*db.Node
 	for _, n := range all {
 		switch n.State {
@@ -503,10 +521,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if hidden(n.ID) {
 				continue // in a cold_digest and still cold — shown via cold_digests (§6.2)
 			}
+			// 链上被后续重试接替的旧失败意图不再作为独立失败项暴露给规划者；只展示
+			// 链末端（它带 chain.retry_of/root/attempt/chain_facts 可溯源到整条链）。
+			if ch := chainOf[n.ID]; ch != nil && ch.ChainState == db.ChainStateSuperseded {
+				continue
+			}
 			recentDone = append(recentDone, n) // 最新在前（all 按 id 降序）；折叠的已剔除，输出时截最新 N
 		}
 	}
-	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf, chainOf)
 	// done_intents_total：已结束意图（done/blocked/exhausted）总数，与 recent_done_intents
 	// 平行命名——后者只是它的最新窗口截断视图。两键并排即自描述："看到的是 N/总数"，
 	// 让 planner 去重时别把"没显示"当成"没派过"，无需在提示词里另行解释。
@@ -579,7 +602,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
-	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
+	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf, chainOf)
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
 	const coldDigestsCap = 15
@@ -1326,6 +1349,10 @@ type intentItem struct {
 	ParentIDs   []json.RawMessage `json:"parent_ids"`
 	ArtifactIDs []json.RawMessage `json:"artifact_ids"`
 	Priority    int               `json:"priority"`
+	// RetryOf 非空 = 本条意图是某条失败意图的重试接续（链的下一代替换）。服务端
+	// 校验单链末端、重试上限和共享锚定 fact 后，写入 payload(retry_of/root/attempt)
+	// 并加 retries 边；默认空表示新链根。
+	RetryOf json.RawMessage `json:"retry_of"`
 	// Borrow 非空 = 本条意图要借鉴某个已采纳参考任务：把「借鉴复现」和
 	// 「本任务自主验证」合并成一次下发（用户口径：不要拆成两轮，也不要让
 	// 执行者下钻完只做一遍复现就回报）。
@@ -1348,6 +1375,101 @@ type intentBorrow struct {
 // 约束：意图只能锚在已确认知识上——每个 parent_id 必须是已存在的 fact/finding
 // 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
 // 这样"每个意图都连到 fact 节点、且是发现驱动而非凭空规划"从创建路径上被强制。
+// validateIntentRetry enforces the retry-chain contract for add_intent(retry_of=A):
+//   - A must be a local failed terminal intent (blocked/exhausted/stopped);
+//   - A must be the current chain end (no retries child yet) so chains stay linear;
+//   - A's attempt must be below attempt_limit (otherwise the chain is fused);
+//   - B must share at least one anchored fact/finding with A (unless A has none).
+//
+// Returns the root id, the successor's attempt number, and attempt limit.
+func (t *ToolSet) validateIntentRetry(retryOf int64, parents []int64) (int64, int, int, error) {
+	target, err := t.ts.GetNode(retryOf)
+	if err != nil || target == nil || target.Kind != db.KindIntent {
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 不存在或不是本任务的意图节点", retryOf)
+	}
+	switch target.State {
+	case "blocked", "exhausted", "stopped":
+		// retryable failure terminal
+	case "done":
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 已 done（成功）：不要重试成功意图；基于它的产出继续请把其 fact/finding 放进 parent_ids，不填 retry_of", retryOf)
+	case "deleted":
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 已 deleted（退役/删除），不能再作为重试目标", retryOf)
+	case "open", "running", "paused":
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 仍在 %s：等它结束后再决定；要纠偏在跑意图用 steer_work/kill_work", retryOf, target.State)
+	default:
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 当前状态 %s 不能作为重试目标（仅 blocked/exhausted/stopped 可接续）", retryOf, target.State)
+	}
+	child, err := t.ts.RetryChild(retryOf)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("检查 retry_of #%d 的重试链失败: %w", retryOf, err)
+	}
+	if child > 0 {
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 已被重试链后续意图 #%d 接替：同一失败意图单链不分叉，请改填链末端 #%d（或末端再次失败后的最新节点）", retryOf, child, child)
+	}
+	var p map[string]any
+	_ = json.Unmarshal(target.Payload, &p)
+	intVal := func(key string) int64 {
+		switch v := p[key].(type) {
+		case float64:
+			return int64(v)
+		case int:
+			return int64(v)
+		case int64:
+			return v
+		case json.Number:
+			n, _ := v.Int64()
+			return n
+		case string:
+			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n
+		}
+		return 0
+	}
+	attempt := int(intVal("attempt"))
+	limit := int(intVal("attempt_limit"))
+	if limit <= 0 {
+		limit = db.IntentRetryLimit
+	}
+	root := intVal("root_intent_id")
+	if root <= 0 {
+		root = retryOf
+	}
+	if attempt >= limit {
+		return 0, 0, 0, fmt.Errorf("retry_of #%d 所在重试链已熔断（根意图 #%d，已重试 %d/%d 次）：不要再用 retry_of 挂这条链，请换本质不同的打法/入口另开新方向（不填 retry_of）", retryOf, root, attempt, limit)
+	}
+	targetParents, err := t.ts.IntentParentFactIDs(retryOf)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("读取 retry_of #%d 的锚点事实失败: %w", retryOf, err)
+	}
+	if len(targetParents) > 0 {
+		effective := parents
+		if len(effective) == 0 {
+			if origin, _ := t.ts.OriginFactID(); origin > 0 {
+				effective = []int64{origin}
+			}
+		}
+		shared := false
+		want := make(map[int64]bool, len(targetParents))
+		for _, id := range targetParents {
+			want[id] = true
+		}
+		for _, id := range effective {
+			if want[id] {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			refs := make([]string, 0, len(targetParents))
+			for _, id := range targetParents {
+				refs = append(refs, fmt.Sprintf("#%d", id))
+			}
+			return 0, 0, 0, fmt.Errorf("retry_of #%d 必须与它至少共享一个锚定 fact/finding：A 的父节点是 %s；请把其中至少一个放进本次 parent_ids（同一事实下的重派才属于同一条链）", retryOf, strings.Join(refs, "、"))
+		}
+	}
+	return root, attempt + 1, limit, nil
+}
+
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
@@ -1372,6 +1494,16 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
 			return 0, fmt.Errorf("parent_id %d 是 %q 节点，不能作为意图锚点：意图只能锚在已确认的【事实(fact)/发现(finding)】上，不能挂在意图/目标/提示上；顶层全新方向请留空 parent_ids", pidv, n.Kind)
+		}
+	}
+	retryOf := pid(it.RetryOf)
+	var retryRoot int64
+	var retryAttempt, retryLimit int
+	if retryOf > 0 {
+		var err error
+		retryRoot, retryAttempt, retryLimit, err = t.validateIntentRetry(retryOf, parents)
+		if err != nil {
+			return 0, err
 		}
 	}
 	priority := it.Priority
@@ -1460,9 +1592,24 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		// 账本：这条参考已经有 borrow 意图，hint 可以收口了（不再每轮提醒）。
 		t.markReaderHintsConsumed(fmt.Sprintf("#%d", rid))
 	}
-	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
-	if err != nil {
-		return 0, err
+	if retryOf > 0 {
+		payload["retry_of"] = retryOf
+		payload["root_intent_id"] = retryRoot
+		payload["attempt"] = retryAttempt
+		payload["attempt_limit"] = retryLimit
+	}
+	var id int64
+	var err error
+	if retryOf > 0 {
+		id, err = t.ts.AddRetryIntent(payload, priority, anchors, "planner", retryOf)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		id, err = t.ts.AddIntent(payload, priority, anchors, "planner")
+		if err != nil {
+			return 0, err
+		}
 	}
 	if len(artifactIDs) > 0 {
 		_ = t.ts.SetArtifactsStatusForIntent(id, "consuming", "")
@@ -1485,10 +1632,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
-		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
+		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。\n"+
+		"★接续失败意图：若这是某条 blocked/exhausted/stopped 意图的重试/接续，必须填 retry_of=该失败意图 id，并在 parent_ids 中至少保留一个与它相同的 fact/finding 锚点；系统会写 retries 边并自动累加代数（最多重试 3 次，熔断后拒绝再挂）。重试的意图是新节点，不是复活旧意图。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/artifact_ids/priority/borrow）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/artifact_ids/priority/borrow/retry_of）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"retry_of":   intp("可选（仅接续失败意图时填）：被接续的 blocked/exhausted/stopped 意图 id，默认空=新链根。要求目标必须是当前重试链末端（尚未被接替）、未达重试上限（3 次），且本次 parent_ids 与它至少共享一个锚定 fact/finding。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"artifact_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要处理/审计的【非 Web 目标材料任务内 ID】（可选，0/1/多个；来自 list_artifacts，不是探索节点 id）。**只要意图是为某个非 Web 材料（源码/APP/小程序/固件/工控）派发的，就必须带上对应 artifact_ids**：创建意图后系统会把材料状态置为「消费中」，意图完成并产出 fact/finding 后自动置为「已消费」。状态为 unobtained（未获得）的材料不能直接派发；risk_status=risky（安全预检判定风险并隔离）的材料禁止派发/引用，系统会拒绝。"},
@@ -2246,6 +2395,164 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 		})
 }
 
+// retireIntent lets the planner soft-retire queued (open) intents that have not
+// started yet, e.g. when a new fact invalidates its premise or a live replacement
+// already covers the direction. Mirrors Pojun's retire_intent guardrails: only
+// open intents; per-round cap 6; duplicate retirements must point superseded_by
+// at a live replacement; premise-invalid reasons must cite an existing fact/finding.
+func (t *ToolSet) retireIntent() actool.CoreTool {
+	return t.writeExpTool("retire_intent",
+		"退役【尚未开始】的排队意图（open）。当新事实否定了某条排队意图的前提（死目标、入口已在别处找到、方向已被结论排除），"+
+			"或它已被更完整的存活意图覆盖时调用；退役不删除证据/血缘，只置为 deleted 并记录原因，之后不会再被 worker 领取。"+
+			"正在执行/已暂停的用 kill_work 终止，已 blocked/exhausted 的失败意图用 add_intent(retry_of=...) 接续；本工具不能删终态意图。\n"+
+			"护栏：每轮最多 6 条；因『重复』退役必须用 superseded_by 指明存活的替代意图（open/running/done，不能指向本次要退役的）；"+
+			"声称『前提失效』时必须在 reason 里引用否定它的事实/finding 节点号（如 #123）。",
+		obj(map[string]any{
+			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要退役的意图节点 id（必须都是 open 状态；可多条；本轮累计最多 6 条）"},
+			"reason": str("退役原因（必填）：写清哪条事实否定了它的前提，或为什么不再需要这条方向"),
+			"superseded_by": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+				"description": "【因重复/被替代而退役时填】替代它的存活意图 id（open/running/done）。禁止指向已 deleted 的意图——那会造成覆盖断链。前提失效类退役不需要填。"},
+		}, "ids", "reason"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				IDs          []json.RawMessage `json:"ids"`
+				Reason       string            `json:"reason"`
+				SupersededBy []json.RawMessage `json:"superseded_by"`
+			}
+			_ = json.Unmarshal(in, &a)
+			ids := pidList(a.IDs)
+			reason := strings.TrimSpace(a.Reason)
+			sup := pidList(a.SupersededBy)
+			if len(ids) == 0 {
+				return actool.Errorf("ids 不能为空：只能退役 open 状态的排队意图"), nil
+			}
+			if reason == "" {
+				return actool.Errorf("reason 必填：写清是哪条事实/结论否定了它的前提，或为何不再需要这条方向"), nil
+			}
+			if remaining := maxIntentRetirePerRun - t.retiredThisRun; remaining <= 0 {
+				return actool.Errorf(fmt.Sprintf("本轮退役已达上限 %d 条：先让 worker 消化积压，下一轮再清理（避免一轮清空导致链式误伤）", maxIntentRetirePerRun)), nil
+			} else if len(ids) > remaining {
+				return actool.Errorf(fmt.Sprintf("本轮最多还能退役 %d 条，本次提交 %d 条：请分轮处理，优先保留证据更完整的替代方向", remaining, len(ids))), nil
+			}
+			if len(sup) > 0 {
+				for _, sid := range sup {
+					if sid <= 0 {
+						continue
+					}
+					for _, id := range ids {
+						if sid == id {
+							return actool.Errorf(fmt.Sprintf("superseded_by 不能指向本次要退役的意图 #%d（自指替代等于没有覆盖）", sid)), nil
+						}
+					}
+					sn, err := t.ts.GetNode(sid)
+					if err != nil || sn == nil {
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 不存在：替代必须是本任务已存在的意图", sid)), nil
+					}
+					if sn.Kind != db.KindIntent {
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 是 %q 节点：只能是意图 id", sid, sn.Kind)), nil
+					}
+					switch sn.State {
+					case "open", "running", "done":
+						// 存活替代，可接受
+					default:
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 当前状态为 %s：替代已被退役/终止/失败，禁止链式退役（请先确认该覆盖类仍有存活意图或事实兜底）", sid, sn.State)), nil
+					}
+				}
+				reason += "；替代意图：" + joinNodeRefs(sup)
+			}
+			if reasonClaimsPremiseInvalid(reason) && !t.reasonCitesKnowledge(reason) {
+				return actool.Errorf("reason 声称『前提失效/被否定』但没有引用任何现存 fact/finding 节点号：请写出否定它的事实 id（如 #123），或改为 superseded_by 表达重复"), nil
+			}
+			retired := []int64{}
+			errs := map[string]string{}
+			for _, id := range ids {
+				key := strconv.FormatInt(id, 10)
+				n, err := t.ts.GetNode(id)
+				if err != nil || n == nil {
+					errs[key] = "意图不存在（只能是本任务的意图）"
+					continue
+				}
+				if n.Kind != db.KindIntent {
+					errs[key] = "不是意图节点：" + n.Kind
+					continue
+				}
+				switch n.State {
+				case "open":
+					// 可退役
+				case "running", "paused":
+					errs[key] = "正在执行：先用 kill_work 终止，再退役"
+					continue
+				default:
+					errs[key] = "已是终态（" + n.State + "），无需退役"
+					continue
+				}
+				if _, err := t.ts.SoftDeleteIntent(id, "planner 退役："+reason); err != nil {
+					errs[key] = err.Error()
+					continue
+				}
+				t.retiredThisRun++
+				retired = append(retired, id)
+			}
+			out := map[string]any{"retired": retired, "retired_this_round": t.retiredThisRun, "round_limit": maxIntentRetirePerRun}
+			if len(errs) > 0 {
+				out["errors"] = errs
+			}
+			return jsonResult(out)
+		})
+}
+
+const maxIntentRetirePerRun = 6
+
+func reasonClaimsPremiseInvalid(reason string) bool {
+	for _, w := range []string{"前提", "否定", "失效", "证伪", "已被回答", "死目标"} {
+		if strings.Contains(reason, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) reasonCitesKnowledge(reason string) bool {
+	for _, id := range nodeRefIDs(reason) {
+		n, err := t.ts.GetNode(id)
+		if err != nil || n == nil {
+			continue
+		}
+		if n.Kind == db.KindFact || n.Kind == db.KindFinding {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeRefIDs(s string) []int64 {
+	var out []int64
+	for i := 0; i < len(s); i++ {
+		if s[i] != '#' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > i+1 {
+			if n, err := strconv.ParseInt(s[i+1:j], 10, 64); err == nil && n > 0 && n < 1<<40 {
+				out = append(out, n)
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+func joinNodeRefs(ids []int64) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, "#"+strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, "/")
+}
+
 // steerWorkTool lets the planner inject a mid-run course-correction into a running
 // work WITHOUT killing it: the message reaches the worker before its next tool call,
 // which re-plans its next step (already-gathered context is kept). For in-intent
@@ -2589,7 +2896,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
-		t.killWorkTool(), t.steerWorkTool(),
+		t.killWorkTool(), t.retireIntent(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。

@@ -81,6 +81,8 @@ type Node struct {
 	CreatedAt     time.Time       `json:"created_at"`
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
 	Inherited     bool            `json:"inherited,omitempty"`
+	// Chain is derived (never persisted) retry-chain metadata attached on reads.
+	Chain *IntentChainMeta `json:"-"`
 }
 
 // Activity is one worker execution step (= old task_activity).
@@ -460,7 +462,12 @@ func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='open', completed_at=NULL, blocked_reason=NULL
 WHERE id=$1 AND exploration_id=$2 AND kind='intent'
-  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
+  AND state IN ('blocked','exhausted','stopped')
+  AND NOT EXISTS (
+      SELECT 1 FROM exploration_edges e
+      WHERE e.exploration_id=exploration_nodes.exploration_id
+        AND e.src_id=exploration_nodes.id AND e.rel='retries'
+  )`, id, s.expID)
 	if err != nil {
 		return false, err
 	}
@@ -473,7 +480,12 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'
+  AND NOT EXISTS (
+      SELECT 1 FROM exploration_edges e
+      WHERE e.exploration_id=exploration_nodes.exploration_id
+        AND e.src_id=exploration_nodes.id AND e.rel='retries'
+  )`, s.expID)
 	if err != nil {
 		return 0, err
 	}

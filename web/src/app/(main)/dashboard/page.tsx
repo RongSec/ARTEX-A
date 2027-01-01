@@ -1176,10 +1176,11 @@ export default function DashboardPage() {
           <div className="flex items-center gap-2">
             <span className="text-[10px] text-muted-foreground">{taskTotal} 个任务</span>
             <Link
-              href="/function/tasks"
+              href="/function/projects"
+              prefetch={false}
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
             >
-              全部 <ArrowUpRightIcon className="size-3" />
+              查看任务 <ArrowUpRightIcon className="size-3" />
             </Link>
           </div>
         </div>

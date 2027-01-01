@@ -47,16 +47,27 @@ func (d *DB) TaskOverviewIntents(ctx context.Context, expID int64) (*TaskOvervie
 SELECT COUNT(*),
        COALESCE(SUM(CASE WHEN state='open' THEN 1 ELSE 0 END),0),
        COALESCE(SUM(CASE WHEN state='running' THEN 1 ELSE 0 END),0),
-       COALESCE(SUM(CASE WHEN state='blocked' THEN 1 ELSE 0 END),0)
+       COALESCE(SUM(CASE WHEN state='blocked' AND NOT EXISTS (
+           SELECT 1 FROM exploration_edges e
+           WHERE e.exploration_id=exploration_nodes.exploration_id
+             AND e.src_id=exploration_nodes.id AND e.rel='retries'
+       ) THEN 1 ELSE 0 END),0)
 FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'`, expID)
 	if err := row.Scan(&out.Counts.Total, &out.Counts.Open, &out.Counts.Running, &out.Counts.Blocked); err != nil {
 		return nil, err
 	}
-	load := func(state string, limit int) ([]*Node, error) {
+	load := func(state string, limit int, onlyChainEnd bool) ([]*Node, error) {
+		endFilter := ""
+		if onlyChainEnd {
+			endFilter = ` AND NOT EXISTS (
+SELECT 1 FROM exploration_edges e
+WHERE e.exploration_id=exploration_nodes.exploration_id
+  AND e.src_id=exploration_nodes.id AND e.rel='retries')`
+		}
 		rows, err := d.QueryContext(ctx, `
 SELECT id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(blocked_reason,''), created_at
 FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state=$2
+WHERE exploration_id=$1 AND kind='intent' AND state=$2`+endFilter+`
 ORDER BY id DESC LIMIT $3`, expID, state, limit)
 		if err != nil {
 			return nil, err
@@ -75,12 +86,16 @@ ORDER BY id DESC LIMIT $3`, expID, state, limit)
 		return nodes, rows.Err()
 	}
 	var err error
-	if out.Running, err = load("running", 6); err != nil {
+	if out.Running, err = load("running", 6, false); err != nil {
 		return nil, err
 	}
-	if out.Blocked, err = load("blocked", 20); err != nil {
+	if out.Blocked, err = load("blocked", 20, true); err != nil {
 		return nil, err
 	}
+	// Payload carries retry_of/root/attempt/limit; no edges are loaded in this
+	// aggregate, so chain_intent_ids may only contain root→self for overview cards.
+	AnnotateIntentChains(out.Running, nil)
+	AnnotateIntentChains(out.Blocked, nil)
 	return out, nil
 }
 

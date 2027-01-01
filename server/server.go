@@ -1579,6 +1579,17 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if before == nil {
+		writeErr(w, 404, "intent not found")
+		return
+	}
+	if child, childErr := t.Store.RetryChild(iid); childErr != nil {
+		writeErr(w, 500, childErr.Error())
+		return
+	} else if child > 0 {
+		writeErr(w, 409, fmt.Sprintf("意图 #%d 已被重试链后续意图 #%d 接替，请重跑链末端 #%d", iid, child, child))
+		return
+	}
 	reopened, err := t.Store.ReopenIntent(iid)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1618,9 +1629,14 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	children, err := t.Store.RetryChildren()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	before := make([]*db.Node, 0)
 	for _, intent := range intents {
-		if intent.State == "blocked" {
+		if intent.State == "blocked" && children[intent.ID] == 0 {
 			copy := *intent
 			before = append(before, &copy)
 		}
@@ -3175,6 +3191,7 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	db.AnnotateIntentChains(nodes, edges)
 	sources, err := t.Store.DirectSourceStores()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -3192,6 +3209,7 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sourceNodes, sourceEdges = inheritedGraphSnapshot(sourceNodes, sourceEdges, source.Task.TaskID)
+		db.AnnotateIntentChains(sourceNodes, sourceEdges)
 		nodes = append(nodes, sourceNodes...)
 		edges = append(edges, sourceEdges...)
 	}

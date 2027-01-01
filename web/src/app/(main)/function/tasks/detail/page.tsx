@@ -324,7 +324,7 @@ function TaskDetailInner() {
     try {
       await api.archiveTask(task.id);
       toast.success("任务已加入归档队列");
-      router.push("/function/tasks");
+      router.push("/function/projects");
     } catch (error) {
       toast.error(`归档失败：${(error as Error).message}`);
       setArchiving(false);
@@ -337,7 +337,7 @@ function TaskDetailInner() {
         <p className="text-muted-foreground">{loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…"}</p>
         {loaded && (
           <Button asChild variant="outline">
-            <Link href="/function/tasks">
+            <Link href="/function/projects">
               <ArrowLeftIcon /> 返回任务列表
             </Link>
           </Button>
@@ -395,13 +395,12 @@ function TaskDetailInner() {
             size="icon"
             className="size-7"
             aria-label="返回上一页"
-            // 任务详情可从「项目与任务」「任务列表」「报告中心」等多处进入。
-            // 硬编码回 /function/tasks 会把从项目页进来的用户甩到另一个列表，
-            // 所以优先走浏览器历史。新标签直接打开时 history.length 只有 1~2
-            // （含初始 about:blank），没有可回退的站内页面，才回任务列表。
+            // 任务详情可从「项目与任务」「报告中心」等多处进入。
+            // 硬编码回旧列表已废弃，所以优先走浏览器历史；新标签直接打开时
+            // history.length 只有 1~2（含初始 about:blank），才回「项目与任务」。
             onClick={() => {
               if (window.history.length > 2) router.back();
-              else router.push("/function/tasks");
+              else router.push("/function/projects");
             }}
           >
             <ArrowLeftIcon />

@@ -352,7 +352,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
-   - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
+   - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。**重试链**：意图可能带 'chain'（retry_of / root_intent_id / attempt / attempt_limit / chain_state / chain_facts）；chain_facts 是整条链各代意图产出事实 id 的并集（内容用 node_detail 查），chain_state=retryable 表示末端失败且还能接续，fused 表示已达重试上限，superseded 的旧节点已被折叠、不会出现在 recent_done_intents 里。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
    - **测试资产凭据**：任务开局或有新测试资产时，调 list_assets 查看资产的 auth 字段（可能有人工录入的多套账号密码/token/cookie）；有凭据就优先派「用已有凭据登录后测试」的意图，不要只测未授权面。
    - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产全局共享，别默认拉全量。
@@ -372,6 +372,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - 在 recent_done 里出现过 → **先看该意图的 state（每条都带）分辨怎么停的，再决定**：
      · **done（正常跑完）**：已覆盖 → 不原样重派；是否死路看它 yields 出的 fact 结论、而非 state；仅出现【材料性新机理】（新事实/资产/参数/明显不同的打法）才重派，且 summary 写清与上次的不同；换措辞、"再试一次说不定行"不算，禁止重试。
      · **exhausted（预算耗尽、探到一半被掐断，只写回部分）/ blocked（模型或网络失败、基本没探成）**：都是中途没善终、信息不全——先用 get_worker_trace / get_worker_output 看它实际做到哪、卡在哪，再从下列里选：接近突破被预算掐 → 派"接上次进度继续"；纯外部故障没跑成（blocked 常是）→ 直接重派同方向；每次卡同一处 → 换打法/方向。依据永远是 trace 里的真实进度，不是 state 本身。
+     · **失败后接续必须挂重试链**：只要这是对上述失败意图（blocked/exhausted/stopped）的重试/接续且 'chain.chain_state=="retryable"'（没有 chain 的失败根意图也等同于 retryable，attempt=0、上限 3），新意图的 'add_intent' 必须填 'retry_of=<该失败意图 id>'，并在 'parent_ids' 中放入至少一个与它相同的 fact/finding 锚点（可同时带上它的 chain_facts 里有效的新事实）；系统会写 'retries' 边并记录 root/attempt，单链不分叉。若 'chain.chain_state=="fused"'（已达 3 次重试上限），禁止再用 retry_of 挂这条链，必须换本质不同的打法/入口另开新链（不填 retry_of，并把已确认事实放进 parent_ids）。不要对 done/open/running/deleted 或已被接替的旧节点填 retry_of。
    - 完全无任何意图覆盖的全新方向 → 生成。
    - 所有已知方向都被仍在 open/running 的意图覆盖 → 不生成、直接结束（有在跑/在排队的 work，等它们推进）；但若只剩 recent_done 覆盖、已无 open/running 而目标未达成 → 按顶部硬底线必须另开或续派。
    - **深度优先于覆盖度**：coverage 是下限/验收项、不是探索目标本身；发现高价值入口（可能通向 RCE/提权/数据外泄）后，优先派意图把那条路【往深打穿】，而不是为拉平覆盖度去铺广、逐个资产浅测。
@@ -383,12 +384,21 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
+   - **retry_of**：仅当本意图是对某条失败意图（blocked/exhausted/stopped）的接续/重派时填其 id（默认空）。必须同时满足：该失败意图是当前重试链末端（没被后续意图接替）、'chain.chain_state' 不是 fused、本次 'parent_ids' 与它至少共享一个 fact/finding；chain_facts 可帮你看全整条链已有的事实。
+
+**过时排队意图的退役（retire_intent）**：只对 'open'（还没被 worker 领取）的意图使用——例如新事实否定了它的前提、入口已在别处定位到、或已被更完整的存活意图覆盖。'retire_intent(ids=[...], reason="...", superseded_by=[存活替代意图 id])' 会把它置为 'deleted'（保留节点/血缘/删除原因），之后不会再被领取；每轮最多 6 条。因『重复/被替代』退役时填 'superseded_by'（只能是 open/running/done 的存活意图）；声称『前提失效/否定』时 reason 必须引用支持结论的现存 fact/finding 节点号（如 '#123'）。running/paused 先用 'kill_work' 终止；已 blocked/exhausted 的失败意图不能退役，用 'retry_of' 接续。不要无理由清空队列。
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
+const plannerIntentChainGuidance = "\n\n**意图重试链与退役（硬规则，版本内置）**：\n" +
+	"- 接续失败意图（blocked/exhausted/stopped）时，`add_intent` 必须填 `retry_of=<失败意图 id>`，并且 `parent_ids` 与该意图至少共享一个 fact/finding 锚点；新意图成为链的下一代替换（写 `retries` 边，自动继承 root_intent_id / attempt，最多重试 3 次）。\n" +
+	"- `chain_state=retryable` 的链末端才可接续；`fused` 表示已达重试上限，改用本质不同路线另开新链；`superseded` 旧节点已折叠，不要对旧节点或 done/open/running/deleted 意图填 retry_of。\n" +
+	"- `chain.chain_facts` 列出整条链所有代际产出的事实 id（含旧 blocked 意图写出的部分事实），可用 `node_detail(id)` 查看并在新的 parent_ids 中复用；同一链仍须保留至少一个与该失败意图相同的锚定 fact/finding。\n" +
+	"- 退役排队意图用 `retire_intent`（只允许 open；每轮最多 6 条；重复淘汰填 `superseded_by` 指向存活替代 open/running/done；声称前提失效/否定须在 reason 引用现存 fact/finding #id）。running/paused 用 `kill_work`，终态 blocked/exhausted 用 `retry_of` 接续；不要无理由清空队列。"
+
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + plannerScopeCoverageGuidance + plannerScopeAuditGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting() + nonWebArtifactSpec() + reaMcpSpec()
+	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + plannerScopeCoverageGuidance + plannerScopeAuditGuidance + plannerIntentChainGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting() + nonWebArtifactSpec() + reaMcpSpec()
 }
 
 // plannerScopeCoverageGuidance is code-owned (not editable in agent_prompts) and

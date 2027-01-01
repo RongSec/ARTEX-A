@@ -36,5 +36,6 @@ const (
 	RelDerivedFrom = "derived_from"
 	RelYields      = "yields"
 	RelProves      = "proves"
-	RelCovers      = "covers" // digest --covers--> member (cold-digest-spec §1); source of truth for "which digest folds node X"
+	RelCovers      = "covers"  // digest --covers--> member (cold-digest-spec §1); source of truth for "which digest folds node X"
+	RelRetries     = "retries" // failed intent --retries--> planner's retry successor (single-chain; old node kept for audit)
 )

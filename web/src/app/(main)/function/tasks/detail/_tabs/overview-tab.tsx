@@ -807,6 +807,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             {running.slice(0, 6).map((i) => (
               <div key={i.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="intent" value={i.state} />
+                {i.chain && i.chain.attempt > 0 && (
+                  <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                    重试 {i.chain.attempt}/{i.chain.attempt_limit}
+                  </Badge>
+                )}
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
               </div>
             ))}
@@ -876,6 +881,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             {blocked.map((i) => (
               <div key={i.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="intent" value={i.state} />
+                {i.chain && (i.chain.attempt > 0 || i.chain.chain_state === "fused") && (
+                  <Badge
+                    variant="outline"
+                    className={i.chain.chain_state === "fused"
+                      ? "shrink-0 border-red-500/30 px-1.5 py-0 text-[10px] text-red-600 dark:text-red-400"
+                      : "shrink-0 px-1.5 py-0 text-[10px]"}
+                  >
+                    {i.chain.chain_state === "fused" ? "已熔断" : `重试 ${i.chain.attempt}/${i.chain.attempt_limit}`}
+                  </Badge>
+                )}
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
                 <Button
                   size="sm"

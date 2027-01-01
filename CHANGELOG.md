@@ -2,6 +2,15 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.59] - 2027-01-01
+
+### 意图重试链、队列退役与项目任务入口收敛
+- **意图重试链**：`add_intent` 新增 `retry_of`，规划者基于失败终态意图重派时写入 `retries` 边并记录 `retry_of / root_intent_id / attempt / attempt_limit`；校验同任务同探索的失败终态、单链末端、共享锚定 fact 与最多 3 次重试。链状态覆盖 active / retryable / fused / resolved / superseded / retired，blocked 列表只展示链末端，旧节点禁止重开。
+- **规划者队列退役**：新增 `retire_intent` 工具，仅允许退役 `open` 意图（软删为 `deleted` 并写原因），支持 `superseded_by` 指向存活替代意图，每轮最多 6 条；前提失效类原因需引用 fact / finding 节点。
+- **探索图与概览**：探索图折叠 `superseded` 旧重试节点并支持展开，展开/折叠时全量重新布局并自动 `fitView`，详情抽屉展示重试链、链事实与退役原因，概览页增加重试/已熔断徽标；修复展开后旧节点与当前节点重叠不可见的问题，图例移至右上角。
+- **任务入口收敛**：仪表盘任务块「查看任务」改跳「项目与任务」页；登录、初始化、首页、侧栏 Logo、404、旧 facts 重定向统一指向 `/function/projects`，删除已废弃的 `/function/tasks` 旧列表页，任务详情 `/function/tasks/detail` 保留。
+- **验证与发布**：测试机通过确定性集成测试（意图重试链端到端、退役工具护栏）、db/agent 单测、静态导出构建与界面验收；本版在部署端通过系统设置「立即更新」完成在线升级验证。
+
 ## [v0.4.57] - 2026-12-30
 
 ### 范围扩张 AI 审计主动取证、MCP 懒加载与凭据/审批体验改进

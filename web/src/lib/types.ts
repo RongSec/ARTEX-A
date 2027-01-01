@@ -698,10 +698,22 @@ export interface Company {
 // ---- Exploration graph (per task) ----
 export type ExploreKind = "task" | "begin" | "goal" | "intent" | "fact" | "finding" | "hint" | "digest";
 export type GoalState = "open" | "met" | "abandoned";
-export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped";
+export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped" | "deleted";
 export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
-export type ExploreRel = "spawns" | "derived_from" | "yields" | "proves" | "covers";
+export type ExploreRel = "spawns" | "derived_from" | "yields" | "proves" | "covers" | "retries";
+
+// 派生：意图重试链（不落库，服务端按 retry_of/root/attempt + retries 边实时计算）。
+export interface IntentChainMeta {
+  retry_of?: number;
+  root_intent_id?: number;
+  attempt: number;
+  attempt_limit: number;
+  chain_state: "active" | "retryable" | "fused" | "resolved" | "superseded" | "retired" | string;
+  superseded_by?: number;
+  chain_intent_ids?: number[];
+  chain_facts?: number[];
+}
 
 export interface TaskOverviewSummary {
   intents: {
@@ -736,6 +748,7 @@ export interface TaskNode {
   source_task_id?: string;
   inherited?: boolean;
   delete_reason?: string; // 意图假删除(state='deleted')时的删除原因
+  chain?: IntentChainMeta; // 意图重试链派生信息
 }
 
 // 播报板一页:按创建顺序分页的节点 + 这一页涉及的边 + 边另一端的节点(refs,按 id 索引),

@@ -219,8 +219,9 @@ type TaskNodeDTO struct {
 	Origin       string `json:"origin"`
 	TS           string `json:"ts"`
 	SourceTaskID string `json:"source_task_id,omitempty"`
-	Inherited    bool   `json:"inherited,omitempty"`
-	DeleteReason string `json:"delete_reason,omitempty"` // 意图假删除(state='deleted')时的删除原因
+	Inherited    bool                 `json:"inherited,omitempty"`
+	DeleteReason string               `json:"delete_reason,omitempty"` // 意图假删除(state='deleted')时的删除原因
+	Chain        *db.IntentChainMeta  `json:"chain,omitempty"`         // 派生：重试链元数据（不落库）
 }
 
 func taskNodeDTO(n *db.Node) TaskNodeDTO {
@@ -233,6 +234,7 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 		State:        n.State,
 		Origin:       n.Origin,
 		TS:           rfc3339(n.CreatedAt),
+		Chain:        n.Chain,
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
