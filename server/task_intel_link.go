@@ -50,7 +50,7 @@ const (
 
 // readerLinkCandidateNote 是 request_reader_links 返回里必须带的一句提示
 // （用户规格：候选不等于结论，必须由阅读者读完两边上下文再判定）。
-const readerLinkCandidateNote = "以下为候选，须由你判断相关性；拿到后直接调 judge_related_tasks(task_id, candidate_ids=[...]) 一次判完（每个候选独立上下文，互不影响）；score≥40 的 adopt、<40 的 dismiss；未判定的候选不要丢给规划者"
+const readerLinkCandidateNote = "以下为候选，须由你判断相关性；拿到后直接调 judge_related_tasks(task_id, candidate_ids=[...]) 一次判完（每个候选独立上下文，互不影响）；score≥40 的 adopt、<40 的 dismiss；未判定的候选不要丢给规划者。一对任务只要进入过一次候选，后续不会再进候选。"
 
 // ---------------------------------------------------------------------------
 // surface → (kind,key)
@@ -234,6 +234,8 @@ type readerLinkHit struct {
 	Kind     string `json:"kind"`
 	Key      string `json:"key"`
 	MatchKey string `json:"match_key,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Purpose  string `json:"purpose,omitempty"`
 	Value    string `json:"value"`
 	// Score 是本条命中对候选总分的贡献：精确 1.0 / 模糊 0.6 / 凭据 1.2 /
 	// 资产 0.8 / 组件 0.3。审计里据此解释"为什么它在候选里"。
@@ -270,6 +272,7 @@ type readerLinkCandidate struct {
 	MatchStrength string `json:"match_strength"`
 	FindingCount  int    `json:"finding_count"`
 	IntentCount   int    `json:"intent_count"`
+	EvidenceSig   string `json:"evidence_sig,omitempty"`
 }
 
 // taskIntelLinkTarget 取勾连决策的「发起方任务」上下文：即被暴露情报给其规划者
@@ -388,6 +391,7 @@ func (s *Server) toolRequestReaderLinks() actool.CoreTool {
 			debug["exact_rows"] = q.ExactRows
 			debug["fuzzy_rows"] = q.FuzzyRows
 			debug["weak_dropped"] = q.WeakDropped
+			debug["paired_dropped"] = q.PairedDropped
 			if q.FuzzyErr != nil {
 				debug["fuzzy_error"] = q.FuzzyErr.Error()
 			}
@@ -420,8 +424,16 @@ type readerLinkQuery struct {
 	ExactRows   int
 	FuzzyRows   int
 	WeakDropped int
+	// PairedDropped 是因 (锚点, 候选) 已在 task_intel_links 出现过（candidate /
+	// adopted / dismissed 任一状态）而在聚合/截断前被剔除的命中行数。
+	PairedDropped int
 	// FuzzyErr 非致命：模糊匹配失败时降级为「只用精确命中」，不让整次查询失败。
 	FuzzyErr error
+	// 轻量特征索引路径的观测值：是否走索引、索引构建耗时/行数、本次查询耗时。
+	Indexed      bool  `json:"indexed,omitempty"`
+	IndexBuildMs int64 `json:"index_build_ms,omitempty"`
+	IndexRows    int   `json:"index_rows,omitempty"`
+	IndexQueryUs int64 `json:"index_query_us,omitempty"`
 }
 
 // probeGate 是手动探测入口（request_reader_links）用的门槛：surface 往往只有
@@ -436,52 +448,24 @@ func probeGate(cross bool) int {
 // gate=0 用默认门槛（同项目 55 / 跨项目 70），>0 覆盖（手动探测入口）。
 // excludeTaskID>0 时把候选写进 task_intel_links(decision=candidate)，供审计。
 func (s *Server) queryReaderLinks(ctx context.Context, projectID, excludeTaskID int64, keys []db.IntelKeyRef, cross bool, limit, gate int) (readerLinkQuery, error) {
-	q := readerLinkQuery{Keys: keys}
-	if len(keys) == 0 || projectID <= 0 {
-		return q, nil
-	}
-	matches, err := s.m.pg.MatchTaskIntel(ctx, projectID, keys, excludeTaskID, cross)
-	if err != nil {
-		return q, err
-	}
-	q.ExactRows = len(matches)
-	// V11：精确 match_key 只认「归一化后完全相等」，同 controller 的
-	// /api/user/list 与 /api/user/info 会漏。补一层路径模糊匹配，按
-	// (task_id,kind,key) 与精确结果合并（精确优先，不重复计分）。
-	if fuzzy, ferr := s.m.pg.MatchTaskIntelFuzzy(ctx, projectID, keys, excludeTaskID, cross, 0.6); ferr == nil {
-		matches = mergeIntelMatches(matches, fuzzy)
-	} else {
-		q.FuzzyErr = ferr
-	}
-	q.FuzzyRows = len(matches) - q.ExactRows
-	// 门槛按范围分：同项目 55，跨项目 70（见 reader_score.go 顶部说明）。
-	// gate>0 时覆盖默认——手动探测入口（request_reader_links）传的是探针门槛：
-	// 它的 surface 往往只有一两条接口，「拿一条接口问谁还有」不该被全量锚点
-	// 的 55 分门槛挡死。锚点路径恒传 0＝用默认门槛。
-	minScore := readerLinkMinScoreSameProject
-	if cross {
-		minScore = readerLinkMinScoreCrossProject
-	}
-	if gate > 0 {
-		minScore = gate
-	}
-	q.Cands, q.WeakDropped = aggregateReaderLinkCandidates(matches, limit, minScore, keys)
-	// 候选落库：审计要能列出「所有候选的评分与是否采纳」。只落不给规划者——
-	// 暴露门槛在 adopt（阅读者读完两张图后的 relevance 评分）。已有
-	// adopted/dismissed 的对会被 SaveCandidateIntelLink 保护，不覆盖。
-	if excludeTaskID > 0 {
-		for _, c := range q.Cands {
-			raw, _ := json.Marshal(c.Hits)
-			_, _, _ = s.m.pg.SaveCandidateIntelLink(ctx, db.TaskIntelLink{
-				ProjectID: projectID, TaskID: excludeTaskID, RelatedTaskID: c.TaskID,
-				Reason: fmt.Sprintf("SQL 机械分 %s，命中 %d 条，待阅读者读图判定",
-					c.ScoreParts, c.HitCount),
-				Matched: raw, MatchStrength: c.MatchStrength,
-				MatchScore: c.MatchScore, MatchHits: c.HitCount,
-			})
+	// 新实现走内存轻量特征索引（与锚点共用 queryReaderLinksIndexed）。这里只把
+	// 攻击面键转换成锚点接口/非接口信号；打分、签名过滤、候选截断后落库都在索引层。
+	var ifaces []db.TaskInterface
+	var signalKeys []db.IntelKeyRef
+	for _, k := range keys {
+		switch strings.ToLower(strings.TrimSpace(k.Kind)) {
+		case db.IntelKindEndpoint:
+			method, path := splitEndpointKey(k.Key)
+			if path != "" && path != "/" {
+				ifaces = append(ifaces, db.TaskInterface{Method: method, Path: path})
+			}
+		default:
+			signalKeys = append(signalKeys, k)
 		}
 	}
-	return q, nil
+	q, err := s.queryReaderLinksIndexed(ctx, projectID, excludeTaskID, ifaces, signalKeys, cross, limit, gate)
+	q.Keys = keys
+	return q, err
 }
 
 // mergeIntelMatches 把精确 JOIN 与模糊补漏的命中行合并，按
@@ -608,7 +592,7 @@ func aggregateReaderLinkCandidates(matches []db.IntelTaskMatch, limit int, minSc
 // task_intel_links(decision=adopted) 并把被勾连任务的可复用要点以结构化 hint
 // 写进【发起方任务】，同时唤醒其规划者（复用 add_hint 的图变更 + NotifyHint
 // 路径）。重复 adopt 幂等（不重复写 hint）。
-func (s *Server) toolAdoptRelatedTask() actool.CoreTool {
+func (s *Server) toolAdoptRelatedTaskLegacy() actool.CoreTool {
 	return wrTool("adopt_related_task",
 		"阅读者专用：你读完【发起方任务】与【被勾连任务】两边上下文（get_task_graph_digest，读摘要不读全文）后，判定两者相关（同一攻击面/同一资产可复用/同一利用链）时调用。"+
 			"记 decision=adopted，并写一条【方向提示】hint（来源任务+相关性分+重合接口）唤醒发起方规划者。"+
@@ -798,9 +782,28 @@ func (s *Server) toolDismissRelatedTask() actool.CoreTool {
 			if len(a.Matched) == 0 {
 				raw = json.RawMessage(`[]`)
 			}
+			prev, _ := s.m.pg.TaskIntelLinkFor(ctx, taskID, relatedID)
+			if prev != nil && len(prev.Matched) > 0 && len(a.Matched) == 0 {
+				raw = prev.Matched // 保留候选阶段命中，审计不丢
+			}
+			evidenceSig := ""
+			if prev != nil {
+				evidenceSig = strings.TrimSpace(prev.EvidenceSig)
+				if evidenceSig == "" {
+					var oldHits []readerLinkHit
+					_ = json.Unmarshal(prev.Matched, &oldHits)
+					if len(oldHits) == 0 && len(a.Matched) > 0 {
+						oldHits = a.Matched
+					}
+					evidenceSig = readerEvidenceSignature(oldHits)
+				}
+			} else if len(a.Matched) > 0 {
+				evidenceSig = readerEvidenceSignature(a.Matched)
+			}
 			if _, err := s.m.pg.SaveTaskIntelLink(ctx, db.TaskIntelLink{
 				ProjectID: tctx.ProjectID, TaskID: taskID, RelatedTaskID: relatedID,
 				Decision: "dismissed", Reason: reason, Matched: raw, DecidedBy: readerLinkDecidedBy,
+				EvidenceSig: evidenceSig, JudgedSig: evidenceSig,
 			}); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -839,6 +842,14 @@ type readerAdoptHint struct {
 	// 它们只是经验参考的对象，不属于发起方任务授权范围（V9-SCOPE）。
 	ForeignHosts []string
 	LinkID       int64
+	// 逐接口/逐打法提示字段（新链路）：Play 非空时按单接口+单打法渲染。
+	TargetInterface string
+	Play            string
+	Rationale       string
+	Steps           []string
+	Outcome         string
+	Verified        bool
+	HintKey         string
 }
 
 // writeReaderAdoptHint 把 adopted 结论写进发起方任务图（与 add_hint 同形态：
@@ -868,6 +879,16 @@ SELECT exploration_id, COALESCE(project_id,0) FROM tasks WHERE id=$1 AND deleted
 		"relevance_score":     h.Score,
 		"overlap_endpoints":   h.Overlap,
 		"link_id":             h.LinkID,
+	}
+	if h.Play != "" {
+		payload["hint_key"] = h.HintKey
+		payload["target_interface"] = h.TargetInterface
+		payload["play"] = h.Play
+		payload["rationale"] = h.Rationale
+		payload["steps"] = h.Steps
+		payload["outcome"] = h.Outcome
+		payload["verified"] = h.Verified
+		payload["node_ids"] = h.DrillNodes
 	}
 	id, err := s.m.pg.Exploration(expID).AddNode(db.KindHint, payload, 0, "active", "reader", nil)
 	if err != nil {
@@ -951,7 +972,81 @@ func (s *Server) steerWorkersOnAdopt(ctx context.Context, expID int64, h readerA
 //     一遍只是噪音（实测每条约 900 字，占 planner 上下文的大头）；
 //   - 授权边界在 plannerLinkGuidance 的硬规则里已有，执行层还会硬拦；
 //   - hint 的持久性由 reader_refs.borrow_state 账本保证，不需要在正文里解释。
+// renderReaderPlayHint 是逐接口/逐打法 hint 的正文：一条 hint 只讲一个接口上的
+// 一种打法，可独立消费（complete_hint），不再把多接口多打法打包在一起。
+func renderReaderPlayHint(h readerAdoptHint) string {
+	var b strings.Builder
+	b.WriteString("【阅读者·可借鉴】#")
+	b.WriteString(strconv.FormatInt(h.SourceTaskID, 10))
+	if n := strings.TrimSpace(h.SourceTaskName); n != "" {
+		b.WriteString("「")
+		b.WriteString(n)
+		b.WriteString("」")
+	}
+	if h.Score > 0 {
+		b.WriteString(" ")
+		b.WriteString(strconv.Itoa(h.Score))
+		b.WriteString("/100")
+	}
+	b.WriteString("\n接口：")
+	b.WriteString(strings.TrimSpace(h.TargetInterface))
+	b.WriteString("\n打法：")
+	b.WriteString(strings.TrimSpace(h.Play))
+	if r := strings.TrimSpace(h.Rationale); r != "" {
+		b.WriteString("\n依据：")
+		b.WriteString(r)
+	}
+	if len(h.Steps) > 0 {
+		b.WriteString("\n参考步骤：")
+		for i, st := range h.Steps {
+			if i >= 4 {
+				break
+			}
+			fmt.Fprintf(&b, "\n%d) %s", i+1, st)
+		}
+	}
+	if o := strings.TrimSpace(h.Outcome); o != "" {
+		b.WriteString("\n可能结果：")
+		b.WriteString(o)
+		if h.Verified {
+			b.WriteString("（来源任务已验证）")
+		}
+	}
+	if len(h.SelfHits) > 0 {
+		b.WriteString("\n本任务已测：")
+		b.WriteString(strings.Join(h.SelfHits, "；"))
+	}
+	b.WriteString("\n下钻：ask_reader(")
+	b.WriteString(strconv.FormatInt(h.SourceTaskID, 10))
+	if len(h.DrillNodes) > 0 {
+		b.WriteString(", node_ids=[")
+		for i, id := range h.DrillNodes {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(strconv.FormatInt(id, 10))
+		}
+		b.WriteString("])")
+	} else if h.TargetInterface != "" {
+		path := h.TargetInterface
+		if i := strings.IndexByte(path, ' '); i > 0 {
+			path = strings.TrimSpace(path[i+1:])
+		}
+		b.WriteString(", query=\"")
+		b.WriteString(path)
+		b.WriteString("\")")
+	} else {
+		b.WriteString(")")
+	}
+	b.WriteString("\n边界：参考资产不在本任务授权范围，禁打；经验只用在本任务已有资产上。")
+	b.WriteString("\n处理完（已建意图/已派工/判定不适用）调用 complete_hint(hint_id=本节点 id) 标记已消费。")
+	return b.String()
+}
+
 func renderReaderAdoptHint(h readerAdoptHint) string {
+	if h.Play != "" {
+		return renderReaderPlayHint(h)
+	}
 	var b strings.Builder
 	b.WriteString("【阅读者·可借鉴】#")
 	b.WriteString(strconv.FormatInt(h.SourceTaskID, 10))

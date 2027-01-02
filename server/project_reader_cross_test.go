@@ -33,7 +33,7 @@ func TestReaderPromptUpgradeFor(t *testing.T) {
 		{"V9-READER 旧默认", readerUnifiedPromptV9, readerPromptReplace},    // V11 起升级到评分版
 		{"V10-READER 旧默认", readerUnifiedPromptV10, readerPromptReplace},  // V11 起升级到评分版
 		{"V11-READER3 旧默认", readerUnifiedPromptV11, readerPromptReplace}, // V11-READER7 起升级到独立判官版
-		{"V12 当前默认", readerUnifiedPromptV12, readerPromptKeep},
+		{"V12 旧默认", readerUnifiedPromptV12, readerPromptReplace}, // V12-CLEANUP 起升级到无洞察版
 		{"用户编辑过", readerPromptV1 + "\n补充：只看 443 端口。", readerPromptKeep},
 		{"用户全新正文", "自定义阅读者", readerPromptKeep},
 	}
@@ -71,6 +71,14 @@ func TestReaderPromptUpgradeFor(t *testing.T) {
 	for _, want := range []string{"judge_related_tasks", "独立上下文", "candidate_ids"} {
 		if !strings.Contains(readerUnifiedPromptV12, want) {
 			t.Fatalf("V12 默认正文缺少关键字段 %q", want)
+		}
+	}
+	if readerUnifiedPromptV17 == readerUnifiedPromptV16 {
+		t.Fatal("V17 默认正文与 V16 相同：配对只判一次/有界证据视图升级无从发生")
+	}
+	for _, want := range []string{"有界证据视图", "每对任务只判一次", "不会再次进候选", "不是全量图"} {
+		if !strings.Contains(readerUnifiedPromptV17, want) {
+			t.Fatalf("V17 默认正文缺少关键口径 %q", want)
 		}
 	}
 }

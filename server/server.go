@@ -163,6 +163,11 @@ type Server struct {
 	intelPurpSem  chan struct{}
 	intelPurpWG   sync.WaitGroup
 
+	// 轻量特征索引：阅读者机械比对用内存倒排索引（按接口方法/路径/主机/参数、
+	// 凭据、组件等特征建 posting），不再每次锚点都做全库 SQL JOIN。indexMu 保护。
+	matchIndexMu sync.RWMutex
+	matchIndex   *taskMatchIndex
+
 	// 短路规则重启端点（V6-CFG）的测试缝：nil = 真实重启（spawn sh -> os.Exit）。
 	// 测试只验证「已排程 + 审计落库」，用这两个钩子避免真的结束测试进程。
 	restartFunc  func() error
@@ -1159,6 +1164,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/storage/config", s.storageConfigGet)
 	mux.HandleFunc("PUT /api/storage/config", s.storageConfigSet)
 	mux.HandleFunc("POST /api/storage/cleanup", s.storageCleanup)
+	mux.HandleFunc("GET /api/storage/backups", s.storageBackups)
+	mux.HandleFunc("DELETE /api/storage/backups/{name}", s.storageBackupDelete)
 	mux.HandleFunc("GET /api/intercept/concurrency", s.concurrencySettingsGet)
 	mux.HandleFunc("PUT /api/intercept/concurrency", s.concurrencySettingsSet)
 	mux.HandleFunc("GET /api/intercept/clarify-settings", s.clarifySettingsGet)

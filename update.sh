@@ -10,11 +10,11 @@
 # 用法：
 #   ./update.sh                 查看当前版本与可用命令
 #   ./update.sh check           查询 GitHub 最新正式版，与当前镜像比较
-#   ./update.sh to [tag]        升级到指定 tag（省略则用最新正式版）
+#   ./update.sh to [tag]        升级到指定 tag（省略则用最新正式版；仅备份镜像/配置元数据）
 #   ./update.sh rollback [tag]  回滚到上一版本（或指定 tag）
 #        --with-db              回滚时连同数据库一起恢复（会覆盖现有数据）
 #        --no-backup            跳过更新前备份（数据库很大、已有独立备份时用）
-#   ./update.sh backup          只做一次备份（更新前会做的同一套）
+#   ./update.sh backup          显式做一次完整备份（镜像/配置 + 数据库快照并校验）
 #   ./update.sh list            本地镜像 + 备份列表
 #   ./update.sh import <file>   离线导入镜像（tar / tar.gz）并切换
 #   ./update.sh local           源码部署：拉代码 + 重新编译，替换 ./artex
@@ -25,11 +25,21 @@
 #   env.bak     docker/.env（含数据库口令，权限 0600）
 #   config.json 裸机部署的配置文件（存在才备）
 #   db.dump     pg_dump -Fc 全库快照（宿主机或容器里任一有 pg_dump 即可）
+#   db.dump.ok  pg_restore --list 校验通过的标记
+#
+# 数据库备份口径（2027-01-01）：
+#   - 只有【在线更新】分支（watch 调用 to --online）会自动触发数据库快照；
+#     手动 `to` 只备份镜像/配置元数据，显式 `backup` 才做完整库备份；
+#   - 快照在更新/迁移前完成，必须通过 pg_restore --list 校验，失败则中止在线更新；
+#   - 在线更新成功、健康检查与数据库探活都通过后，才按 ARTEX_BACKUP_KEEP（默认 1）
+#     轮转旧的已校验在线备份；失败/未通过时保留备份用于回滚，不立即删除。
 #
 # 环境变量：
 #   ARTEX_COMPOSE    compose 文件，默认 docker/docker-compose.hs.yml
 #   ARTEX_MIRRORS    镜像加速前缀，空格分隔，默认 "docker.1ms.run"
 #                    （生产机实测 Docker Hub 直连会超时，1ms.run 可用）
+#   ARTEX_BACKUP_KEEP 在线更新成功后保留的已校验数据库备份份数，默认 1
+#   ARTEX_BACKUP_MIN_FREE_GB 在线更新备份前要求的最小磁盘剩余 GB，默认 5
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -210,7 +220,8 @@ compose_up() {
 }
 
 # ── 备份 ─────────────────────────────────────────────────
-backup() { # $1=目录
+# 只备份镜像/配置等回滚元数据（不碰数据库）。手动 to 与在线 to 都需要。
+backup_meta() { # $1=目录
   local dir="$1"
   mkdir -p "$dir"; chmod 700 "$dir"
 
@@ -224,33 +235,176 @@ backup() { # $1=目录
   for c in "$ROOT/config.json" "$DATA_DIR/config.json"; do
     [ -f "$c" ] && cp -f "$c" "$dir/config.json" 2>/dev/null || true
   done
+}
 
-  # 数据库快照。pg_dump 优先用宿主机的（生产机装了原生 PostgreSQL 18），
-  # 其次用容器里的（镜像内置 postgresql-client）。都没有就明确说没备——
-  # 别让用户以为「备份过了」。
-  if [ -n "${ARTEX_PG_DSN:-}" ]; then
-    if command -v pg_dump >/dev/null 2>&1; then
-      info "pg_dump（宿主机）→ $dir/db.dump"
-      if pg_dump "$ARTEX_PG_DSN" -Fc -f "$dir/db.dump" 2>/dev/null; then
-        ok "数据库已备份（$(du -h "$dir/db.dump" | cut -f1)）"
-      else
-        warn "pg_dump 失败（数据库不可达？）——继续升级，但本次没有数据库快照"
-        rm -f "$dir/db.dump"
-      fi
-    elif docker exec "$CONTAINER" sh -c 'command -v pg_dump >/dev/null 2>&1' 2>/dev/null; then
-      info "pg_dump（容器内）→ $dir/db.dump"
-      if docker exec "$CONTAINER" pg_dump "$ARTEX_PG_DSN" -Fc > "$dir/db.dump" 2>/dev/null; then
-        ok "数据库已备份（$(du -h "$dir/db.dump" | cut -f1)）"
-      else
-        warn "容器内 pg_dump 失败——本次没有数据库快照"
-        rm -f "$dir/db.dump"
-      fi
-    else
-      warn "找不到 pg_dump，跳过数据库备份（结构迁移是幂等前向的，通常无需回滚数据）"
+# 数据库快照 + 完整性校验（只允许在线更新分支与显式 backup 调用）。
+# 任一环节失败都返回非 0，调用方必须中止更新/明确报错，不能假装「备过」。
+backup_db() { # $1=目录
+  local dir="$1"
+  local dump="$dir/db.dump"
+  mkdir -p "$dir" 2>/dev/null || true
+  rm -f "$dump" "$dir/db.dump.ok" "$dir/db.dump.sha256" "$dir/pg_dump.err" "$dir/pg_restore.err"
+
+  if [ -z "${ARTEX_PG_DSN:-}" ]; then
+    warn "ARTEX_PG_DSN 为空，无法做数据库备份"
+    return 1
+  fi
+
+  # pg_dump 优先用宿主机的（生产机装了原生 PostgreSQL 18），其次用容器里的
+  # （镜像内置 postgresql-client）。
+  if command -v pg_dump >/dev/null 2>&1; then
+    info "pg_dump（宿主机）→ $dump"
+    if ! pg_dump "$ARTEX_PG_DSN" -Fc -f "$dump" >/dev/null 2>"$dir/pg_dump.err"; then
+      warn "pg_dump 失败（详见 $dir/pg_dump.err）"
+      rm -f "$dump"
+      return 1
+    fi
+  elif docker exec "$CONTAINER" sh -c 'command -v pg_dump >/dev/null 2>&1' 2>/dev/null; then
+    info "pg_dump（容器内）→ $dump"
+    if ! docker exec "$CONTAINER" pg_dump "$ARTEX_PG_DSN" -Fc > "$dump" 2>"$dir/pg_dump.err"; then
+      warn "容器内 pg_dump 失败（详见 $dir/pg_dump.err）"
+      rm -f "$dump"
+      return 1
     fi
   else
-    warn "ARTEX_PG_DSN 为空，跳过数据库备份"
+    warn "找不到 pg_dump，无法做数据库备份"
+    return 1
   fi
+  if [ ! -s "$dump" ]; then
+    warn "pg_dump 产物为空：$dump"
+    rm -f "$dump"
+    return 1
+  fi
+
+  # 完整性校验：pg_restore --list 能读出归档目录才算有效备份（防止截断/损坏）。
+  if command -v pg_restore >/dev/null 2>&1; then
+    if ! pg_restore --list "$dump" >/dev/null 2>"$dir/pg_restore.err"; then
+      warn "pg_restore --list 校验失败（详见 $dir/pg_restore.err）"
+      rm -f "$dump"
+      return 1
+    fi
+  elif docker exec -i "$CONTAINER" sh -c 'command -v pg_restore >/dev/null 2>&1' 2>/dev/null; then
+    if ! docker exec -i "$CONTAINER" pg_restore --list < "$dump" >/dev/null 2>"$dir/pg_restore.err"; then
+      warn "容器内 pg_restore --list 校验失败（详见 $dir/pg_restore.err）"
+      rm -f "$dump"
+      return 1
+    fi
+  else
+    warn "找不到 pg_restore，无法校验数据库备份完整性"
+    rm -f "$dump"
+    return 1
+  fi
+
+  sha256sum "$dump" > "$dir/db.dump.sha256" 2>/dev/null || true
+  umask 077
+  {
+    echo "validated_at=$(date '+%F %T')"
+    echo "size_bytes=$(wc -c < "$dump" | tr -d ' ')"
+  } > "$dir/db.dump.ok"
+  chmod 600 "$dump" "$dir/db.dump.ok" "$dir/db.dump.sha256" 2>/dev/null || true
+  ok "数据库已备份并校验（$(du -h "$dump" | cut -f1)）"
+  return 0
+}
+
+# 显式/完整备份（手动 ./update.sh backup 使用）：元数据 + 数据库快照。
+backup() { # $1=目录
+  local dir="$1"
+  backup_meta "$dir"
+  backup_db "$dir"
+}
+
+# 在线更新备份前检查磁盘剩余空间，避免 pg_dump 写满根分区。
+# 仅按固定阈值不够：库里已有 38GB 快照时，剩余 23GB 看似高于 5GB 默认阈值，
+# 却仍会被下一份全量快照写满。这里以已有最大 db.dump 估算本次所需空间，
+# 并要求额外保留 ARTEX_BACKUP_MIN_FREE_GB 余量。
+ensure_backup_free_space() {
+  local min_gb="${ARTEX_BACKUP_MIN_FREE_GB:-5}"
+  case "$min_gb" in ''|*[!0-9]*) min_gb=5 ;; esac
+  mkdir -p "$BACKUP_ROOT" 2>/dev/null || true
+  local avail_kb
+  avail_kb="$(df -Pk "$BACKUP_ROOT" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  [ -n "$avail_kb" ] || return 0
+  case "$avail_kb" in *[!0-9]*) return 0 ;; esac
+  local max_dump_kb=0 f sz
+  for f in "$BACKUP_ROOT"/*/db.dump; do
+    [ -f "$f" ] || continue
+    sz="$(du -sk "$f" 2>/dev/null | awk '{print $1}' || true)"
+    case "$sz" in ''|*[!0-9]*) continue ;; esac
+    [ "$sz" -gt "$max_dump_kb" ] && max_dump_kb="$sz"
+  done
+  local reserve_kb=$((min_gb * 1024 * 1024))
+  local need_kb=$((max_dump_kb + reserve_kb))
+  if [ "$avail_kb" -lt "$need_kb" ]; then
+    local avail_gb=$((avail_kb / 1024 / 1024))
+    local need_gb=$(((need_kb + 1024 * 1024 - 1) / 1024 / 1024))
+    die "备份目录剩余 ${avail_gb}GB，低于预估所需 ${need_gb}GB（已有最大快照 $((max_dump_kb / 1024 / 1024))GB + 保留余量 ${min_gb}GB），已中止在线更新（清理旧备份或调整 ARTEX_BACKUP_MIN_FREE_GB）"
+  fi
+  info "备份前磁盘剩余 $((avail_kb / 1024 / 1024))GB（预估需要 $((need_kb / 1024 / 1024))GB，含已有快照 $((max_dump_kb / 1024 / 1024))GB + 余量 ${min_gb}GB）"
+}
+
+# 在线更新成功后轮转旧的已校验在线备份：保留最新 ARTEX_BACKUP_KEEP 份
+# （当前这次刚成功升级对应的备份始终受保护），手动 backup 与失败尝试留下的
+# 备份不在此清理范围。只在健康检查+数据库探活都通过之后调用。
+prune_online_backups() { # $1=当前 BACKUP_DIR
+  local current="${1:-}" keep="${ARTEX_BACKUP_KEEP:-1}"
+  case "$keep" in ''|*[!0-9]*) warn "ARTEX_BACKUP_KEEP 非法：$keep，按 1 处理"; keep=1 ;; esac
+  if [ "$keep" -lt 1 ]; then keep=1; fi
+  [ -d "$BACKUP_ROOT" ] || return 0
+  local list="" d
+  for d in "$BACKUP_ROOT"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    [ -f "$d/upgrade.txt" ] && grep -qx 'online=1' "$d/upgrade.txt" 2>/dev/null || continue
+    [ -s "$d/db.dump" ] && [ -f "$d/db.dump.ok" ] || continue
+    list="${list}${d}"$'\n'
+  done
+  [ -n "$list" ] || return 0
+  local kept=0
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if [ "$d" = "$current" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ "$kept" -lt "$keep" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    # 只删除 BACKUP_ROOT 下、带 online=1 标记的旧在线备份，绝不碰手动备份。
+    case "$d" in
+      "$BACKUP_ROOT"/*)
+        if [ -d "$d" ] && [ -f "$d/upgrade.txt" ] && grep -qx 'online=1' "$d/upgrade.txt" 2>/dev/null; then
+          if rm -rf -- "$d"; then info "已轮转旧在线备份：$d"; else warn "清理旧备份失败：$d"; fi
+        fi
+        ;;
+      *) warn "跳过非备份目录：$d" ;;
+    esac
+  done < <(printf '%s' "$list" | sort -r)
+}
+
+# 数据库探活：健康检查通过后确认 DB 也能连上（health 接口本身不查库）。
+wait_db() { # $1=超时秒
+  local timeout="${1:-30}" i=0
+  [ -n "${ARTEX_PG_DSN:-}" ] || { info "ARTEX_PG_DSN 为空，跳过数据库探活"; return 0; }
+  while [ "$i" -lt "$timeout" ]; do
+    if command -v psql >/dev/null 2>&1; then
+      if psql "$ARTEX_PG_DSN" -Atqc 'SELECT 1' >/dev/null 2>&1; then
+        ok "数据库探活通过"
+        return 0
+      fi
+    elif docker exec "$CONTAINER" sh -c 'command -v psql >/dev/null 2>&1' 2>/dev/null; then
+      if docker exec "$CONTAINER" psql "$ARTEX_PG_DSN" -Atqc 'SELECT 1' >/dev/null 2>&1; then
+        ok "数据库探活通过"
+        return 0
+      fi
+    else
+      info "找不到 psql，跳过数据库探活（以 /api/health 为准）"
+      return 0
+    fi
+    sleep 2; i=$((i + 2))
+  done
+  warn "数据库探活超时（${timeout}s）"
+  return 1
 }
 
 save_state() { # $1=prev_ref  $2=new_ref  $3=backup_dir
@@ -282,9 +436,15 @@ cmd_check() {
 }
 
 cmd_to() {
-  local tag="${1:-}" no_backup=0
-  shift || true
-  for a in "$@"; do case "$a" in --no-backup) no_backup=1 ;; esac; done
+  local tag="" no_backup=0 online=0 a
+  for a in "$@"; do
+    case "$a" in
+      --no-backup) no_backup=1 ;;
+      --online) online=1 ;;
+      -*) die "未知参数 $a" ;;
+      *) if [ -z "$tag" ]; then tag="$a"; else die "多余参数 $a（用法：./update.sh to [tag]）"; fi ;;
+    esac
+  done
   load_env
 
   [ -n "$tag" ] || { info "查询最新正式版…"; tag="$(latest_tag)" || die "查询 GitHub 失败，请显式指定 tag"; }
@@ -295,28 +455,46 @@ cmd_to() {
   local prev="$REF"
   local dir="" reuse=""
   if [ "$no_backup" = "1" ]; then
+    if [ "$online" = "1" ]; then
+      die "--online 在线更新不允许 --no-backup（数据库快照是升级/回滚的安全前提）"
+    fi
     warn "--no-backup：跳过备份"
-  else
-    # 上一次同源→同目标升级如果失败并回滚，已经完整做过一次数据库备份；
-    # 直接复用那份备份，避免 45GB 数据库反复 pg_dump 几十分钟并挤爆磁盘。
+  elif [ "$online" = "1" ]; then
+    # 在线更新分支：更新前必须做数据库快照（且通过 pg_restore --list 校验）。
+    # 上一次同源→同目标升级如果失败并回滚，已有一个校验通过的备份，复用它避免
+    # 大库反复 pg_dump 挤爆磁盘。
     for f in "$BACKUP_ROOT"/*/upgrade.txt; do
       [ -f "$f" ] || continue
       local d; d="$(dirname "$f")"
-      if [ -s "$d/db.dump" ] && grep -qx "from=$prev" "$f" && grep -qx "to=$tag" "$f"; then
+      if [ -s "$d/db.dump" ] && [ -f "$d/db.dump.ok" ] \
+         && grep -qx "from=$prev" "$f" && grep -qx "to=$tag" "$f"; then
         if [ -z "$reuse" ] || [ "$d" -nt "$reuse" ]; then reuse="$d"; fi
       fi
     done
     if [ -n "$reuse" ]; then
       dir="$reuse"
-      info "复用上次升级的同源备份 → $dir"
+      info "复用上次在线更新同源同目标的已校验备份 → $dir"
     else
       dir="$BACKUP_ROOT/$(date '+%Y%m%d-%H%M%S')"
-      info "备份当前状态 → $dir"
-      backup "$dir"
+      ensure_backup_free_space
+      info "在线更新：先备份数据库与回滚元数据 → $dir"
+      backup_meta "$dir"
+      if ! backup_db "$dir"; then
+        die "在线更新前数据库备份失败/校验未通过，已中止更新（未拉镜像、未改 .env、未重建容器）"
+      fi
     fi
     mkdir -p "$dir"
     umask 077
-    printf 'from=%s\nto=%s\ntime=%s\n' "$prev" "$tag" "$(date '+%F %T')" > "$dir/upgrade.txt"
+    printf 'from=%s\nto=%s\nonline=1\ntime=%s\n' "$prev" "$tag" "$(date '+%F %T')" > "$dir/upgrade.txt"
+  else
+    # 手动 to：只备份镜像/配置元数据；数据库快照只由在线更新分支（或手动
+    # ./update.sh backup）触发，避免手动升级误打 38GB 大库备份。
+    dir="$BACKUP_ROOT/$(date '+%Y%m%d-%H%M%S')"
+    info "备份镜像/配置元数据 → $dir（数据库快照仅在线更新分支触发；需要时手动 ./update.sh backup）"
+    backup_meta "$dir"
+    mkdir -p "$dir"
+    umask 077
+    printf 'from=%s\nto=%s\nonline=0\ntime=%s\n' "$prev" "$tag" "$(date '+%F %T')" > "$dir/upgrade.txt"
   fi
 
   pull_image "$tag" || die "拉取 ${IMAGE_REPO}:${tag} 失败。离线环境请用 ./update.sh import <镜像tar>"
@@ -325,8 +503,11 @@ cmd_to() {
   info "重建容器…"
   # 大库首次升级可能执行结构性迁移（例如 40GB llm_records_default 搬到日分区），
   # 单事务复制可能需要几分钟到几十分钟，不能沿用 120 秒健康检查超时。
-  if compose_up && wait_health "$tag" 1800; then
+  if compose_up && wait_health "$tag" 1800 && wait_db 30; then
     save_state "$prev" "$REF" "$dir"
+    if [ "$online" = "1" ]; then
+      prune_online_backups "$dir"
+    fi
     ok "已升级到 $tag"
     if [ -x "$ROOT/run.sh" ]; then
       info "重建容器会丢掉容器可写层里的 apt 工具，跑一次工具自愈…"
@@ -341,7 +522,7 @@ cmd_to() {
   # 回滚时旧容器可能还有被强杀进程遗留的数据库迁移事务持有 schema 锁，
   # 放宽等待时间；超过后仍失败则提示检查 pg_stat_activity。
   wait_health "" 300 || warn "回滚后健康检查仍未通过，请查看 ./run.sh logs 与 pg_stat_activity"
-  die "已回滚。原因见上方日志与 $dir"
+  die "已回滚。原因见上方日志与 ${dir:-未备份}"
 }
 
 cmd_rollback() {
@@ -392,7 +573,10 @@ cmd_rollback() {
 cmd_backup() {
   load_env
   local dir="$BACKUP_ROOT/$(date '+%Y%m%d-%H%M%S')"
-  backup "$dir"
+  backup_meta "$dir"
+  if ! backup_db "$dir"; then
+    die "数据库备份失败 → $dir"
+  fi
   ok "备份完成 → $dir"
 }
 
@@ -518,7 +702,8 @@ cmd_watch() {
       : > "$bus/update.log"
       write_bus_status "running" "$target" "$from" "$rid" "正在备份数据库、拉取镜像并重建容器…" "$started"
       info "收到页面更新请求：$target（请求 $rid）"
-      bash "$0" to "$target" >> "$bus/update.log" 2>&1 || rc=$?
+      # --online：只有页面一键在线更新这个分支触发更新前数据库快照与校验。
+      bash "$0" to "$target" --online >> "$bus/update.log" 2>&1 || rc=$?
       if [ "$rc" -eq 0 ]; then
         write_bus_status "done" "$target" "$from" "$rid" "已升级到 $target" "$started"
         info "页面更新完成：$target"

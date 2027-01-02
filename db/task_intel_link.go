@@ -129,6 +129,28 @@ ORDER BY ti.task_id, ti.kind, ti.key`
 	return out, rows.Err()
 }
 
+// TaskIntelLinksForTask 返回某发起方任务的全部勾连记录（按 related_task_id 索引）。
+// 新评分流程按「证据签名是否变化」决定是否重评，不再用 TaskIntelLinkRelatedIDs 一刀切。
+func (d *DB) TaskIntelLinksForTask(ctx context.Context, taskID int64) (map[int64]TaskIntelLink, error) {
+	out := map[int64]TaskIntelLink{}
+	if taskID <= 0 {
+		return out, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+taskIntelLinkCols+` FROM task_intel_links WHERE task_id=$1`, taskID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		l, err := scanTaskIntelLink(rows)
+		if err != nil {
+			return out, err
+		}
+		out[l.RelatedTaskID] = l
+	}
+	return out, rows.Err()
+}
+
 // TaskIntelLinkFor 读一条 (task_id, related_task_id) 的现有决策；无行返回
 // (nil, nil)（重复 adopt 的幂等判定用）。
 func (d *DB) TaskIntelLinkFor(ctx context.Context, taskID, relatedTaskID int64) (*TaskIntelLink, error) {
@@ -271,11 +293,14 @@ func (d *DB) SaveCandidateIntelLink(ctx context.Context, l TaskIntelLink) (id in
 	if len(matched) == 0 || !json.Valid(matched) {
 		matched = json.RawMessage(`[]`)
 	}
-	// 候选也带 SQL 打分：审计要能看到「为什么它进了候选、为什么另一条没进」。
+	// 候选也带机械打分与证据签名：审计要能看到「为什么它进了候选」。
+	// 同一对任务不再永久屏蔽：已采纳/已舍弃的对只有在证据签名变化（长出新接口、
+	// 补全用途/参数等）后才允许重新进入 candidate；待判 candidate 本身可重试。
+	// injected 已有 adopted/dismissed 时清除 judged_sig，表示这轮新证据尚未判定。
 	err = d.QueryRowContext(ctx, `
 INSERT INTO task_intel_links(project_id, task_id, related_task_id, decision, reason, matched, decided_by,
-                             match_strength, match_score, match_hits, updated_at)
-VALUES ($1,$2,$3,'candidate',$4,$5,'reader',$6,$7,$8, now())
+                             match_strength, match_score, match_hits, evidence_sig, judged_sig, updated_at)
+VALUES ($1,$2,$3,'candidate',$4,$5,'reader',$6,$7,$8,$9,'', now())
 ON CONFLICT (task_id, related_task_id) DO UPDATE
 SET decision = 'candidate',
     reason = EXCLUDED.reason,
@@ -283,17 +308,20 @@ SET decision = 'candidate',
     match_strength = COALESCE(NULLIF(EXCLUDED.match_strength,''), task_intel_links.match_strength),
     -- matched 与 match_score 必须同源：分数只在更高时更新，明细也只在同一次
     -- 更高分命中时替换。否则会出现「分数 2.6 / 命中 4 条，明细只列 3 条」。
-    matched = CASE WHEN EXCLUDED.match_score > task_intel_links.match_score
+    matched = CASE WHEN EXCLUDED.match_score >= task_intel_links.match_score
                    THEN EXCLUDED.matched ELSE task_intel_links.matched END,
     match_score = GREATEST(EXCLUDED.match_score, task_intel_links.match_score),
-    match_hits = CASE WHEN EXCLUDED.match_score > task_intel_links.match_score
+    match_hits = CASE WHEN EXCLUDED.match_score >= task_intel_links.match_score
                       THEN EXCLUDED.match_hits ELSE task_intel_links.match_hits END,
+    evidence_sig = EXCLUDED.evidence_sig,
+    judged_sig = '',
     updated_at = now()
-WHERE task_intel_links.decision NOT IN ('adopted','dismissed')
+WHERE task_intel_links.decision = 'candidate'
+   OR (EXCLUDED.evidence_sig <> '' AND task_intel_links.evidence_sig IS DISTINCT FROM EXCLUDED.evidence_sig)
 RETURNING id`,
 		l.ProjectID, l.TaskID, l.RelatedTaskID,
 		truncateRunes(utf8Clean(l.Reason), 1000), string(matched),
-		strings.ToLower(strings.TrimSpace(l.MatchStrength)), l.MatchScore, l.MatchHits).Scan(&id)
+		strings.ToLower(strings.TrimSpace(l.MatchStrength)), l.MatchScore, l.MatchHits, strings.TrimSpace(l.EvidenceSig)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 已有 adopted/dismissed：保护生效，回读现有行 id 供调用方回报。
 		cur, qerr := d.TaskIntelLinkFor(ctx, l.TaskID, l.RelatedTaskID)

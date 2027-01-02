@@ -93,6 +93,11 @@ Linux 用 host 网络；macOS/Windows 的 Docker Desktop 自动切 bridge + 端�
 
 `to` 的流程：备份 → 拉镜像（直连失败自动换加速源）→ 改 `.env` → 重建 →
 健康检查校验版本号 → 失败自动退回上一个 tag → 成功后跑一次 `run.sh ensure`。
+手动 `to` 只备份镜像与配置元数据，不碰数据库；只有页面在线更新（`watch`
+调用 `to --online`）会在更新前自动做数据库快照，并通过 `pg_restore --list`
+校验，失败则中止更新。在线更新成功、`/api/health` 与数据库 `SELECT 1`
+探活都通过后，才按 `ARTEX_BACKUP_KEEP`（默认 1）轮转旧的已校验在线备份；
+升级失败时保留备份用于回滚。需要手动做完整库备份时执行 `./update.sh backup`。
 
 备份落在 `backups/<时间戳>/`：
 
@@ -100,7 +105,14 @@ Linux 用 host 网络；macOS/Windows 的 Docker Desktop 自动切 bridge + 端�
 |---|---|
 | `image.txt` | 更新前的镜像引用与 digest（回滚靠它） |
 | `env.bak` | `docker/.env`（0600） |
-| `db.dump` | `pg_dump -Fc` 全库快照（宿主或容器里任一有 pg_dump 即可） |
+| `db.dump` | `pg_dump -Fc` 全库快照（仅在线更新或显式 `backup` 生成） |
+| `db.dump.ok` / `db.dump.sha256` | `pg_restore --list` 校验通过标记与校验和 |
+
+部署根目录的 `backups/` 会以 `/app/backups` 挂进应用容器（compose 里由
+`ARTEX_BACKUP_DIR` / `ARTEX_BACKUP_HOST_DIR` 指定），因此系统设置 → 存储管理
+的「数据备份」能列出这些目录；确认升级后系统运行正常，可在该列表右侧逐个
+点击「删除」释放空间。容器看不到挂载目录时列表为空，不影响 `update.sh` 的
+自动轮转与回滚流程。
 
 ## 敏感配置在哪里
 

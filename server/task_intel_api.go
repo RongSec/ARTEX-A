@@ -70,17 +70,23 @@ type intelEvidence struct {
 
 // intelEndpointItem 是一条接口情报：不只"打哪里"，还带用途/参数/状态码/鉴权。
 type intelEndpointItem struct {
-	Key           string          `json:"key"`
-	Method        string          `json:"method"`
-	Path          string          `json:"path"`
-	Hosts         []string        `json:"hosts"`
-	Purpose       string          `json:"purpose"`
-	PurposeSource string          `json:"purpose_source"`
-	Params        []string        `json:"params"`
-	StatusCodes   []int           `json:"status_codes"`
-	AuthRequired  bool            `json:"auth_required"`
-	HitCount      int             `json:"hit_count"`
-	Evidence      []intelEvidence `json:"evidence"`
+	Key             string                 `json:"key"`
+	Method          string                 `json:"method"`
+	Path            string                 `json:"path"`
+	Hosts           []string               `json:"hosts"`
+	Purpose         string                 `json:"purpose"`
+	PurposeSource   string                 `json:"purpose_source"`
+	Params          []string               `json:"params"`
+	ParamDetails    []db.TaskInterfaceParam `json:"param_details"`
+	RequestExample  string                 `json:"request_example"`
+	ResponseExample string                 `json:"response_example"`
+	AuthDetail      string                 `json:"auth_detail"`
+	UsageNotes      string                 `json:"usage_notes"`
+	SourceEvidence  string                 `json:"source_evidence"`
+	StatusCodes     []int                  `json:"status_codes"`
+	AuthRequired    bool                   `json:"auth_required"`
+	HitCount        int                    `json:"hit_count"`
+	Evidence        []intelEvidence        `json:"evidence"`
 }
 
 // intelCredentialItem 是一条凭据：value 恒为脱敏描述，密文只出现在
@@ -384,6 +390,50 @@ func buildIntelGroups(rows []db.TaskIntel) intelGroups {
 	return g
 }
 
+// endpointItemsFromInterfaces 把按主机拆行的接口表转成任务小结页的接口条目。
+// 一行主机一条（不再把 24 个主机的同名路径合成一行）；前端列不变。
+func endpointItemsFromInterfaces(list []db.TaskInterface) []intelEndpointItem {
+	out := make([]intelEndpointItem, 0, len(list))
+	for _, it := range list {
+		hosts := []string{}
+		if it.Host != "" {
+			hosts = append(hosts, it.Host)
+		}
+		auth := false
+		if it.AuthRequired != nil {
+			auth = *it.AuthRequired
+		}
+		purposeSource := "extractor"
+		if it.Source == "agent" || it.Source == "manual" {
+			purposeSource = "agent"
+		}
+		params := it.Params
+		if params == nil {
+			params = []string{}
+		}
+		paramDetails := it.ParamDetails
+		if paramDetails == nil {
+			paramDetails = []db.TaskInterfaceParam{}
+		}
+		codes := it.StatusCodes
+		if codes == nil {
+			codes = []int{}
+		}
+		key := strings.ToLower(it.Method) + " " + it.Path
+		if it.Host != "" {
+			key += " @" + it.Host
+		}
+		out = append(out, intelEndpointItem{
+			Key: key, Method: it.Method, Path: it.Path, Hosts: hosts, Purpose: it.Purpose,
+			PurposeSource: purposeSource, Params: params, ParamDetails: paramDetails,
+			RequestExample: it.RequestExample, ResponseExample: it.ResponseExample,
+			AuthDetail: it.AuthDetail, UsageNotes: it.UsageNotes, SourceEvidence: it.Evidence,
+			StatusCodes: codes, AuthRequired: auth, HitCount: 1, Evidence: []intelEvidence{},
+		})
+	}
+	return out
+}
+
 func makeIntSlice(in []int) []int {
 	if in == nil {
 		return []int{}
@@ -468,6 +518,11 @@ func (s *Server) taskIntelList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	groups := buildIntelGroups(rows)
+	// 接口表改读按主机拆行的 task_interfaces（Worker/Planner 维护 + 抽取器兜底）；
+	// 该任务没有任何接口行时保留旧 task_intel 聚合结果，兼容老数据。
+	if ifaces, ierr := s.m.pg.ListTaskInterfaces(r.Context(), taskID); ierr == nil && len(ifaces) > 0 {
+		groups.Endpoint = endpointItemsFromInterfaces(ifaces)
+	}
 	resp := taskIntelResp{
 		TaskID:       taskID,
 		Total:        len(rows),

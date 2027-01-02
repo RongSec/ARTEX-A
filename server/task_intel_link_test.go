@@ -897,14 +897,17 @@ func TestReaderLinkScoringMechanical(t *testing.T) {
 
 	out, dropped := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreSameProject, anchorKeys)
 	if dropped != 0 || len(out) != 1 {
-		t.Fatalf("63 分应过同项目门槛 55，得到 %d 个候选（丢弃 %d）: %+v", len(out), dropped, out)
+		t.Fatalf("63 分应过同项目门槛 %d，得到 %d 个候选（丢弃 %d）: %+v", readerLinkMinScoreSameProject, len(out), dropped, out)
 	}
 	if int(out[0].MatchScore) != 63 {
 		t.Fatalf("机械分应为 63，得到 %.0f（%s）", out[0].MatchScore, out[0].ScoreParts)
 	}
-	// 同一批证据换成跨项目门槛：63 < 70，必须被丢弃。
-	if got, drop2 := aggregateReaderLinkCandidates(matches, 10, readerLinkMinScoreCrossProject, anchorKeys); len(got) != 0 || drop2 != 1 {
-		t.Fatalf("63 分不该过跨项目门槛 70，得到 %+v（丢弃 %d）", got, drop2)
+	// 同一批证据换成显式的高门槛 70：63 < 70，必须被丢弃（验证门槛参数生效）。
+	if readerLinkMinScoreCrossProject != 36 {
+		t.Fatalf("跨项目门槛应跟随新口径 36，得到 %v", readerLinkMinScoreCrossProject)
+	}
+	if got, drop2 := aggregateReaderLinkCandidates(matches, 10, 70, anchorKeys); len(got) != 0 || drop2 != 1 {
+		t.Fatalf("63 分不该过 70 高门槛，得到 %+v（丢弃 %d）", got, drop2)
 	}
 }
 

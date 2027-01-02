@@ -2578,6 +2578,15 @@ export interface TaskIntelEvidence {
   asset_id?: number;
 }
 
+export interface TaskIntelEndpointParam {
+  name: string;
+  in?: string;
+  type?: string;
+  required?: boolean;
+  description?: string;
+  example?: string;
+}
+
 // TaskIntelEndpoint 是一条测过的接口（用途/参数/状态码/鉴权来自证据正文）。
 export interface TaskIntelEndpoint {
   key: string;
@@ -2586,6 +2595,12 @@ export interface TaskIntelEndpoint {
   hosts: string[];
   purpose: string;
   params: string[];
+  param_details?: TaskIntelEndpointParam[];
+  request_example?: string;
+  response_example?: string;
+  auth_detail?: string;
+  usage_notes?: string;
+  source_evidence?: string;
   status_codes: number[];
   auth_required: boolean;
   hit_count: number;

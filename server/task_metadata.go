@@ -67,6 +67,9 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// 任务级可视性是索引候选过滤的硬闸：切换后必须立刻作废内存索引，
+		// 否则 15 秒 TTL 内仍可能把刚隐藏的任务当成候选写进关联表。
+		s.invalidateTaskMatchIndex()
 	}
 	if request.Name != nil || request.Pinned != nil {
 		task, err = s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})

@@ -17,6 +17,18 @@ import type { Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
+function formatBackupBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${i === 0 ? v.toFixed(0) : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
@@ -88,16 +100,42 @@ export default function SystemSettingsPage() {
 
   // 存储管理（2026-12-07 用户要求放系统配置，不放拦截配置页）
   const [storageCfg, setStorageCfg] = React.useState<Awaited<ReturnType<typeof api.storageStats>> | null>(null);
+  // 2027-01-01：数据备份列表（update.sh 写出的备份目录），用户确认升级正常后可逐个删除。
+  const [storageBackups, setStorageBackups] = React.useState<Awaited<ReturnType<typeof api.storageBackups>> | null>(null);
+  const [confirmDeleteBackup, setConfirmDeleteBackup] = React.useState<string | null>(null);
+  const [backupDeleting, setBackupDeleting] = React.useState<string | null>(null);
   const loadStorage = React.useCallback(async () => {
-    try {
-      setStorageCfg(await api.storageStats());
-    } catch {
-      /* 忽略 */
-    }
+    await Promise.all([
+      api
+        .storageStats()
+        .then(setStorageCfg)
+        .catch(() => {
+          /* 忽略 */
+        }),
+      api
+        .storageBackups()
+        .then(setStorageBackups)
+        .catch(() => {
+          /* 忽略 */
+        }),
+    ]);
   }, []);
   React.useEffect(() => {
     void loadStorage();
   }, [loadStorage]);
+  async function deleteStorageBackup(name: string) {
+    setBackupDeleting(name);
+    try {
+      const r = await api.storageBackupDelete(name);
+      toast.success(`已删除备份，释放 ${formatBackupBytes(r.freed_bytes)}`);
+      setConfirmDeleteBackup(null);
+      await loadStorage();
+    } catch (e) {
+      toast.error(`删除备份失败: ${(e as Error).message}`);
+    } finally {
+      setBackupDeleting(null);
+    }
+  }
   const [storageBusy, setStorageBusy] = React.useState(false);
   const [storagePolicy, setStoragePolicy] = React.useState<{
     enabled: boolean;
@@ -566,6 +604,103 @@ export default function SystemSettingsPage() {
             </div>
             <div className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
               24h 新增按真实占用增量统计：当前占用 − 24 小时前基准采样 + 期间清理释放量（每分钟采样；快照按创建时间统计，并补回 24h 内创建后被清理掉的字节）。新部署首次启动后从空基准开始累计，24 小时后进入完整滚动窗口。
+            </div>
+            <div className="mt-4 space-y-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="text-xs font-medium">数据备份</div>
+                <div className="text-[11px] text-muted-foreground">
+                  在线更新前自动生成的数据库快照与手动备份；确认新版本运行正常后，可按需逐个删除。
+                </div>
+              </div>
+              <div className="overflow-hidden rounded-lg border">
+                <table className="w-full text-xs">
+                  <thead className="bg-muted/40 text-muted-foreground">
+                    <tr>
+                      <th className="px-3 py-2 text-left font-medium">备份时间</th>
+                      <th className="px-3 py-2 text-left font-medium">来源</th>
+                      <th className="px-3 py-2 text-left font-medium">占用</th>
+                      <th className="px-3 py-2 text-left font-medium">状态</th>
+                      <th className="px-3 py-2 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(storageBackups?.items ?? []).length === 0 ? (
+                      <tr className="border-t">
+                        <td colSpan={5} className="px-3 py-3 text-center text-muted-foreground">
+                          {storageBackups && !storageBackups.dir_present
+                            ? "未检测到备份目录（升级脚本生成的备份会显示在这里）"
+                            : "暂无数据备份"}
+                        </td>
+                      </tr>
+                    ) : (
+                      (storageBackups?.items ?? []).map((b) => (
+                        <tr key={b.name} className="border-t">
+                          <td className="px-3 py-2">
+                            <div>{b.created_at}</div>
+                            <div className="font-mono text-[10px] text-muted-foreground">{b.name}</div>
+                          </td>
+                          <td className="px-3 py-2">
+                            <div>{b.kind_label}</div>
+                            {b.from && b.to ? (
+                              <div className="text-[10px] text-muted-foreground">
+                                {b.from} → {b.to}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2" title={`数据库快照 ${formatBackupBytes(b.dump_bytes)}`}>
+                            {formatBackupBytes(b.size_bytes)}
+                          </td>
+                          <td className="px-3 py-2">
+                            {b.validated ? (
+                              <span className="text-emerald-600">已校验</span>
+                            ) : (
+                              <span className="text-amber-600">未校验/历史备份</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {confirmDeleteBackup === b.name ? (
+                              <span className="inline-flex items-center gap-1">
+                                <Button
+                                  variant="destructive"
+                                  size="sm"
+                                  className="h-6 text-[11px]"
+                                  disabled={backupDeleting === b.name}
+                                  onClick={() => void deleteStorageBackup(b.name)}
+                                >
+                                  {backupDeleting === b.name ? "删除中…" : "确认删除"}
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-6 text-[11px]"
+                                  disabled={backupDeleting === b.name}
+                                  onClick={() => setConfirmDeleteBackup(null)}
+                                >
+                                  取消
+                                </Button>
+                              </span>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 text-[11px] text-rose-600 hover:text-rose-700"
+                                disabled={storageBusy || backupDeleting !== null}
+                                onClick={() => setConfirmDeleteBackup(b.name)}
+                              >
+                                <Trash2Icon className="mr-1 size-3" />
+                                删除
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <div className="text-[11px] leading-relaxed text-muted-foreground">
+                删除会移除整份备份目录（含数据库快照），不可恢复；在线更新成功后只会自动保留最近若干份在线备份，手动/历史备份不会自动轮转。
+              </div>
             </div>
           </CardContent>
         </Card>

@@ -2388,3 +2388,59 @@ CREATE TABLE IF NOT EXISTS storage_cleanup_events (
   note        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_storage_cleanup_events_kind_ts ON storage_cleanup_events(kind, ts DESC);
+
+-- 2027-01-02：接口表按主机拆行，由 Worker/Planner 在完成意图时维护。
+-- 一行 = 一个任务在某台主机上的一个接口（方法 + 归一化路径模板）。唯一键含 host，
+-- 不同主机上的同名路径不再合并；旧 task_intel 继续承载凭据/组件/资产/漏洞与兼容展示。
+CREATE TABLE IF NOT EXISTS task_interfaces (
+    id            BIGSERIAL PRIMARY KEY,
+    project_id    BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task_id       BIGINT NOT NULL,
+    host          TEXT NOT NULL DEFAULT '',
+    method        TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    url           TEXT NOT NULL DEFAULT '',
+    purpose       TEXT NOT NULL DEFAULT '',
+    params        JSONB NOT NULL DEFAULT '[]',
+    status_codes  JSONB NOT NULL DEFAULT '[]',
+    auth_required BOOLEAN,
+    evidence      TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT 'agent',
+    source_id     BIGINT,
+    intent_id     BIGINT,
+    confidence    TEXT NOT NULL DEFAULT 'observed',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, task_id, host, method, path)
+);
+CREATE INDEX IF NOT EXISTS idx_tif_task ON task_interfaces(task_id);
+CREATE INDEX IF NOT EXISTS idx_tif_project ON task_interfaces(project_id);
+CREATE INDEX IF NOT EXISTS idx_tif_shape ON task_interfaces(method, path);
+
+-- 2027-01-02：接口表从「参数名清单」升级为可独立看懂的调用说明。
+-- 只保留跨任务复用需要的最小完整字段，不原样堆整份 Swagger：
+-- 参数位置/类型/必填/含义/示例、调用示例、响应关键字段、鉴权方式、使用注意。
+ALTER TABLE task_interfaces ADD COLUMN IF NOT EXISTS param_details JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_interfaces ADD COLUMN IF NOT EXISTS request_example TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_interfaces ADD COLUMN IF NOT EXISTS response_example TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_interfaces ADD COLUMN IF NOT EXISTS auth_detail TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_interfaces ADD COLUMN IF NOT EXISTS usage_notes TEXT NOT NULL DEFAULT '';
+
+-- 阅读者重新评分：记录候选阶段的证据签名与最近一次已判定签名。
+-- 判定过/低于门槛都不再永久屏蔽；只有「同一证据签名已判过」才跳过，新证据可再次成为候选。
+ALTER TABLE task_intel_links ADD COLUMN IF NOT EXISTS evidence_sig TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_intel_links ADD COLUMN IF NOT EXISTS judged_sig TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_intel_links ADD COLUMN IF NOT EXISTS hint_ids JSONB NOT NULL DEFAULT '[]';
+
+-- 裁判审计：留存每次有界证据视图（原图裁剪后的输入）与判定结果，供验收/复盘。
+CREATE TABLE IF NOT EXISTS reader_judge_audits (
+    id                BIGSERIAL PRIMARY KEY,
+    project_id        BIGINT NOT NULL DEFAULT 0,
+    task_id           BIGINT NOT NULL,
+    candidate_task_id BIGINT NOT NULL,
+    view_a            TEXT NOT NULL DEFAULT '',
+    view_b            TEXT NOT NULL DEFAULT '',
+    verdict           JSONB NOT NULL DEFAULT '{}',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rja_task ON reader_judge_audits(task_id, candidate_task_id, id DESC);

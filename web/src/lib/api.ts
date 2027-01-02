@@ -1696,6 +1696,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ kind, keep_days: keepDays }),
     }),
+  storageBackups: () =>
+    get<{
+      dir_present: boolean;
+      items: {
+        name: string;
+        created_at: string;
+        kind: string;
+        kind_label: string;
+        from?: string;
+        to?: string;
+        dump_bytes: number;
+        size_bytes: number;
+        validated: boolean;
+      }[];
+    }>("/storage/backups"),
+  storageBackupDelete: (name: string) =>
+    http<{ ok: boolean; freed_bytes: number }>(`/storage/backups/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
 
   // 澄清策略：总开关 / 澄清超时 / 超时处置（2026-12-06 单独一块配置）
   concurrencySettings: () =>

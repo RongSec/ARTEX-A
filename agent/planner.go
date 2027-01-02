@@ -398,8 +398,16 @@ const plannerIntentChainGuidance = "\n\n**意图重试链与退役（硬规则�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + plannerScopeCoverageGuidance + plannerScopeAuditGuidance + plannerIntentChainGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting() + nonWebArtifactSpec() + reaMcpSpec()
+	return body + artifactSpec(workDir) + snapshotHistorySpec(dataDir) + plannerLinkGuidance + plannerScopeCoverageGuidance + plannerScopeAuditGuidance + plannerIntentChainGuidance + untrustedInputSpec() + untrustedOutputGuidance + plannerSurfaceRouting() + nonWebArtifactSpec() + plannerInterfaceTableGuidance + reaMcpSpec()
 }
+
+// plannerInterfaceTableGuidance 是接口表维护的规划者侧约束（代码固定注入）：
+// 接口表由 Worker 在完成意图时维护，Planner 负责检查缺口和补录自己确认的接口。
+const plannerInterfaceTableGuidance = "\n\n**接口表维护（规划者职责）**：\n" +
+	"- 任务接口表是跨任务机械比对与阅读者读图的事实底座，由 Worker 在完成意图时用 `record_interface` 按主机拆行登记。\n" +
+	"- 你每轮审阅态势/复盘意图时：若发现已确认的业务接口没有进接口表（看任务情报表/工具返回里的接口数），用 `steer_work` 要求执行者补录；自己直接确认的接口也可用 `record_interface` 补录。\n" +
+	"- 接口表只收业务接口：静态资源、根路径、fuzz/路径穿越等探测变体、占位主机不登记；purpose 必须是 4-40 字自然中文业务用途，写清 params/status_codes/auth_required/evidence，并尽量补全 param_details、request_example、response_example、auth_detail、usage_notes，让接口表脱离原始 Swagger 也能看懂怎么调用。\n" +
+	"- 收官前检查：本任务确认过的业务接口（尤其 OpenAPI/Swagger/文档列出的全部接口）都应按主机在表里有行且用途非空，不能只留一两条。"
 
 // plannerScopeCoverageGuidance is code-owned (not editable in agent_prompts) and
 // appended to every planner system prompt so existing deployments pick it up even

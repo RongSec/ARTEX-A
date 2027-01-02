@@ -169,6 +169,11 @@ func (s *Server) buildTaskIntelMode(ctx context.Context, taskID int64, replace, 
 		return st, fmt.Errorf("写情报表: %w", err)
 	}
 	st.Inserted, st.Updated, st.ByKind = res.Inserted, res.Updated, res.ByKind
+	// 按主机拆行的接口表兜底同步：从字段/事实/资产正则抽出的接口按主机拆行写入
+	// task_interfaces（source=extractor）。Worker/Planner 用 record_interface 登记的
+	// agent 行优先保留，不被抽取结果覆盖；清洗校验只作为兜底。
+	s.syncExtractedTaskInterfaces(ctx, pid, taskID, rows)
+	s.invalidateTaskMatchIndex()
 
 	delta := res.ByKind
 	if replace {
@@ -552,6 +557,63 @@ func sortedIntVals(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// syncExtractedTaskInterfaces 把情报表里自动抽出的 endpoint 行拆成按主机的
+// task_interfaces 行（兜底路径）。没有主机的旧行跳过（索引层仍会用旧 intel 兼容）；
+// 静态资源/根路径/探测变体等由 ValidateTaskInterface 拒绝。
+func (s *Server) syncExtractedTaskInterfaces(ctx context.Context, projectID, taskID int64, rows []db.TaskIntel) {
+	if projectID <= 0 || taskID <= 0 {
+		return
+	}
+	// 执行者/规划者已经登记过接口表时，情报表自动抽取只做兜底不能反向污染：
+	// 清掉历史抽取行并直接返回，避免把 HTTP 方法识别错的旧抽取结果写进表。
+	var agentRows int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_interfaces WHERE project_id=$1 AND task_id=$2 AND source='agent'`, projectID, taskID).Scan(&agentRows); err == nil && agentRows > 0 {
+		_, _ = s.m.pg.Exec(`DELETE FROM task_interfaces WHERE project_id=$1 AND task_id=$2 AND source<>'agent'`, projectID, taskID)
+		s.invalidateTaskMatchIndex()
+		return
+	}
+	recs := make([]db.TaskInterface, 0, len(rows))
+	for _, r := range rows {
+		if r.Kind != db.IntelKindEndpoint {
+			continue
+		}
+		method, path := splitEndpointKey(r.Key)
+		if path == "" || method == "" {
+			continue
+		}
+		var d struct {
+			Hosts       []string `json:"hosts"`
+			Purpose     string   `json:"purpose"`
+			Params      []string `json:"params"`
+			StatusCodes []int    `json:"status_codes"`
+			Auth        *bool    `json:"auth_required"`
+		}
+		_ = json.Unmarshal(r.Detail, &d)
+		purpose := strings.TrimSpace(d.Purpose)
+		if purpose == "" || purpose == "用途不明" || purpose == "未知" {
+			purpose = "自动抽取接口（用途待补充）"
+		}
+		for _, h := range d.Hosts {
+			hn, ok := db.NormalizeInterfaceHost(h)
+			if !ok {
+				continue
+			}
+			recs = append(recs, db.TaskInterface{
+				ProjectID: projectID, TaskID: taskID, Host: hn, Method: method, Path: path,
+				URL: r.Value, Purpose: purpose, Params: d.Params, StatusCodes: d.StatusCodes,
+				AuthRequired: d.Auth, Evidence: "情报表自动抽取（兜底）", Source: "extractor",
+			})
+			if len(recs) >= 2000 {
+				break
+			}
+		}
+		if len(recs) >= 2000 {
+			break
+		}
+	}
+	_, _ = s.m.pg.ReplaceExtractedTaskInterfaces(ctx, projectID, taskID, recs)
 }
 
 // extractTaskIntel 纯函数：原料 → 情报表行。同 kind+key 合并，输出顺序=首见

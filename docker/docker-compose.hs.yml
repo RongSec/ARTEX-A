@@ -36,6 +36,9 @@ x-artex-common: &artex-common
     # jwt.key 放独立目录（不放 data，那是文件管理器可浏览的工作区）。
     # 不持久化的话每次重建容器都换签名 key，所有人被踢下线。
     ARTEX_KEY_DIR: "/app/state"
+    # 2027-01-01：在线更新前的数据库备份目录（update.sh 写宿主机 backups/）。
+    # 挂进容器后，系统设置 → 存储管理 的「数据备份」才能列出并手动删除。
+    ARTEX_BACKUP_DIR: "/app/backups"
     GOBIN: "/app/data/hostbin"
     GOPATH: "/app/data/gopath"
     GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}"
@@ -63,6 +66,9 @@ x-artex-common: &artex-common
     - ${ARTEX_DATA_DIR:-./data}:/app/data
     # 签名 key 独一份：跟 data 走的话会出现在文件管理器里。
     - ${ARTEX_STATE_DIR:-./state}:/app/state
+    # 2027-01-01：部署根目录的 backups/（update.sh 的 BACKUP_ROOT）挂进容器，
+    # 供存储管理列出与删除数据备份。compose 在 docker/ 下，../backups 即部署根。
+    - ${ARTEX_BACKUP_HOST_DIR:-../backups}:/app/backups
     # 字典（只读）：ffuf/gobuster 等直接指 /usr/share/wordlists。
     - ${ARTEX_DATA_DIR:-./data}/wordlists:/usr/share/wordlists:ro
     # SecLists（约 1.9G）：不进镜像，放数据卷；run.sh 首次检测缺失时拉一次。

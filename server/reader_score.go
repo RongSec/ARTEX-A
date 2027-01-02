@@ -50,11 +50,12 @@ const (
 	capComponent     = 15
 )
 
-// 进候选的机械分门槛。同项目宽一些（还有项目上下文兜底），跨项目严得多
-// （误迁移会把整套打法搬到不同系统上，浪费的是一个任务的时间）。
+// 进候选的机械分门槛。2027-01-02 单项分值整体下调后同步下调：
+// 同项目 24 分（约 1.5 条同主机同接口或 2 条同接口异主机）、跨项目 36 分
+// （需要两条同主机同接口或等效组合），单条同主机同接口 18 分不再直接入围。
 const (
-	readerLinkMinScoreSameProject  = 55
-	readerLinkMinScoreCrossProject = 70
+	readerLinkMinScoreSameProject  = 24
+	readerLinkMinScoreCrossProject = 36
 )
 
 // 手动探测入口（request_reader_links）的探针门槛。

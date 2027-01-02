@@ -383,8 +383,20 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + snapshotHistorySpec(dataDir) + untrustedInputSpec() + untrustedOutputGuidance + specialSurfaceSpec() + artifactDiscoverySpec() + nonWebArtifactSpec() + workerScopeBoundaryGuidance + reaMcpSpec()
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + snapshotHistorySpec(dataDir) + untrustedInputSpec() + untrustedOutputGuidance + specialSurfaceSpec() + artifactDiscoverySpec() + nonWebArtifactSpec() + workerScopeBoundaryGuidance + workerInterfaceTableSpec + reaMcpSpec()
 }
+
+// workerInterfaceTableSpec 是代码固定注入的接口表维护约束：接口表由执行者在
+// 完成意图时主动登记，按主机拆行，比对前的清洗只做兜底。所有 Worker 必带，
+// 不依赖数据库里的可编辑 prompt 是否更新。
+const workerInterfaceTableSpec = "\n\n**接口表维护（完成意图前必做）**：\n" +
+	"- 你在本意图里实际确认过的业务接口，必须在结束意图前调用 `record_interface` 登记（可一次传 `interfaces` 数组批量登记，最多 100 条/次，可分批）。没登记＝阅读者和其他任务看不到，等于没测。\n" +
+	"- **按主机拆行**：同一路径在不同 host 上是不同行；host 填裸主机或 host:port，不带 http:// 和路径。method 用 GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS，不接受 any。path 以 / 开头，数字/UUID 段写实际值即可（系统会折叠成 {id}）。\n" +
+	"- **什么该进**：有明确业务用途的接口（登录、列表、详情、提交、审核、导出、回调等）。**什么不该进**：静态资源（.js/.css/.png/.ico/.woff/.map 等）、根路径 `/`、目录爆破/fuzz 命中的路径、路径穿越或编码绕过等探测变体、占位主机（localhost/example.com）、没有业务语义的探测路径——这些登记会被拒绝。\n" +
+	"- **每条写清楚**：host、method、path、purpose（4-40 字自然中文业务用途，如“查询订单列表”“提交报销申请”，禁止写“用途不明/未知”或 URL）、params（参数名列表）、param_details（参数完整说明：位置 path/query/body/header、类型、是否必填、含义、示例值）、request_example（调用示例：方法/URL/必填头/请求体，敏感值用占位符）、response_example（状态码+关键返回字段/精简响应）、auth_detail（鉴权头名、令牌放法、实测差异）、usage_notes（前置条件/分页过滤规则/坑点）、status_codes（实际见过的状态码）、auth_required（是否要登录，按实际观察）、evidence（一句话来源：OpenAPI/响应摘要/流量）、intent_id（当前意图 id）。\n" +
+	"- **接口表要能脱离原始 Swagger 文档独立看懂怎么调用**：能从 OpenAPI/Swagger 或实测响应拿到的参数结构、请求体字段、响应关键字段要整理进 param_details / request_example / response_example；不要只抄参数名，也不要整段粘贴整份 Swagger，只保留跨任务复用时需要的最小完整调用说明。\n" +
+	"- 同一 host+method+path 重复登记会补全细节，不会重复；已登记但只写了参数名、缺调用示例或响应说明的接口，发现后补一次即可。\n" +
+	"- 完成意图前的顺序：先 `record_interface` 补齐本意图确认的接口，再 `record_fact`/`report_finding` 写结论。"
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
 // the intent is the worker's whole job. It used to live in the system prompt; it now

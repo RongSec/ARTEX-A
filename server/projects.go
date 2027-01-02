@@ -669,6 +669,9 @@ func (s *Server) projectsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// 项目级 reader_visible 会级联改本项目全部任务的可见性，项目开关本身也决定
+	// 同项目/跨项目候选范围；更新后立刻作废内存匹配索引，避免 TTL 窗口内用旧范围。
+	s.invalidateTaskMatchIndex()
 	// 项目默认资产增删 → 同步到本项目未终态任务（用户口径：项目里改了，执行侧要跟上）。
 	if oldTargets != nil && *oldTargets != p.Targets {
 		// 异步：项目可能有上千个任务（外网 1020），同步要逐个任务挂资产/写 scope，

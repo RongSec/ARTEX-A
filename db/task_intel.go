@@ -640,9 +640,15 @@ type TaskIntelLink struct {
 	RelevanceScore    int             `json:"relevance_score"`
 	RelevanceStrength string          `json:"relevance_strength"`
 	Chains            json.RawMessage `json:"chains"`
-	GraphReadAt       *time.Time      `json:"graph_read_at,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	// EvidenceSig 是候选阶段的机械命中证据签名（命中键 + 值/用途等摘要）；
+	// JudgedSig 是阅读者最近一次判定时的签名。只有二者相同且已 adopted/dismissed
+	// 才跳过重评；任务后续长出新接口/新细节导致签名变化时允许重新进入候选。
+	EvidenceSig string          `json:"evidence_sig,omitempty"`
+	JudgedSig   string          `json:"judged_sig,omitempty"`
+	HintIDs     json.RawMessage `json:"hint_ids,omitempty"`
+	GraphReadAt *time.Time      `json:"graph_read_at,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
 // ReaderChain 是阅读者判案时读到的一条利用链摘要。暴露给规划者的是它，
@@ -718,12 +724,22 @@ func (d *DB) SaveTaskIntelLink(ctx context.Context, l TaskIntelLink) (int64, err
 	// 档位（阅读者判案侧）。两处都不给就保持空串，审计里显示"未评分"。
 	ms := strings.ToLower(strings.TrimSpace(l.MatchStrength))
 	rs := strings.ToLower(strings.TrimSpace(l.RelevanceStrength))
+	evidenceSig := strings.TrimSpace(l.EvidenceSig)
+	judgedSig := strings.TrimSpace(l.JudgedSig)
+	if judgedSig == "" && (l.Decision == "adopted" || l.Decision == "dismissed") {
+		judgedSig = evidenceSig
+	}
+	hintIDs := l.HintIDs
+	if len(hintIDs) == 0 || !json.Valid(hintIDs) {
+		hintIDs = json.RawMessage(`[]`)
+	}
 	var id int64
 	err := d.QueryRowContext(ctx, `
 INSERT INTO task_intel_links(project_id, task_id, related_task_id, decision, reason, matched, decided_by,
                              match_strength, match_score, match_hits,
-                             relevance_score, relevance_strength, chains, updated_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, now())
+                             relevance_score, relevance_strength, chains,
+                             evidence_sig, judged_sig, hint_ids, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16, now())
 ON CONFLICT (task_id, related_task_id) DO UPDATE
 SET decision = EXCLUDED.decision,
     reason = EXCLUDED.reason,
@@ -735,29 +751,33 @@ SET decision = EXCLUDED.decision,
     relevance_score = GREATEST(EXCLUDED.relevance_score, task_intel_links.relevance_score),
     relevance_strength = COALESCE(NULLIF(EXCLUDED.relevance_strength,''), task_intel_links.relevance_strength),
     chains = CASE WHEN EXCLUDED.chains = '[]'::jsonb THEN task_intel_links.chains ELSE EXCLUDED.chains END,
+    evidence_sig = COALESCE(NULLIF(EXCLUDED.evidence_sig,''), task_intel_links.evidence_sig),
+    judged_sig = CASE WHEN EXCLUDED.judged_sig <> '' THEN EXCLUDED.judged_sig ELSE task_intel_links.judged_sig END,
+    hint_ids = CASE WHEN EXCLUDED.hint_ids <> '[]'::jsonb THEN EXCLUDED.hint_ids ELSE task_intel_links.hint_ids END,
     graph_read_at = CASE WHEN EXCLUDED.relevance_score > 0 THEN now() ELSE task_intel_links.graph_read_at END,
     updated_at = now()
 RETURNING id`,
 		l.ProjectID, l.TaskID, l.RelatedTaskID, l.Decision,
 		truncateRunes(utf8Clean(l.Reason), 1000), string(matched),
 		truncateRunes(utf8Clean(l.DecidedBy), 40),
-		ms, l.MatchScore, l.MatchHits, l.RelevanceScore, rs, string(chains)).Scan(&id)
+		ms, l.MatchScore, l.MatchHits, l.RelevanceScore, rs, string(chains),
+		evidenceSig, judgedSig, string(hintIDs)).Scan(&id)
 	return id, err
 }
 
 // taskIntelLinkCols 是 task_intel_links 的读取列，顺序与 scanTaskIntelLink 一致。
 const taskIntelLinkCols = `id, project_id, task_id, related_task_id, decision, reason, matched, decided_by,
-       match_strength, match_score, match_hits, relevance_score, relevance_strength, chains, graph_read_at,
-       created_at, updated_at`
+       match_strength, match_score, match_hits, relevance_score, relevance_strength, chains,
+       evidence_sig, judged_sig, hint_ids, graph_read_at, created_at, updated_at`
 
 func scanTaskIntelLink(sc interface{ Scan(...any) error }) (TaskIntelLink, error) {
 	var l TaskIntelLink
-	var matched, chains []byte
+	var matched, chains, hints []byte
 	var graphRead sql.NullTime
 	err := sc.Scan(&l.ID, &l.ProjectID, &l.TaskID, &l.RelatedTaskID,
 		&l.Decision, &l.Reason, &matched, &l.DecidedBy,
 		&l.MatchStrength, &l.MatchScore, &l.MatchHits, &l.RelevanceScore, &l.RelevanceStrength,
-		&chains, &graphRead, &l.CreatedAt, &l.UpdatedAt)
+		&chains, &l.EvidenceSig, &l.JudgedSig, &hints, &graphRead, &l.CreatedAt, &l.UpdatedAt)
 	if err != nil {
 		return l, err
 	}
@@ -767,8 +787,12 @@ func scanTaskIntelLink(sc interface{ Scan(...any) error }) (TaskIntelLink, error
 	if len(chains) == 0 {
 		chains = []byte(`[]`)
 	}
+	if len(hints) == 0 {
+		hints = []byte(`[]`)
+	}
 	l.Matched = json.RawMessage(matched)
 	l.Chains = json.RawMessage(chains)
+	l.HintIDs = json.RawMessage(hints)
 	if graphRead.Valid {
 		t := graphRead.Time
 		l.GraphReadAt = &t
@@ -792,6 +816,28 @@ FROM task_intel_links WHERE task_id=$1 ORDER BY id DESC`, taskID)
 			return nil, err
 		}
 		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// TaskIntelLinkRelatedIDs 返回某发起方任务已经出现过勾连记录（candidate /
+// adopted / dismissed 任一状态）的关联任务 id 集合。
+// 阅读者候选过滤用它实现「一对 (A,B) 只要在 A 的 SQL 比对里出现过一次候选，
+// 后续 A 的整个生命周期都不再进入候选」——不能只按「证据没变」判断。
+func (d *DB) TaskIntelLinkRelatedIDs(ctx context.Context, taskID int64) (map[int64]bool, error) {
+	rows, err := d.QueryContext(ctx, `
+SELECT DISTINCT related_task_id FROM task_intel_links WHERE task_id=$1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
 	}
 	return out, rows.Err()
 }

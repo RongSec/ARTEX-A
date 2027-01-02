@@ -7,7 +7,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ChevronDownIcon, ChevronRightIcon, NetworkIcon, SearchIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, NetworkIcon, SearchIcon, XIcon } from "lucide-react";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -21,6 +21,17 @@ import { cn } from "@/lib/utils";
 import { EmptyHint, MiniBadge, SectionTitle } from "./shared";
 
 type SortField = "method" | "path" | "host" | "status" | "hits";
+
+const PAGE_SIZE = 20;
+
+const PARAM_IN_LABEL: Record<string, string> = {
+  path: "路径",
+  query: "查询",
+  body: "请求体",
+  header: "请求头",
+  cookie: "Cookie",
+  form: "表单",
+};
 
 const METHOD_TONE: Record<string, string> = {
   get: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/20",
@@ -86,6 +97,121 @@ function EvidenceChip({
   );
 }
 
+function InterfaceUsagePanel({
+  taskId,
+  row,
+}: {
+  taskId: string;
+  row: TaskIntelEndpoint;
+}) {
+  const paramDetails = row.param_details ?? [];
+  const hasRichUsage = Boolean(
+    row.request_example ||
+      row.response_example ||
+      row.auth_detail ||
+      row.usage_notes ||
+      paramDetails.length > 0,
+  );
+
+  return (
+    <div className="space-y-3">
+      {hasRichUsage ? (
+        <>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="bg-background rounded-md border p-2.5">
+              <div className="text-muted-foreground mb-1 text-[11px] font-medium">调用示例</div>
+              {row.request_example ? (
+                <pre className="max-h-40 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+                  {row.request_example}
+                </pre>
+              ) : (
+                <span className="text-muted-foreground text-[11px]">未登记调用示例</span>
+              )}
+            </div>
+            <div className="bg-background rounded-md border p-2.5">
+              <div className="text-muted-foreground mb-1 text-[11px] font-medium">响应关键字段</div>
+              {row.response_example ? (
+                <pre className="max-h-40 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+                  {row.response_example}
+                </pre>
+              ) : (
+                <span className="text-muted-foreground text-[11px]">未登记响应说明</span>
+              )}
+            </div>
+          </div>
+
+          {(row.auth_detail || row.usage_notes) && (
+            <div className="grid gap-3 lg:grid-cols-2">
+              <div className="bg-background rounded-md border p-2.5">
+                <div className="text-muted-foreground mb-1 text-[11px] font-medium">鉴权方式</div>
+                <div className="text-xs leading-relaxed break-words">
+                  {row.auth_detail || (row.auth_required ? "需要登录/鉴权" : "无需登录/鉴权")}
+                </div>
+              </div>
+              <div className="bg-background rounded-md border p-2.5">
+                <div className="text-muted-foreground mb-1 text-[11px] font-medium">使用注意</div>
+                <div className="text-xs leading-relaxed break-words">
+                  {row.usage_notes || "—"}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {paramDetails.length > 0 && (
+            <div className="bg-background overflow-hidden rounded-md border">
+              <div className="text-muted-foreground border-b px-2.5 py-1.5 text-[11px] font-medium">参数说明</div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-muted-foreground bg-muted/40">
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">参数</th>
+                      <th className="px-2.5 py-1.5 font-medium">位置</th>
+                      <th className="px-2.5 py-1.5 font-medium">类型</th>
+                      <th className="px-2.5 py-1.5 font-medium">必填</th>
+                      <th className="px-2.5 py-1.5 font-medium">含义</th>
+                      <th className="px-2.5 py-1.5 font-medium">示例</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paramDetails.map((p) => (
+                      <tr key={p.name} className="border-t">
+                        <td className="px-2.5 py-1.5 font-mono">{p.name}</td>
+                        <td className="px-2.5 py-1.5">{p.in ? (PARAM_IN_LABEL[p.in] ?? p.in) : "—"}</td>
+                        <td className="px-2.5 py-1.5 font-mono">{p.type || "—"}</td>
+                        <td className="px-2.5 py-1.5">{p.required ? "必填" : "可选"}</td>
+                        <td className="px-2.5 py-1.5">{p.description || "—"}</td>
+                        <td className="px-2.5 py-1.5 font-mono">{p.example || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="bg-background text-muted-foreground rounded-md border border-dashed px-2.5 py-2 text-[11px]">
+          该接口是旧版登记：只有用途和参数名，尚未补齐参数位置/类型/必填、调用示例、响应关键字段、鉴权方式和使用注意。
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-muted-foreground mr-1 text-[11px]">证据</span>
+        {row.source_evidence && (
+          <span className="bg-background inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]">
+            {row.source_evidence}
+          </span>
+        )}
+        {(row.evidence || []).length === 0 ? (
+          !row.source_evidence && <span className="text-muted-foreground text-[11px]">无证据记录</span>
+        ) : (
+          row.evidence.map((e, i) => <EvidenceChip key={i} taskId={taskId} evidence={e} />)
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function EndpointTable({
   taskId,
   rows,
@@ -98,6 +224,13 @@ export function EndpointTable({
   const [sortField, setSortField] = React.useState<SortField>("hits");
   const [sortDir, setSortDir] = React.useState<SortDirection>("desc");
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
+  const [page, setPage] = React.useState(1);
+
+  // 筛选/搜索/排序变化后回到第一页，避免停在已经不存在的页码。
+  React.useEffect(() => {
+    setPage(1);
+    setExpanded(new Set());
+  }, [method, query, sortField, sortDir]);
 
   const methods = React.useMemo(() => {
     const set = new Set<string>();
@@ -134,6 +267,16 @@ export function EndpointTable({
       return String(va).localeCompare(String(vb)) * dir;
     });
   }, [rows, method, query, sortField, sortDir]);
+
+  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  React.useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+  const pageRows = React.useMemo(
+    () => visible.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [visible, safePage],
+  );
 
   const onSort = (field: SortField) => {
     if (field === sortField) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -247,7 +390,7 @@ export function EndpointTable({
                 </TableCell>
               </TableRow>
             ) : (
-              visible.map((r) => {
+              pageRows.map((r) => {
                 const open = expanded.has(r.key);
                 const methodLabel = (r.method || "get").toUpperCase();
                 return (
@@ -326,16 +469,7 @@ export function EndpointTable({
                     {open && (
                       <TableRow className="hover:bg-transparent">
                         <TableCell colSpan={8} className="bg-muted/30 p-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-muted-foreground mr-1 text-[11px]">证据</span>
-                            {(r.evidence || []).length === 0 ? (
-                              <span className="text-muted-foreground text-[11px]">无证据记录</span>
-                            ) : (
-                              r.evidence.map((e, i) => (
-                                <EvidenceChip key={i} taskId={taskId} evidence={e} />
-                              ))
-                            )}
-                          </div>
+                          <InterfaceUsagePanel taskId={taskId} row={r} />
                         </TableCell>
                       </TableRow>
                     )}
@@ -345,6 +479,37 @@ export function EndpointTable({
             )}
           </TableBody>
         </Table>
+      </div>
+
+      <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+        <span>
+          共 {visible.length} 条{visible.length !== rows.length ? `（全部 ${rows.length} 条）` : ""}，每页 {PAGE_SIZE} 条
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            className="hover:bg-muted inline-flex h-7 items-center gap-0.5 rounded-md border px-2 text-[11px] transition-colors disabled:pointer-events-none disabled:opacity-40"
+            disabled={safePage <= 1}
+            onClick={() => setPage((p) => Math.max(1, Math.min(p, totalPages) - 1))}
+            aria-label="上一页"
+          >
+            <ChevronLeftIcon className="size-3.5" />
+            上一页
+          </button>
+          <span className="px-2 tabular-nums">
+            第 {safePage} / {totalPages} 页
+          </span>
+          <button
+            type="button"
+            className="hover:bg-muted inline-flex h-7 items-center gap-0.5 rounded-md border px-2 text-[11px] transition-colors disabled:pointer-events-none disabled:opacity-40"
+            disabled={safePage >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, Math.min(p, totalPages) + 1))}
+            aria-label="下一页"
+          >
+            下一页
+            <ChevronRightIcon className="size-3.5" />
+          </button>
+        </div>
       </div>
     </section>
   );
